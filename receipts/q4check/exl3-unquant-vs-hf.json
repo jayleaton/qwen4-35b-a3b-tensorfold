@@ -1,0 +1,10 @@
+{
+ "model": "full",
+ "ref": "full_hf_ref_8x2048.pt",
+ "rows": 8,
+ "len": 2048,
+ "tokens": 16384,
+ "kl": 0.013439706177450716,
+ "top1": 0.968505859375,
+ "max_abs_dlogit": 9.984375
+}

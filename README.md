@@ -31,7 +31,8 @@ through the same build; serve it by naming its directory. Measured against the B
 
 | | NVFP4 | BF16 |
 | --- | ---: | ---: |
-| top-1 agreement with BF16 (12,288 rows) / KL mean | 92.1% / 0.050 | - |
+| q4check teacher (HF BF16, 16,384 rows): KL / top-1 | 0.0259 / 95.42% | 0.0128 / 96.87% (the teacher's floor) |
+| wikitext-2 + code against TensorFold BF16 (12,288 rows): KL / top-1 | 0.050 / 92.1% | - |
 | MMLU-200 / tool chains / grounded (fabricated) | 0.770 / 8/8 / 17/17 (0) | 0.755 / 8/8 / 17/17 (0) |
 | decode tok/s code x1 / x4 / x16 (MTP on) | 64.4 / 210.7 / 499.2 | 46.5 / 157.0 / 394.8 |
 | decode tok/s chat x1 / x4 / x16 | 55.6 / 183.3 / 450.8 | 47.3 / 160.4 / 403.2 |
@@ -39,7 +40,7 @@ through the same build; serve it by naming its directory. Measured against the B
 | cold prefill tok/s 8K / 32K | 3,460 / 3,370 | 2,632 / 2,599 |
 | model on the device / streams at a 460,800 window | 25.3 GiB / 6 | 68.4 GiB / 3 |
 
-Receipts: `receipts/kl-nvfp4/`, `receipts/gate-nvfp4/` (every gate but the token hashes, which are BF16's),
+Receipts: `receipts/q4check/`, `receipts/kl-nvfp4/`, `receipts/gate-nvfp4/` (every gate but the token hashes, which are BF16's),
 `receipts/bench-nvfp4/` (4 samples, one token stream each cell; "tokens differ" is against BF16's hashes),
 `receipts/long-context-nvfp4/`.
 
