@@ -1,0 +1,55 @@
+info: flashnext: rank 1/1 loaded layer 1/40
+info: flashnext: rank 1/1 loaded layer 2/40
+info: flashnext: rank 1/1 loaded layer 3/40
+info: flashnext: rank 1/1 loaded layer 4/40
+info: flashnext: rank 1/1 loaded layer 5/40
+info: flashnext: rank 1/1 loaded layer 6/40
+info: flashnext: rank 1/1 loaded layer 7/40
+info: flashnext: rank 1/1 loaded layer 8/40
+info: flashnext: rank 1/1 loaded layer 9/40
+info: flashnext: rank 1/1 loaded layer 10/40
+info: flashnext: rank 1/1 loaded layer 11/40
+info: flashnext: rank 1/1 loaded layer 12/40
+info: flashnext: rank 1/1 loaded layer 13/40
+info: flashnext: rank 1/1 loaded layer 14/40
+info: flashnext: rank 1/1 loaded layer 15/40
+info: flashnext: rank 1/1 loaded layer 16/40
+info: flashnext: rank 1/1 loaded layer 17/40
+info: flashnext: rank 1/1 loaded layer 18/40
+info: flashnext: rank 1/1 loaded layer 19/40
+info: flashnext: rank 1/1 loaded layer 20/40
+info: flashnext: rank 1/1 loaded layer 21/40
+info: flashnext: rank 1/1 loaded layer 22/40
+info: flashnext: rank 1/1 loaded layer 23/40
+info: flashnext: rank 1/1 loaded layer 24/40
+info: flashnext: rank 1/1 loaded layer 25/40
+info: flashnext: rank 1/1 loaded layer 26/40
+info: flashnext: rank 1/1 loaded layer 27/40
+info: flashnext: rank 1/1 loaded layer 28/40
+info: flashnext: rank 1/1 loaded layer 29/40
+info: flashnext: rank 1/1 loaded layer 30/40
+info: flashnext: rank 1/1 loaded layer 31/40
+info: flashnext: rank 1/1 loaded layer 32/40
+info: flashnext: rank 1/1 loaded layer 33/40
+info: flashnext: rank 1/1 loaded layer 34/40
+info: flashnext: rank 1/1 loaded layer 35/40
+info: flashnext: rank 1/1 loaded layer 36/40
+info: flashnext: rank 1/1 loaded layer 37/40
+info: flashnext: rank 1/1 loaded layer 38/40
+info: flashnext: rank 1/1 loaded layer 39/40
+info: flashnext: rank 1/1 loaded layer 40/40
+[tensorfold] chat template: the checkpoint's
+warning: libtfgrammar.so is required for structured output and required tool calls (HTTP 400 when missing); restore the matching release archive's lib/ directory or run zig build grammar -Dxgrammar=DIR; prepare DIR with git clone --branch v0.2.8 --recurse-submodules https://github.com/mlc-ai/xgrammar
+[tensorfold] CUDA sm_121 device 0 (NVIDIA GB10, memory shared with the host): model 68.47 GiB; 3 streams at once, 11.42 GiB each at a 460800-token window, of 34.4 GiB left after a 12.2 GiB reserve; prompts in passes of up to 3072 rows, a 0.2 GiB prompt cache; own glue kernels
+[tensorfold] profile: stable; registered overrides: none
+[tensorfold] serving q4 at http://127.0.0.1:8092/v1 (sampling: temperature 1.0, top_k 20, top_p 0.95; drafts: MTP + copies, draft KV 943783936 bytes, bf16, per stream at maximum context; context: 460800; loaded in 120.8s)
+[tensorfold] request limits: images none, videos none; context 460800 tokens; reply at most 460799 tokens (4096 without max_tokens); tools accepted, tool_choice "required" too
+[tensorfold] thinking on (the chat template's default): replies reason in reasoning_content before the answer in content, and max_tokens counts both. --no-thinking turns it off; a request can send chat_template_kwargs {"enable_thinking": false}
+[tensorfold] 127.0.0.1 "GET /v1/models HTTP/1.1" 200 -
+info: cuda_window_graph.HeadKey graphs: 2 calls, 1 captured, 0 updated, 0 replayed, 1 held
+info: prompt cache: 440041 tokens, resumed at 0, kept 0; 0 states, 0 MiB and 0 MiB spare of 192 MiB (hits 0, misses 1, evicted 0, refused 0, failed 0, trimmed 0)
+[tensorfold] done cmpl-6b240227b4327a066421b6c9c251b4f6 prompt=440041 cached=0 thinking=False effort=none tokens=12 sha=4654ad669ed4 finish=length rounds=3 accepted=8/11 ttft=215.940 decode=0.479 elapsed=216.420 queued=0.001 tok/s=23.0 cache=cold at=0 lost=0
+[tensorfold] 127.0.0.1 "POST /v1/completions HTTP/1.1" 200 -
+[tensorfold] shutting down (SIGTERM): draining: new requests get 503; 0 request(s) in progress may finish within 20.0 s
+[tensorfold] shutting down: drained
+[tensorfold] shutting down: stopped

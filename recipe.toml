@@ -21,7 +21,7 @@ schema = 2
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0"  # upstream main, 2026-12-04
-tree = "549a0c9f38cf63dfd59b42e0276f04ea163f4a0e"
+tree = "762b4355d41821623fb09ac4d59af43f29121bd3"
 series = ["patches/cuda"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).

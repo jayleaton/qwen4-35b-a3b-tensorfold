@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 15:31:32 +0700
+Subject: [PATCH 5/7] flashnext: the served window is the shape's
+ max_position_embeddings
+
+---
+ zig/src/families/flashnext/cuda_prompt_wt.zig | 2 +-
+ zig/src/families/flashnext/cuda_shape.zig     | 7 ++++---
+ 2 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_prompt_wt.zig b/zig/src/families/flashnext/cuda_prompt_wt.zig
+index eab98b616..cf446eac7 100644
+--- a/zig/src/families/flashnext/cuda_prompt_wt.zig
++++ b/zig/src/families/flashnext/cuda_prompt_wt.zig
+@@ -41,7 +41,7 @@ pub const index_idw: usize = index_top * index_ratio + index_ratio;
+ /// Keys a dense row reads at most before selection starts: (top + 1) x ratio - 1.
+ pub const dense_keys: usize = (index_top + 1) * index_ratio - 1;
+ /// The model's window (config max_position_embeddings).
+-pub const window: usize = 262144;
++pub const window: usize = shape.window;
+ pub const ple_layer: usize = 1;
+ pub const inj_stride: usize = 16;
+ pub const wts_stride: usize = 48;
+diff --git a/zig/src/families/flashnext/cuda_shape.zig b/zig/src/families/flashnext/cuda_shape.zig
+index 3381ceed9..de6b03697 100644
+--- a/zig/src/families/flashnext/cuda_shape.zig
++++ b/zig/src/families/flashnext/cuda_shape.zig
+@@ -13,12 +13,13 @@ pub const Shape = struct {
+     q_heads: usize,
+     gdn_nk: usize,
+     gdn_nv: usize,
++    window: usize, // the longest context a stream serves: config.json's max_position_embeddings
+ };
+ 
+ /// Qwen3.8 Flash Next: 48 layers of 2560, 512 experts (top 10) of 640, 24 query heads, 48 DeltaNet value heads.
+-pub const flash: Shape = .{ .name = "flash", .layers_n = 48, .dims = 2560, .low = 320, .experts_n = 512, .top_k = 10, .moe_w = 640, .q_heads = 24, .gdn_nk = 16, .gdn_nv = 48 };
+-/// Qwen4 35B-A3B: 40 layers of 2048, 256 experts (top 8) of 512, 16 query heads, 32 DeltaNet value heads.
+-pub const a3b: Shape = .{ .name = "a3b", .layers_n = 40, .dims = 2048, .low = 256, .experts_n = 256, .top_k = 8, .moe_w = 512, .q_heads = 16, .gdn_nk = 16, .gdn_nv = 32 };
++pub const flash: Shape = .{ .name = "flash", .layers_n = 48, .dims = 2560, .low = 320, .experts_n = 512, .top_k = 10, .moe_w = 640, .q_heads = 24, .gdn_nk = 16, .gdn_nv = 48, .window = 262144 };
++/// Qwen4 35B-A3B: 40 layers of 2048, 256 experts (top 8) of 512, 16 query and 32 DeltaNet value heads, 1M window.
++pub const a3b: Shape = .{ .name = "a3b", .layers_n = 40, .dims = 2048, .low = 256, .experts_n = 256, .top_k = 8, .moe_w = 512, .q_heads = 16, .gdn_nk = 16, .gdn_nv = 32, .window = 1048576 };
+ 
+ pub const all = [_]Shape{ flash, a3b };
+ 

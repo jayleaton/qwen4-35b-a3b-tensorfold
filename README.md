@@ -7,7 +7,7 @@ option with its own receipts.
 
 ## Results
 
-Generated strictly from verified receipts (`recipe results receipts/ --write README.md`; verified in CI with `--check`):
+Generated strictly from verified receipts (`recipe results receipts/gate-bf16/receipt.json receipts/bench-bf16 --write README.md`; `--check` verifies):
 
 <!-- recipe:results:start -->
 ### Benchmarks
@@ -42,6 +42,9 @@ recipe bench default default ENGINE_DIR MODEL_DIR --no-control
 | 0002 | `-Dflashnext-shape` selects the checkpoint shape a CUDA build serves (Flash or A3B) at compile time | yes: generic, the default build's kernels and kept identity are main's |
 | 0003 | Flash Next serves a BF16 checkpoint as released (experts as stored, BF16 n-gram rows) | yes |
 | 0004 | the server reads the tokenizer from `tokenizer-compat/` when the root has none (Qwen4 releases) | yes: generic |
+| 0005 | the served window is the shape's `max_position_embeddings` (1,048,576 for A3B) | yes: with 0002 |
+| 0006 | `TF_FLASHNEXT_PLE_IO=direct`: n-gram rows read past the page cache through a block cache (`core.block_cache`) | after its measurements |
+| 0007 | `flashnext-rows`: a checkpoint's teacher-forced rows as raw bf16 scores, for KL between formats | yes: a tool |
 
 None is proposed upstream from here; the maintainer decides.
 
@@ -50,6 +53,9 @@ None is proposed upstream from here; the maintainer decides.
 - `receipts/boot-bf16-tp1/`: the HF BF16 reference, the server's greedy and teacher-forced agreement with it, and
   the reference's own one-prefill replay (its noise floor), with the scripts that made them.
 - `receipts/gate-bf16/`, `receipts/bench-bf16/`: `recipe gate` and `recipe bench` on the BF16 profiles.
+- `receipts/long-context-bf16/`: 3 BF16 streams at a 460,800-token window, and a needle found at 440,041 tokens.
+- `tools/kl_ids.py`, `tools/kl_rows.py`: the KL windows (wikitext-2 test and code) and KL / top-1 between two
+  `flashnext-rows` dumps.
 - `docs/ngram-store.md`: the n-gram table off the accelerator, for every backend.
 
 Cold prompts: `prompts/ids-8192.json` and `ids-32768.json` are the Mac recipe's (CPython stdlib source), so the

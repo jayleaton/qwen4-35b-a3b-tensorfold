@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 15:31:33 +0700
+Subject: [PATCH 7/7] flashnext: flashnext-rows dumps a checkpoint's
+ teacher-forced rows for KL between formats
+
+---
+ zig/build/cuda.zig                            |  5 ++
+ zig/src/families/flashnext/cuda_rows_main.zig | 70 +++++++++++++++++++
+ 2 files changed, 75 insertions(+)
+ create mode 100644 zig/src/families/flashnext/cuda_rows_main.zig
+
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index e35b975b5..ccf3cef91 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -573,6 +573,11 @@ fn flashnextChecks(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
+     const compare_run = b.addRunArtifact(b.addExecutable(.{ .name = "flashnext-compare", .root_module = compare_check }));
+     if (embed_model != null and embed_kernels != null and prompt_ids != null) compare_run.addArgs(&.{ embed_model.?, embed_kernels.?, prompt_ids.? });
+     b.step("flashnext-compare", "Our Flash Next glue against a captured set: every prompt row's scores, perplexity, greedy replies").dependOn(&compare_run.step);
++    // installed when asked: one checkpoint's every prompt row as raw bf16 scores (formats' KL against each other)
++    const rows_check = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_rows_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
++    rows_check.addImport("cuda", cuda);
++    rows_check.addImport("flashnext", flashnext);
++    b.step("flashnext-rows", "Install flashnext-rows: a checkpoint's teacher-forced prompt rows as raw bf16 scores").dependOn(&b.addInstallArtifact(b.addExecutable(.{ .name = "flashnext-rows", .root_module = rows_check }), .{}).step);
+     // not installed: the native block selection against Triton's lists (capture_sparse.sh's fixtures)
+     const select_check = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_select_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+     select_check.addImport("cuda", cuda);
+diff --git a/zig/src/families/flashnext/cuda_rows_main.zig b/zig/src/families/flashnext/cuda_rows_main.zig
+new file mode 100644
+index 000000000..c4cc12a35
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_rows_main.zig
+@@ -0,0 +1,70 @@
++//! Every prompt row's scores from one checkpoint, teacher-forced, as raw bf16 rows: two runs give two formats' KL.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const flash = @import("flashnext");
++
++const prompt = flash.prompt;
++const vocab = prompt.vocabulary;
++
++/// Prompt rows a teacher-forced pass takes at once (every row's scores come back).
++const rows_at_once = 256;
++
++fn readIds(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u32 {
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 24));
++    defer gpa.free(text);
++    var ids: std.ArrayList(u32) = .empty;
++    errdefer ids.deinit(gpa);
++    var it = std.mem.tokenizeAny(u8, text, "[], \t\r\n");
++    while (it.next()) |part| try ids.append(gpa, try std.fmt.parseInt(u32, part, 10));
++    return ids.toOwnedSlice(gpa);
++}
++
++/// flashnext-rows MODEL OUT IDS...: OUT holds, for each ids file in order, one bf16 row of `vocab` scores a token.
++pub fn main(init: std.process.Init) !u8 {
++    try flash.env_validate.startup();
++    const gpa = init.gpa;
++    const io = init.io;
++    const args = try init.minimal.args.toSlice(init.arena.allocator());
++    if (args.len < 4) {
++        std.debug.print("usage: flashnext-rows <model-dir> <out-file> <ids-file>...\n", .{});
++        return 2;
++    }
++    var driver = try cuda.Driver.open();
++    defer driver.close();
++    var ctx = try cuda.Context.init(&driver, 0);
++    defer ctx.deinit();
++    var glue = try flash.Glue.load(&driver);
++    defer glue.deinit();
++    var stream = try cuda.Stream.init(&driver, true);
++    defer stream.deinit();
++    const own: flash.Tri = .{ .own = &glue, .s = stream };
++    var e = try prompt.Engine.init(gpa, io, &driver, &stream, args[1]);
++    defer e.deinit();
++    var out = try cuda.DeviceBuffer.alloc(&driver, rows_at_once * vocab * 2);
++    defer out.free();
++    const host = try gpa.alloc(u16, rows_at_once * vocab);
++    defer gpa.free(host);
++    var file = try std.Io.Dir.cwd().createFile(io, args[2], .{});
++    defer file.close(io);
++    var written: u64 = 0;
++    for (args[3..]) |path| {
++        const ids = try readIds(gpa, io, path);
++        defer gpa.free(ids);
++        var seq = try e.newSeq(ids.len);
++        defer seq.deinit(gpa);
++        var at: usize = 0;
++        while (at < ids.len) {
++            const m = @min(rows_at_once, ids.len - at);
++            try e.forward(flash.Tri, own, &seq, ids[at..][0..m], .{ .logits = .all, .logits_out = out.ptr });
++            try stream.synchronize();
++            const bytes = std.mem.sliceAsBytes(host[0 .. m * vocab]);
++            try out.download(0, bytes);
++            try file.writePositionalAll(io, bytes, written);
++            written += bytes.len;
++            at += m;
++        }
++        std.debug.print("{s}: {d} rows\n", .{ std.fs.path.basename(path), ids.len });
++    }
++    return 0;
++}

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 12:19:54 +0700
-Subject: [PATCH 1/4] cuda: bf16 experts take SwiGLU pairs
+Subject: [PATCH 1/7] cuda: bf16 experts take SwiGLU pairs
 
 Bf16Experts was relu^2 only. M = 2 reads a gate block then its up block per
 32-column unit (the pack's half > 0 interleaves a gate-then-up matrix), with
