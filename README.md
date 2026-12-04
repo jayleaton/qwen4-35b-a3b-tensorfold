@@ -24,6 +24,25 @@ Generated strictly from verified receipts (`recipe results receipts/gate-bf16/re
 | 1x NVIDIA GB10 | - | single | TP=1 PP=1 | `default` | gate | PASS | 8/8 passed | [receipt.json](receipts/gate-bf16/receipt.json) |
 <!-- recipe:results:end -->
 
+## NVFP4 (a lossy option, not shipped)
+
+`RadixArk/Qwen4-35B-A3B-NVFP4` at `7d83fac3` (routed experts NVFP4 g16, the n-gram table FP8, the rest BF16) loads
+through the same build; serve it by naming its directory. Measured against the BF16 checkpoint, same series:
+
+| | NVFP4 | BF16 |
+| --- | ---: | ---: |
+| top-1 agreement with BF16 (12,288 rows) / KL mean | 92.1% / 0.050 | - |
+| MMLU-200 / tool chains / grounded (fabricated) | 0.770 / 8/8 / 17/17 (0) | 0.755 / 8/8 / 17/17 (0) |
+| decode tok/s code x1 / x4 / x16 (MTP on) | 64.4 / 210.7 / 499.2 | 46.5 / 157.0 / 394.8 |
+| decode tok/s chat x1 / x4 / x16 | 55.6 / 183.3 / 450.8 | 47.3 / 160.4 / 403.2 |
+| MTP tokens a round (x1, code and chat) | 2.21 | - |
+| cold prefill tok/s 8K / 32K | 3,460 / 3,370 | 2,632 / 2,599 |
+| model on the device / streams at a 460,800 window | 25.3 GiB / 6 | 68.4 GiB / 3 |
+
+Receipts: `receipts/kl-nvfp4/`, `receipts/gate-nvfp4/` (every gate but the token hashes, which are BF16's),
+`receipts/bench-nvfp4/` (4 samples, one token stream each cell; "tokens differ" is against BF16's hashes),
+`receipts/long-context-nvfp4/`.
+
 ## Run it
 
 ```sh
@@ -53,6 +72,8 @@ None is proposed upstream from here; the maintainer decides.
 - `receipts/boot-bf16-tp1/`: the HF BF16 reference, the server's greedy and teacher-forced agreement with it, and
   the reference's own one-prefill replay (its noise floor), with the scripts that made them.
 - `receipts/gate-bf16/`, `receipts/bench-bf16/`: `recipe gate` and `recipe bench` on the BF16 profiles.
+- `receipts/kl-nvfp4/`, `receipts/gate-nvfp4/`, `receipts/bench-nvfp4/`, `receipts/long-context-nvfp4/`: NVFP4,
+  above.
 - `receipts/long-context-bf16/`: 3 BF16 streams at a 460,800-token window, and a needle found at 440,041 tokens.
 - `tools/kl_ids.py`, `tools/kl_rows.py`: the KL windows (wikitext-2 test and code) and KL / top-1 between two
   `flashnext-rows` dumps.

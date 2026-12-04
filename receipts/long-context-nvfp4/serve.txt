@@ -1,0 +1,8 @@
+[tensorfold] chat template: the checkpoint's
+[tensorfold] CUDA sm_121 device 0 (NVIDIA GB10, memory shared with the host): model 25.34 GiB; 6 streams at once, 11.42 GiB each at a 460800-token window, of 78.4 GiB left after a 12.2 GiB reserve; prompts in passes of up to 3072 rows, a 9.8 GiB prompt cache; own glue kernels
+[tensorfold] profile: stable; registered overrides: none
+[tensorfold] serving q4 at http://127.0.0.1:8093/v1 (sampling: temperature 1.0, top_k 20, top_p 0.95; drafts: MTP + copies, draft KV 943783936 bytes, bf16, per stream at maximum context; context: 460800; loaded in 34.9s)
+[tensorfold] request limits: images none, videos none; context 460800 tokens; reply at most 460799 tokens (4096 without max_tokens); tools accepted, tool_choice "required" too
+[tensorfold] thinking on (the chat template's default): replies reason in reasoning_content before the answer in content, and max_tokens counts both. --no-thinking turns it off; a request can send chat_template_kwargs {"enable_thinking": false}
+[tensorfold] 127.0.0.1 "GET /v1/models HTTP/1.1" 200 -
+[tensorfold] shutting down (SIGTERM): draining: new requests get 503; 0 request(s) in progress may finish within 20.0 s

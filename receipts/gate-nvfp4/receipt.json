@@ -1,0 +1,114 @@
+{
+ "schema": 1,
+ "kind": "gate",
+ "testkit": "0.5.12",
+ "kit": "31caacd185bc9eb60a4d054952f76e25bfffb073",
+ "dev": false,
+ "recipe": "qwen4-35b-a3b-tensorfold-spark",
+ "hardware": "gb10x1",
+ "machine": {
+  "gpu_sku": "NVIDIA GB10",
+  "gpu_count": 1,
+  "power_cap_w": null,
+  "card_topology": "single",
+  "tp": 1,
+  "pp": 1,
+  "arch": "aarch64",
+  "nvme_read_gbps": 0.8
+ },
+ "engine": {
+  "name": "cuda",
+  "rev": "c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0",
+  "tree": "762b4355d41821623fb09ac4d59af43f29121bd3",
+  "series": 7
+ },
+ "target": "default",
+ "written": "2026-12-04T10:06:21Z",
+ "mock": false,
+ "results": [
+  {
+   "gate": "conformance",
+   "passed": true,
+   "line": "5 passed of drafted, repeat, concurrent, refusals, cancel; 5/5 plants red; resumed, evict not run (no fresh URL)",
+   "skipped": false,
+   "seconds": 315.15985444001853,
+   "metrics": {}
+  },
+  {
+   "gate": "hashes",
+   "passed": false,
+   "line": "0/12 equal; fibonacci-raw greedy seed 1234: got d9ac82aeb580ca638217187579c7e6235442f6b5f8e87f299f068263bcf05393, expected c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8; fibonacci-raw sampled seed 1234: got 241c6f840ecacf41200ad9ee80718481690fa9067862e5fca481a895029c3d66, expected feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340; fibonacci-raw sampled seed 1235: got 1d96418163613c3b36d1bbf1ed7d91b50bbdf7b49e80c913206668cd40c7e28a, expected 2d58b7f1016167ade929eac380ab946573892861d004f61fb303a66478f25efe; fibonacci-raw sampled seed 1236: got dfd46a612ebdcae59800d8aaa98f1ed8937284c53df1061244dd78f82ca97633, expected 1600fafbdf63c4d61c93efb91e36404b59c3bc124bd5e8de18b184475f339168",
+   "skipped": false,
+   "seconds": 55.678942276048474,
+   "metrics": {}
+  },
+  {
+   "gate": "cache_parity",
+   "passed": true,
+   "line": "resumed == fresh (3d2fb6158d63, cached 268 tokens)",
+   "skipped": false,
+   "seconds": 2.3117487150011584,
+   "metrics": {}
+  },
+  {
+   "gate": "long_context",
+   "passed": true,
+   "line": "needs --long-context",
+   "skipped": true,
+   "seconds": 0.0,
+   "metrics": {}
+  },
+  {
+   "gate": "nondeterminism",
+   "passed": true,
+   "line": "16 copies of fibonacci-raw (up to 16 open at once); one output a mode",
+   "skipped": false,
+   "seconds": 9.280663770972751,
+   "metrics": {}
+  },
+  {
+   "gate": "canary",
+   "passed": true,
+   "line": "3/3 probes",
+   "skipped": false,
+   "seconds": 0.9710935589973815,
+   "metrics": {}
+  },
+  {
+   "gate": "mmlu",
+   "passed": true,
+   "line": "154/200 right (0.770, bar 0.7)",
+   "skipped": false,
+   "seconds": 357.2391183790169,
+   "metrics": {
+    "right": 154,
+    "total": 200
+   }
+  },
+  {
+   "gate": "grounded",
+   "passed": true,
+   "line": "answered 17/17 right, fabricated 0/13, abstained 0/17 (bar 0.8, max fabricated 0)",
+   "skipped": false,
+   "seconds": 7.173081336950418,
+   "metrics": {
+    "right": 17,
+    "fabricated": 0,
+    "abstained": 0,
+    "answerable": 17,
+    "unanswerable": 13
+   }
+  },
+  {
+   "gate": "tools",
+   "passed": true,
+   "line": "8/8 chains",
+   "skipped": false,
+   "seconds": 22.246882536972407,
+   "metrics": {
+    "passed": 8,
+    "chains": 8
+   }
+  }
+ ]
+}
