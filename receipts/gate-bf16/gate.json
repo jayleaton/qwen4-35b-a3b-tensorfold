@@ -1,0 +1,207 @@
+[
+ {
+  "gate": "conformance",
+  "passed": true,
+  "line": "5 passed of drafted, repeat, concurrent, refusals, cancel; 5/5 plants red; resumed, evict not run (no fresh URL)",
+  "skipped": false,
+  "seconds": 373.9567758499761,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "hashes",
+  "passed": true,
+  "line": "12/12 equal; red with every seed moved",
+  "skipped": false,
+  "seconds": 137.71642046800116,
+  "rows": [
+   {
+    "prompt": "fibonacci-raw",
+    "mode": "greedy",
+    "seed": 1234,
+    "expected": "c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8",
+    "got": "c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8"
+   },
+   {
+    "prompt": "fibonacci-raw",
+    "mode": "sampled",
+    "seed": 1234,
+    "expected": "feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340",
+    "got": "feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340"
+   },
+   {
+    "prompt": "fibonacci-raw",
+    "mode": "sampled",
+    "seed": 1235,
+    "expected": "2d58b7f1016167ade929eac380ab946573892861d004f61fb303a66478f25efe",
+    "got": "2d58b7f1016167ade929eac380ab946573892861d004f61fb303a66478f25efe"
+   },
+   {
+    "prompt": "fibonacci-raw",
+    "mode": "sampled",
+    "seed": 1236,
+    "expected": "1600fafbdf63c4d61c93efb91e36404b59c3bc124bd5e8de18b184475f339168",
+    "got": "1600fafbdf63c4d61c93efb91e36404b59c3bc124bd5e8de18b184475f339168"
+   },
+   {
+    "prompt": "fibonacci-raw",
+    "mode": "sampled",
+    "seed": 1237,
+    "expected": "6199bb13be2b61d3a56893dd93118d7ca5aeb87e287607ededcf79b8c5a65f16",
+    "got": "6199bb13be2b61d3a56893dd93118d7ca5aeb87e287607ededcf79b8c5a65f16"
+   },
+   {
+    "prompt": "fibonacci-raw",
+    "mode": "sampled",
+    "seed": 1238,
+    "expected": "f67d21e0759d5abaadaae1418070d08bccc6c58ad7f74db42c00c59006dc05dc",
+    "got": "f67d21e0759d5abaadaae1418070d08bccc6c58ad7f74db42c00c59006dc05dc"
+   },
+   {
+    "prompt": "gpu-chat-no-think",
+    "mode": "greedy",
+    "seed": 1234,
+    "expected": "ba0c7980d506d3ba4b076fc2590dc99dbea82a277c37c84cbf52e0a69afc2c23",
+    "got": "ba0c7980d506d3ba4b076fc2590dc99dbea82a277c37c84cbf52e0a69afc2c23"
+   },
+   {
+    "prompt": "gpu-chat-no-think",
+    "mode": "sampled",
+    "seed": 1234,
+    "expected": "2f5cbf01ec32fe49d02712c4f2938201eaf3827357d568166153c7781949014f",
+    "got": "2f5cbf01ec32fe49d02712c4f2938201eaf3827357d568166153c7781949014f"
+   },
+   {
+    "prompt": "gpu-chat-no-think",
+    "mode": "sampled",
+    "seed": 1235,
+    "expected": "4da52bc3ef23817f9a863360e66392a05760812bae2f66edc98c0f8622435d3a",
+    "got": "4da52bc3ef23817f9a863360e66392a05760812bae2f66edc98c0f8622435d3a"
+   },
+   {
+    "prompt": "gpu-chat-no-think",
+    "mode": "sampled",
+    "seed": 1236,
+    "expected": "869596dfce82ef43bdbf526f0cd389eca3144f6db218b68e9fdbdc90bfb60288",
+    "got": "869596dfce82ef43bdbf526f0cd389eca3144f6db218b68e9fdbdc90bfb60288"
+   },
+   {
+    "prompt": "gpu-chat-no-think",
+    "mode": "sampled",
+    "seed": 1237,
+    "expected": "a1ccb7c1947a850eec657c44bb0f411aeef94e779e0d79d6fa82c0671a528740",
+    "got": "a1ccb7c1947a850eec657c44bb0f411aeef94e779e0d79d6fa82c0671a528740"
+   },
+   {
+    "prompt": "gpu-chat-no-think",
+    "mode": "sampled",
+    "seed": 1238,
+    "expected": "07beb94168ae7fd6d8814f3652488e14674a0e97ed09cb9515f7bf397aa99444",
+    "got": "07beb94168ae7fd6d8814f3652488e14674a0e97ed09cb9515f7bf397aa99444"
+   }
+  ],
+  "metrics": {}
+ },
+ {
+  "gate": "cache_parity",
+  "passed": true,
+  "line": "resumed == fresh (7992c1607d8b, cached 268 tokens)",
+  "skipped": false,
+  "seconds": 2.7458578789955936,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "long_context",
+  "passed": true,
+  "line": "needs --long-context",
+  "skipped": true,
+  "seconds": 0.0,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "nondeterminism",
+  "passed": true,
+  "line": "16 copies of fibonacci-raw (up to 16 open at once); one output a mode",
+  "skipped": false,
+  "seconds": 12.2180422230158,
+  "rows": [
+   {
+    "mode": "greedy",
+    "hashes": [
+     "c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8",
+     "c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8",
+     "c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8",
+     "c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8",
+     "c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8",
+     "c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8",
+     "c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8",
+     "c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8"
+    ]
+   },
+   {
+    "mode": "sampled",
+    "hashes": [
+     "feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340",
+     "feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340",
+     "feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340",
+     "feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340",
+     "feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340",
+     "feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340",
+     "feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340",
+     "feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340"
+    ]
+   }
+  ],
+  "metrics": {}
+ },
+ {
+  "gate": "canary",
+  "passed": true,
+  "line": "3/3 probes",
+  "skipped": false,
+  "seconds": 1.460700526018627,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "mmlu",
+  "passed": true,
+  "line": "151/200 right (0.755, bar 0.7)",
+  "skipped": false,
+  "seconds": 498.04831063898746,
+  "rows": [],
+  "metrics": {
+   "right": 151,
+   "total": 200
+  }
+ },
+ {
+  "gate": "grounded",
+  "passed": true,
+  "line": "answered 17/17 right, fabricated 0/13, abstained 0/17 (bar 0.8, max fabricated 0)",
+  "skipped": false,
+  "seconds": 10.521025828958955,
+  "rows": [],
+  "metrics": {
+   "right": 17,
+   "fabricated": 0,
+   "abstained": 0,
+   "answerable": 17,
+   "unanswerable": 13
+  }
+ },
+ {
+  "gate": "tools",
+  "passed": true,
+  "line": "8/8 chains",
+  "skipped": false,
+  "seconds": 29.71148035803344,
+  "rows": [],
+  "metrics": {
+   "passed": 8,
+   "chains": 8
+  }
+ }
+]

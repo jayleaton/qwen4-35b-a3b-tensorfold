@@ -1,51 +1,56 @@
-# A new recipe
+# Qwen4 35B-A3B on one DGX Spark
 
-A recipe is one `recipe.toml` plus only what is the model's own: its patch series while the family is not
-upstream, its prompts and format checks, and bars that differ from the kit's defaults. The kit runs the rest.
+TensorFold serving `Qwen/Qwen4-35B-A3B` on one DGX Spark (GB10, 128 GB unified memory): the BF16 checkpoint as
+released, exact against Hugging Face transformers, through Flash Next's CUDA family built for the A3B shape. Work in
+progress: lossy formats (NVFP4, FP8), the MTP and DFlash2 drafters and the n-gram store come next, each as a recipe
+option with its own receipts.
 
 ## Results
 
 Generated strictly from verified receipts (`recipe results receipts/ --write README.md`; verified in CI with `--check`):
 
 <!-- recipe:results:start -->
-_No verified receipts yet._
+### Benchmarks
+
+| Machine / SKU | Power | Topology | TP/PP | Target | decode.code.x1 | decode.chat.x1 | decode.code.x4 | decode.chat.x4 | decode.code.x16 | decode.chat.x16 | cold.8192 | cold.32768 | cold.131072 | % of roof | Verdict | Receipt |
+| --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| 1x NVIDIA GB10 | - | single | TP=1 PP=1 | `default` | 46.5 (+0.0%) | 47.3 (+0.0%) | 157.0 (+0.0%) | 160.4 (+0.0%) | 394.8 (+0.0%) | 403.2 (+0.0%) | 2632.2 (+0.0%) | 2599.2 (+0.0%) | - | - | no difference | [default.json](receipts/bench-bf16/default.json) |
+| 1x NVIDIA GB10 | - | single | TP=1 PP=1 | `long` | 46.5 (+0.0%) | - | - | - | - | - | - | - | 2446.5 (+0.0%) | - | no difference | [long.json](receipts/bench-bf16/long.json) |
+
+### Gates and soak
+
+| Machine / SKU | Power | Topology | TP/PP | Target | Kind | Verdict | Summary | Receipt |
+| --- | ---: | --- | --- | --- | --- | --- | --- | --- |
+| 1x NVIDIA GB10 | - | single | TP=1 PP=1 | `default` | gate | PASS | 8/8 passed | [receipt.json](receipts/gate-bf16/receipt.json) |
 <!-- recipe:results:end -->
 
-## Start
+## Run it
 
-1. `recipe new DIR [--hardware NAME] [--engines a,b]` writes this directory into DIR, names the recipe for it and
-   pins `[kit] rev` to the kit you run it from. Make DIR a private repo and set `[recipe] model`, `model_type`,
-   `format` and `[weights]`. `tests/test_recipe.py` is the recipe's own test, run with the kit's testkit.
-2. Move the engine pin to upstream main's head:
+```sh
+recipe prepare --recipe . ENGINE_DIR                  # TensorFold at [engine.cuda] rev + patches/cuda, -Dflashnext-shape=a3b
+recipe serve default ENGINE_DIR MODEL_DIR             # 16 streams at a 65,536-token window
+recipe serve long ENGINE_DIR MODEL_DIR                # 4 streams at a 262,144-token window
+recipe gate --tree ENGINE_DIR
+recipe bench default default ENGINE_DIR MODEL_DIR --no-control
+```
 
-   ```sh
-   recipe update-engine --recipe . /tmp/engine-check
-   ```
+## The patch series
 
-   It fetches main, applies `series` and writes the new `rev` and `tree` into `recipe.toml`.
-3. Build it:
+| Patch | What | Upstream candidate |
+| --- | --- | --- |
+| 0001 | bf16 experts take SwiGLU pairs (`cuda.experts.Bf16Experts`) | yes: shared CUDA code, relu^2 bits unchanged |
+| 0002 | `-Dflashnext-shape` selects the checkpoint shape a CUDA build serves (Flash or A3B) at compile time | yes: generic, the default build's kernels and kept identity are main's |
+| 0003 | Flash Next serves a BF16 checkpoint as released (experts as stored, BF16 n-gram rows) | yes |
+| 0004 | the server reads the tokenizer from `tokenizer-compat/` when the root has none (Qwen4 releases) | yes: generic |
 
-   ```sh
-   recipe prepare --recipe . engine
-   ```
+None is proposed upstream from here; the maintainer decides.
 
-   `prepare` fetches the pin, applies the series, refuses any tree other than `tree`, then runs the build steps
-   and checks each output exists. `NVCC`, `GPU` and `XGRAMMAR` in the environment override the defaults.
-4. Start the server, then record its hashes: `python3 ENGINE/tools/bench_openai.py URL NAME --tokens 256
-   --temperatures 0,0.7` and copy each prompt's `token_sha` values into `gates/hashes.json` (`expected["*"]`). Then `recipe gate --tree ENGINE` holds every later build to them; `--quick` is the inner loop.
-5. Before publishing anything, `recipe publish-check .` must be clean. Private names (hosts, users, internal
-   tools) go in `.check-public.local`, which is git-ignored: one extended regex a line, optionally followed by a
-   tab and path globs that rule skips. Upstream identifiers a rule mistakes for private names go in the tracked
-   `.check-public.allow`.
+## Receipts
 
-## Patches
+- `receipts/boot-bf16-tp1/`: the HF BF16 reference, the server's greedy and teacher-forced agreement with it, and
+  the reference's own one-prefill replay (its noise floor), with the scripts that made them.
+- `receipts/gate-bf16/`, `receipts/bench-bf16/`: `recipe gate` and `recipe bench` on the BF16 profiles.
+- `docs/ngram-store.md`: the n-gram table off the accelerator, for every backend.
 
-Put the family's patches in `patches/<backend>/0001-*.patch` onwards (`git format-patch` output) and list the
-directory in `series`. Each directory must hold exactly 0001..N with no gaps. Several directories apply in order,
-so a backend can stack its own series on a shared one: `series = ["patches/cuda:0022", "patches/rtx"]`.
-
-## Switches and profiles
-
-Ship only `default` (the fastest profile that passes every gate, with every passing speed lever always on). Use an
-optional `beta` profile only for early work that has not passed the gates yet, and keep candidate levers in expiring
-`[arm.*]` tables. Read [the switch policy](../../docs/switch-policy.md) before adding an env switch to a profile.
+Cold prompts: `prompts/ids-8192.json` and `ids-32768.json` are the Mac recipe's (CPython stdlib source), so the
+platforms compare; `ids-131072.json` is `tools/cold_prompt.py` on CPython 3.12.

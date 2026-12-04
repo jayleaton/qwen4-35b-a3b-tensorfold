@@ -55,11 +55,15 @@ profile = "gb10x1"          # hardware/NAME.toml in the kit
 [gates]
 conformance = "gates/conformance.json"
 hashes = "gates/hashes.json"
+mmlu = "testkit:mmlu200"
+tool_chains = "testkit:office-tools"
+grounded = "testkit:office-grounded"
 
 # What recipe bench measures: ABBA (control A B B A control), a fresh server an arm. The first cell decides
 # "better"; any cell the bar below decides "worse". cold.SIZE cells need a cold row in gates/hashes.json.
 [bench]
-cells = ["decode.code.x1", "decode.chat.x1", "decode.code.x16", "decode.chat.x16"]
+cells = ["decode.code.x1", "decode.chat.x1", "decode.code.x4", "decode.chat.x4", "decode.code.x16", "decode.chat.x16",
+         "cold.8192", "cold.32768", "cold.131072"]
 rounds = 2
 bar = 0.03
 control = true
@@ -76,6 +80,11 @@ probe_min = 5
 # for topology and per-hardware deployment settings instead of adding extra profiles.
 [profile.default]
 topology = {}
-context = 49152
+context = 65536
 parallel = 16
 flags = { no-update-check = true }
+
+# Cold 128K and the long-context work: four streams at a 256K window (16 at 65,536 is what the BF16 weights leave).
+[arm.long]
+base = "default"
+flags = { context = 262144, parallel = 4 }

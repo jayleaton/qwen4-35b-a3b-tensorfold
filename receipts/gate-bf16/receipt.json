@@ -1,0 +1,114 @@
+{
+ "schema": 1,
+ "kind": "gate",
+ "testkit": "0.5.12",
+ "kit": "31caacd185bc9eb60a4d054952f76e25bfffb073",
+ "dev": false,
+ "recipe": "qwen4-35b-a3b-tensorfold-spark",
+ "hardware": "gb10x1",
+ "machine": {
+  "gpu_sku": "NVIDIA GB10",
+  "gpu_count": 1,
+  "power_cap_w": null,
+  "card_topology": "single",
+  "tp": 1,
+  "pp": 1,
+  "arch": "aarch64",
+  "nvme_read_gbps": 0.8
+ },
+ "engine": {
+  "name": "cuda",
+  "rev": "c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0",
+  "tree": "549a0c9f38cf63dfd59b42e0276f04ea163f4a0e",
+  "series": 4
+ },
+ "target": "default",
+ "written": "2026-12-04T07:11:49Z",
+ "mock": false,
+ "results": [
+  {
+   "gate": "conformance",
+   "passed": true,
+   "line": "5 passed of drafted, repeat, concurrent, refusals, cancel; 5/5 plants red; resumed, evict not run (no fresh URL)",
+   "skipped": false,
+   "seconds": 373.9567758499761,
+   "metrics": {}
+  },
+  {
+   "gate": "hashes",
+   "passed": true,
+   "line": "12/12 equal; red with every seed moved",
+   "skipped": false,
+   "seconds": 137.71642046800116,
+   "metrics": {}
+  },
+  {
+   "gate": "cache_parity",
+   "passed": true,
+   "line": "resumed == fresh (7992c1607d8b, cached 268 tokens)",
+   "skipped": false,
+   "seconds": 2.7458578789955936,
+   "metrics": {}
+  },
+  {
+   "gate": "long_context",
+   "passed": true,
+   "line": "needs --long-context",
+   "skipped": true,
+   "seconds": 0.0,
+   "metrics": {}
+  },
+  {
+   "gate": "nondeterminism",
+   "passed": true,
+   "line": "16 copies of fibonacci-raw (up to 16 open at once); one output a mode",
+   "skipped": false,
+   "seconds": 12.2180422230158,
+   "metrics": {}
+  },
+  {
+   "gate": "canary",
+   "passed": true,
+   "line": "3/3 probes",
+   "skipped": false,
+   "seconds": 1.460700526018627,
+   "metrics": {}
+  },
+  {
+   "gate": "mmlu",
+   "passed": true,
+   "line": "151/200 right (0.755, bar 0.7)",
+   "skipped": false,
+   "seconds": 498.04831063898746,
+   "metrics": {
+    "right": 151,
+    "total": 200
+   }
+  },
+  {
+   "gate": "grounded",
+   "passed": true,
+   "line": "answered 17/17 right, fabricated 0/13, abstained 0/17 (bar 0.8, max fabricated 0)",
+   "skipped": false,
+   "seconds": 10.521025828958955,
+   "metrics": {
+    "right": 17,
+    "fabricated": 0,
+    "abstained": 0,
+    "answerable": 17,
+    "unanswerable": 13
+   }
+  },
+  {
+   "gate": "tools",
+   "passed": true,
+   "line": "8/8 chains",
+   "skipped": false,
+   "seconds": 29.71148035803344,
+   "metrics": {
+    "passed": 8,
+    "chains": 8
+   }
+  }
+ ]
+}

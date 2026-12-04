@@ -26,6 +26,41 @@
   }
  },
  "expected": {
-  "*": {}
+  "*": {
+   "fibonacci-raw": {
+    "greedy": "c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8",
+    "sampled": [
+     "feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340",
+     "2d58b7f1016167ade929eac380ab946573892861d004f61fb303a66478f25efe",
+     "1600fafbdf63c4d61c93efb91e36404b59c3bc124bd5e8de18b184475f339168",
+     "6199bb13be2b61d3a56893dd93118d7ca5aeb87e287607ededcf79b8c5a65f16",
+     "f67d21e0759d5abaadaae1418070d08bccc6c58ad7f74db42c00c59006dc05dc"
+    ]
+   },
+   "gpu-chat-no-think": {
+    "greedy": "ba0c7980d506d3ba4b076fc2590dc99dbea82a277c37c84cbf52e0a69afc2c23",
+    "sampled": [
+     "2f5cbf01ec32fe49d02712c4f2938201eaf3827357d568166153c7781949014f",
+     "4da52bc3ef23817f9a863360e66392a05760812bae2f66edc98c0f8622435d3a",
+     "869596dfce82ef43bdbf526f0cd389eca3144f6db218b68e9fdbdc90bfb60288",
+     "a1ccb7c1947a850eec657c44bb0f411aeef94e779e0d79d6fa82c0671a528740",
+     "07beb94168ae7fd6d8814f3652488e14674a0e97ed09cb9515f7bf397aa99444"
+    ]
+   }
+  }
+ },
+ "cold": {
+  "8192": {
+   "prompt": "../prompts/ids-8192.json",
+   "tokens": 16
+  },
+  "32768": {
+   "prompt": "../prompts/ids-32768.json",
+   "tokens": 16
+  },
+  "131072": {
+   "prompt": "../prompts/ids-131072.json",
+   "tokens": 16
+  }
  }
 }
