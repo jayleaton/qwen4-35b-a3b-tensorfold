@@ -1,0 +1,70 @@
+{
+ "exact": 2,
+ "of": 8,
+ "rows": [
+  {
+   "id": "chat-capital",
+   "exact": false,
+   "first_divergence": 8,
+   "ref_margin_there": 4.125,
+   "got": 8,
+   "want": 10
+  },
+  {
+   "id": "chat-explain",
+   "exact": false,
+   "first_divergence": 4,
+   "ref_margin_there": 2.875,
+   "got": 64,
+   "want": 64
+  },
+  {
+   "id": "chat-think",
+   "exact": false,
+   "first_divergence": 42,
+   "ref_margin_there": 0.25,
+   "got": 64,
+   "want": 64
+  },
+  {
+   "id": "code-fib",
+   "exact": false,
+   "first_divergence": 8,
+   "ref_margin_there": 0.375,
+   "got": 64,
+   "want": 64
+  },
+  {
+   "id": "raw-story",
+   "exact": false,
+   "first_divergence": 9,
+   "ref_margin_there": 0.25,
+   "got": 64,
+   "want": 64
+  },
+  {
+   "id": "raw-code",
+   "exact": true,
+   "first_divergence": null,
+   "ref_margin_there": null,
+   "got": 64,
+   "want": 64
+  },
+  {
+   "id": "raw-repeat",
+   "exact": true,
+   "first_divergence": null,
+   "ref_margin_there": null,
+   "got": 64,
+   "want": 64
+  },
+  {
+   "id": "raw-list",
+   "exact": false,
+   "first_divergence": 31,
+   "ref_margin_there": 0.5,
+   "got": 64,
+   "want": 64
+  }
+ ]
+}

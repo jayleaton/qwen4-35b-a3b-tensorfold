@@ -1,0 +1,441 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:20:28 +0700
+Subject: [PATCH 3/4] flashnext: serve a BF16 checkpoint as released
+
+A checkpoint with no quantization_config (Qwen4 35B-A3B as released) selects
+the bf16 mode: routed experts stay as stored, fused gate_up_proj and
+down_proj, packed once into Bf16Experts' SwiGLU blocks and routed on 16-row
+(decode) or 64-row (prompt) tiles; dense projections take the existing BF16
+path. The n-gram table reads BF16 rows from the mapped shards like the FP8
+ones (pread or mapping, same pool and dedup). One GPU only for now.
+---
+ .../families/flashnext/cuda_batch_kernels.zig |  5 +++
+ zig/src/families/flashnext/cuda_config.zig    |  9 +++--
+ zig/src/families/flashnext/cuda_lanes.zig     |  2 +-
+ .../families/flashnext/cuda_lanes_bytes.zig   |  2 +-
+ .../families/flashnext/cuda_mixed_experts.zig |  7 ++--
+ .../flashnext/cuda_modelopt_experts.zig       | 33 ++++++++++++++++-
+ .../families/flashnext/cuda_moe_native.zig    | 11 ++++++
+ zig/src/families/flashnext/cuda_ple.zig       | 19 +++++-----
+ zig/src/families/flashnext/cuda_ple_ahead.zig |  2 +-
+ zig/src/families/flashnext/cuda_ple_bf16.zig  | 36 +++++++++++++++++++
+ zig/src/families/flashnext/cuda_ple_fp8.zig   |  8 +++++
+ .../families/flashnext/cuda_ple_reader.zig    | 12 +++++--
+ .../families/flashnext/cuda_prompt_load.zig   |  2 +-
+ 13 files changed, 127 insertions(+), 21 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_ple_bf16.zig
+
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index 3054981ee..b50bfd010 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -83,6 +83,8 @@ pub const Kernels = struct {
+     nvfp4: cuda.experts.Nvfp4Experts,
+     /// Block-FP8 routed experts (the MTP head of NVIDIA's NVFP4 checkpoint; cuda_moe_native.zig).
+     fp8: cuda.experts.Fp8Experts,
++    /// BF16 routed experts as the checkpoint stores them (SwiGLU pairs; cuda_moe_native.zig).
++    bf16: cuda.experts.Bf16Experts,
+     /// TFQ3 routed experts (3/4/5-bit 2D-FWHT) when serving a TFQ3 checkpoint.
+     tfq3: ?cuda.tfq3.Kernels = null,
+     /// TFQ5 routed experts (1.5..5.0 bpw Gaussian Trellis) when serving a TFQ5 checkpoint.
+@@ -142,6 +144,8 @@ pub const Kernels = struct {
+         errdefer k.nvfp4.unload();
+         k.fp8 = try cuda.experts.Fp8Experts.load(d, @intCast(sms));
+         errdefer k.fp8.unload();
++        k.bf16 = try cuda.experts.Bf16Experts.load(d, @intCast(sms));
++        errdefer k.bf16.unload();
+         if (tile_mode != .off) k.expert_tile = try cuda.experts_tile.Tile.load(d, @intCast(sms), tile_mode);
+         errdefer if (k.expert_tile) |*tile| tile.unload();
+         k.sum = try k.batch.function("fn_sum_slices");
+@@ -201,6 +205,7 @@ pub const Kernels = struct {
+         if (k.tfq3) |*t| t.unload();
+         if (k.expert_tile) |*tile| tile.unload();
+         k.fp8.unload();
++        k.bf16.unload();
+         k.nvfp4.unload();
+         k.native_lane.unload();
+         k.batch.unload();
+diff --git a/zig/src/families/flashnext/cuda_config.zig b/zig/src/families/flashnext/cuda_config.zig
+index f7198baef..dfb78b1ca 100644
+--- a/zig/src/families/flashnext/cuda_config.zig
++++ b/zig/src/families/flashnext/cuda_config.zig
+@@ -118,7 +118,7 @@ fn geometry(text: std.json.ObjectMap) ?[]const u8 {
+     return semantics(text);
+ }
+ 
+-pub const Mode = enum { affine, modelopt, tfq3 };
++pub const Mode = enum { affine, modelopt, tfq3, bf16 };
+ 
+ fn tfq3Mismatch(text: std.json.ObjectMap, quant: ?std.json.ObjectMap) ?[]const u8 {
+     if (quant) |q| {
+@@ -234,11 +234,14 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Checked {
+     const text = textOf(root);
+     const quant = if (root.get("quantization")) |v| (if (v == .object) v.object else null) else null;
+     const is_tfq3 = @import("cuda_tfq3.zig").isTfq3(gpa, io, dir);
+-    const selected: Mode = if (is_tfq3) .tfq3 else if (quant != null) .affine else .modelopt;
++    const listed = object(root, "quantization_config");
++    // no quantization block at all: the checkpoint's own BF16 weights
++    const selected: Mode = if (is_tfq3) .tfq3 else if (quant != null) .affine else if (listed != null) .modelopt else .bf16;
+     var field = switch (selected) {
+         .tfq3 => tfq3Mismatch(text, quant),
+         .affine => mismatch(text, quant),
+-        .modelopt => if (object(root, "quantization_config")) |q| modeloptMismatch(text, q) else "quantization",
++        .modelopt => modeloptMismatch(text, listed.?),
++        .bf16 => geometry(text),
+     };
+     if (field == null) if (given(root, "tie_word_embeddings")) |v| if (!holds(v, .{ .flag = false })) {
+         field = "tie_word_embeddings";
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index f5efdbb9c..2b152ad63 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -25,7 +25,7 @@ pub const captured_head_entries = [_][]const u8{ "_rmsnorm", "_add_streams" };
+ pub fn Namespace(comptime Tri: type) type {
+     return struct {
+         pub const model_type = "qwen4_exp";
+-        pub const formats: []const []const u8 = &.{ "mlx-q4g32", "modelopt-mixed", "tfq3" };
++        pub const formats: []const []const u8 = &.{ "mlx-q4g32", "modelopt-mixed", "tfq3", "bf16" };
+         // the model's window: past 2,048 keys the block indexer picks each row's 512 best blocks of 4 (cuda_batch.zig)
+         pub const default_context: i64 = @intCast(prompt.max_tokens);
+         // a prompt runs on the batched pass in chunks of this many rows, one a prefill_step: no staggered segments
+diff --git a/zig/src/families/flashnext/cuda_lanes_bytes.zig b/zig/src/families/flashnext/cuda_lanes_bytes.zig
+index be1056b0d..0b8c241dd 100644
+--- a/zig/src/families/flashnext/cuda_lanes_bytes.zig
++++ b/zig/src/families/flashnext/cuda_lanes_bytes.zig
+@@ -18,7 +18,7 @@ pub fn placementWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8,
+     if (mode == .tfq3) {
+         return @import("cuda_tfq3.zig").deviceWeightBytesRank(gpa, io, dir, world, rank, drafts);
+     }
+-    if (mode == .modelopt) {
++    if (mode == .modelopt or mode == .bf16) {
+         const main = try @import("cuda_rank_memory.zig").estimate(gpa, io, dir, world, rank);
+         // Dense draft projections and vocabulary rows exceed the affine head's estimate.
+         return main + if (drafts and rank == 0) mtp.headBytes(try headFp8(gpa, io, dir), try headShared(gpa, io, dir)) + (1 << 30) else @as(u64, 0);
+diff --git a/zig/src/families/flashnext/cuda_mixed_experts.zig b/zig/src/families/flashnext/cuda_mixed_experts.zig
+index 687e46c7b..b650688f2 100644
+--- a/zig/src/families/flashnext/cuda_mixed_experts.zig
++++ b/zig/src/families/flashnext/cuda_mixed_experts.zig
+@@ -31,7 +31,10 @@ pub const Owned = struct {
+ };
+ 
+ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, world: usize, rank: usize, split: bool) !Owned {
+-    var e = try routed.load(a, d, store, prefix, world, rank);
++    var fused_buf: [256]u8 = undefined;
++    const fused = store.has(try std.fmt.bufPrint(&fused_buf, "{s}.experts.gate_up_proj", .{prefix}));
++    if (fused and world != 1) return error.UnsupportedQuantization; // BF16's fused experts: one GPU
++    var e = if (fused) try routed.loadBf16(d, store, prefix, wt.dims, wt.moe_w, wt.experts_n) else try routed.load(a, d, store, prefix, world, rank);
+     errdefer e.free();
+     var shared: [3]wt.Q4 = @splat(wt.Q4.empty(d));
+     errdefer for (&shared) |*p| p.free();
+@@ -39,7 +42,7 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
+     const gate = try std.fmt.bufPrint(&buf, "{s}.shared_expert.gate_proj.weight", .{prefix});
+     const width = (try store.tensor(gate)).dim(0);
+     if (!@import("cuda_widths.zig").sharedSupported(width)) {
+-        std.log.err("flashnext: {s} has {d} rows; the supported shared expert widths are 640 and 1280", .{ gate, width });
++        std.log.err("flashnext: {s} has {d} rows; the supported shared expert widths are {d} and {d}", .{ gate, width, wt.moe_w, 2 * wt.moe_w });
+         return error.UnexpectedTensor;
+     }
+     // The shared branch participates exactly once in the sum across ranks.
+diff --git a/zig/src/families/flashnext/cuda_modelopt_experts.zig b/zig/src/families/flashnext/cuda_modelopt_experts.zig
+index 7bae50f6c..3a046500b 100644
+--- a/zig/src/families/flashnext/cuda_modelopt_experts.zig
++++ b/zig/src/families/flashnext/cuda_modelopt_experts.zig
+@@ -57,7 +57,7 @@ pub const Owned = struct {
+     }
+ 
+     pub fn view(self: *const Owned) cuda.experts.Layer {
+-        return .{ .format = self.format, .up = self.up.ptr, .down = self.down.ptr, .up_scale = self.up_scale.ptr, .down_scale = self.down_scale.ptr, .width = self.width, .dims = self.dims, .experts = self.count };
++        return .{ .format = self.format, .up = self.up.ptr, .down = self.down.ptr, .up_scale = self.up_scale.ptr, .down_scale = self.down_scale.ptr, .width = self.width, .dims = self.dims, .experts = self.count, .swiglu = self.format == .bf16 };
+     }
+ };
+ 
+@@ -132,6 +132,37 @@ pub fn loadShape(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, pr
+     return .{ .up = up, .down = down, .up_scale = us, .down_scale = ds, .width = width, .dims = dims, .count = own.count, .first = own.first };
+ }
+ 
++/// A BF16 checkpoint's fused experts ([E][2 NI][D] gate then up, [E][D][NI] down) packed as Bf16Experts SwiGLU pairs.
++pub fn loadBf16(d: *cuda.Driver, store: *wt.Store, prefix: []const u8, dims: usize, width: usize, count: usize) !Owned {
++    const bx_t = cuda.experts.Bf16Experts;
++    var bx = try bx_t.load(d, 1);
++    defer bx.unload();
++    var stream = try cuda.Stream.init(d, true);
++    defer stream.deinit();
++    var buf: [256]u8 = undefined;
++    const gu = try store.hold(try std.fmt.bufPrint(&buf, "{s}.experts.gate_up_proj", .{prefix}));
++    if (!gu.is(.bf16, &.{ count, 2 * width, dims })) return error.UnexpectedTensor;
++    var up = try cuda.DeviceBuffer.alloc(d, bx_t.bytes(count, 2 * width, dims));
++    errdefer up.free();
++    const dn = try store.hold(try std.fmt.bufPrint(&buf, "{s}.experts.down_proj", .{prefix}));
++    if (!dn.is(.bf16, &.{ count, dims, width })) return error.UnexpectedTensor;
++    var down = try cuda.DeviceBuffer.alloc(d, bx_t.bytes(count, dims, width));
++    errdefer down.free();
++    {
++        var src = try cuda.DeviceBuffer.fromHost(d, gu.bytes);
++        defer src.free();
++        try bx.pack(stream, src.ptr, .{ .stride = 2 * width * dims, .ld = dims, .in_out = false, .half = width }, up.ptr, count, 2 * width, dims);
++        try stream.synchronize();
++    }
++    {
++        var src = try cuda.DeviceBuffer.fromHost(d, dn.bytes);
++        defer src.free();
++        try bx.pack(stream, src.ptr, .{ .stride = dims * width, .ld = width, .in_out = false }, down.ptr, count, dims, width);
++        try stream.synchronize();
++    }
++    return .{ .up = up, .down = down, .up_scale = .{ .d = d, .ptr = 0, .len = 0 }, .down_scale = .{ .d = d, .ptr = 0, .len = 0 }, .width = width, .dims = dims, .count = count, .format = .bf16 };
++}
++
+ /// The layer's format from its first expert's gate weight dtype; the loader's next release returns the borrow.
+ fn formatOf(store: anytype, prefix: []const u8) !cuda.experts.Format {
+     var buf: [512]u8 = undefined;
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index 9db6a920b..e13d0d833 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -65,6 +65,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
+             try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
+         },
+         .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots),
++        .bf16 => try bf16(self.k, self.stream, picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots, e, skip),
+         else => return error.UnsupportedQuantization,
+     }
+     if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
+@@ -85,6 +86,16 @@ fn ownPicks(self: anytype, picks: u64, out: u64, pairs: usize, first: usize, cou
+     return out;
+ }
+ 
++/// BF16 SwiGLU pairs at NVFP4's decode/prompt tile: `act` bf16, `out` fp32; the shared slot (`skip`) is skipped.
++fn bf16(k: *const Kernels, stream: cuda.Stream, picks: u64, x: u64, layer: cuda.experts.Layer, plan: cuda.grouped.Plan, pairs: usize, n: usize, out: u64, act: u64, slot_n: usize, e: usize, skip: i32) !void {
++    const prompt = nvfp4_tile.size(k, n) != 16;
++    const tile: usize = if (prompt) cuda.experts.promptTile(.bf16) else 16;
++    try k.router.route(stream, picks, pairs, e, tile, plan);
++    const items = cuda.grouped.maxItems(pairs, e, tile);
++    try k.bf16.run(stream, prompt, .up, .{ .x = x, .stride = layer.dims, .slots = slot_n }, layer, plan, act, items, skip);
++    try k.bf16.run(stream, prompt, .down_f32, .{ .x = act, .stride = layer.width }, layer, plan, out, items, skip);
++}
++
+ /// Block-FP8 pairs (W8A16) at NVFP4's decode/prompt tile: `act` bf16, `out` fp32; the shared slot is skipped.
+ pub fn fp8(k: *const Kernels, stream: cuda.Stream, picks: u64, x: u64, layer: cuda.experts.Layer, plan: cuda.grouped.Plan, pairs: usize, n: usize, out: u64, act: u64, slot_n: usize) !void {
+     if (layer.format != .fp8g) return error.UnsupportedQuantization;
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+index 2be423e96..8f5a034ff 100644
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -331,8 +331,8 @@ pub fn eosOf(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8) !i64 {
+     return cfg.eos;
+ }
+ 
+-/// A table's row format: MLX affine words, NVFP4 codes with E4M3 group scales, or FP8 rows with one table scale.
+-pub const Format = enum { mlx, nvfp4, fp8 };
++/// A table's row format: MLX affine words, NVFP4 codes with E4M3 group scales, FP8 rows with one table scale, or BF16.
++pub const Format = enum { mlx, nvfp4, fp8, bf16 };
+ 
+ /// The n-gram table held open for an engine's life: the hash, the scale, and each shard's slices of its mapped file.
+ pub const Ngram = struct {
+@@ -347,6 +347,7 @@ pub const Ngram = struct {
+     format: Format = .mlx,
+     tables: [max_shards]core.nvfp4_rows.Table = undefined,
+     tables8: [max_shards]ple_fp8.Table = undefined,
++    tables16: [max_shards]@import("cuda_ple_bf16.zig").Table = undefined,
+     readers: [max_shards]ple_reader.Reader = undefined,
+     read_mode: ple_reader.Mode = .mmap,
+     warm_ahead: bool = false,
+@@ -391,6 +392,7 @@ pub const Ngram = struct {
+             .mlx => try tableScale(gpa, io, model_dir, wm),
+             .nvfp4 => try readScale(gpa, io, model_dir, wm, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale_2", true),
+             .fp8 => try readScale(gpa, io, model_dir, wm, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale", true),
++            .bf16 => 1,
+         };
+         const dh = g.hash.dh;
+         var key: [180]u8 = undefined;
+@@ -415,6 +417,7 @@ pub const Ngram = struct {
+                 .mlx => .u32,
+                 .nvfp4 => .u8,
+                 .fp8 => .f8_e4m3,
++                .bf16 => .bf16,
+             };
+             const w = try file.tensor(try partNameFor(&key, shard, nested, "weight", modelopt), dtype);
+             const expected_rows: usize = @intCast(g.hash.starts[shard + 1] - g.hash.starts[shard]);
+@@ -468,6 +471,7 @@ pub const Ngram = struct {
+             .nvfp4 => bytes += advise(g.tables[shard].codes) + advise(g.tables[shard].scales),
+             .mlx => bytes += advise(g.w[shard]) + advise(g.s[shard]) + advise(g.b[shard]),
+             .fp8 => bytes += advise(g.tables8[shard].codes),
++            .bf16 => bytes += advise(g.tables16[shard].bytes),
+         };
+         std.debug.print("n-gram table: {d:.1} GiB read ahead into the page cache\n", .{@as(f64, @floatFromInt(bytes)) / (1 << 30)});
+     }
+@@ -492,8 +496,10 @@ pub const Ngram = struct {
+             const row = out[i * dh ..][0..dh];
+             switch (g.format) {
+                 .mlx => try @import("cuda_tfq3.zig").dequantPleRow(g.bits[loc.shard], g.w[loc.shard], g.s[loc.shard], g.b[loc.shard], dh, loc.local, row),
+-                .nvfp4, .fp8 => if (g.read_mode == .pread)
++                .nvfp4, .fp8, .bf16 => if (g.read_mode == .pread)
+                     try g.readers[loc.shard].read(g.gpa, loc.local, row)
++                else if (g.format == .bf16)
++                    try g.tables16[loc.shard].gather(&.{loc.local}, row)
+                 else if (g.format == .fp8)
+                     try g.tables8[loc.shard].gather(&.{loc.local}, row)
+                 else
+@@ -585,13 +591,8 @@ test {
+     _ = @import("cuda_ple_nvfp4_test.zig");
+     _ = @import("cuda_ple_pool.zig");
+     _ = @import("cuda_ple_pool_gather_test.zig");
+-}
+-
+-test {
+     _ = @import("cuda_ple_gather.zig");
+-}
+-
+-test {
++    _ = @import("cuda_ple_bf16.zig");
+     _ = ple_reader;
+     _ = ple_fp8;
+     _ = @import("cuda_ple_ahead.zig");
+diff --git a/zig/src/families/flashnext/cuda_ple_ahead.zig b/zig/src/families/flashnext/cuda_ple_ahead.zig
+index 9024b2631..d8f0521d3 100644
+--- a/zig/src/families/flashnext/cuda_ple_ahead.zig
++++ b/zig/src/families/flashnext/cuda_ple_ahead.zig
+@@ -2,7 +2,7 @@
+ const std = @import("std");
+ const ple = @import("cuda_ple.zig");
+ pub fn warm(g: anytype, tokens: []const u32, from: usize, to: usize) void {
+-    if (!g.warm_ahead or (g.format != .nvfp4 and g.format != .fp8) or from >= to or to > tokens.len or from < g.hash.n - 1) return;
++    if (!g.warm_ahead or g.format == .mlx or from >= to or to > tokens.len or from < g.hash.n - 1) return;
+     var history: [ple.max_n]i64 = undefined;
+     const hist = history[0 .. g.hash.n - 1];
+     for (tokens[from - hist.len .. from], hist) |token, *h| h.* = token;
+diff --git a/zig/src/families/flashnext/cuda_ple_bf16.zig b/zig/src/families/flashnext/cuda_ple_bf16.zig
+new file mode 100644
+index 000000000..95c31f164
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_ple_bf16.zig
+@@ -0,0 +1,36 @@
++//! BF16 n-gram rows as the checkpoint stores them: a row's bytes copied as they are, no scale.
++const std = @import("std");
++const core = @import("core");
++
++pub const Error = error{ BadBf16Table, BadBf16Rows };
++
++pub const Table = struct {
++    bytes: []const u8,
++    rows: usize,
++    width: usize,
++
++    pub fn init(weight: core.safetensors.Tensor) Error!Table {
++        if (weight.rank != 2 or weight.dtype != .bf16 or weight.dim(0) == 0 or weight.dim(1) == 0) return error.BadBf16Table;
++        const size = std.math.mul(usize, weight.dim(0), weight.dim(1) * 2) catch return error.BadBf16Table;
++        if (weight.bytes.len != size) return error.BadBf16Table;
++        return .{ .bytes = weight.bytes, .rows = weight.dim(0), .width = weight.dim(1) };
++    }
++
++    /// Token-major requested rows copied from the mapped table.
++    pub fn gather(t: Table, ids: []const usize, out: []u16) Error!void {
++        if (out.len != ids.len * t.width) return error.BadBf16Rows;
++        for (ids, 0..) |id, row| {
++            if (id >= t.rows) return error.BadBf16Rows;
++            @memcpy(std.mem.sliceAsBytes(out[row * t.width ..][0..t.width]), t.bytes[id * t.width * 2 ..][0 .. t.width * 2]);
++        }
++    }
++};
++
++test "a BF16 table copies the requested rows in request order" {
++    const words = [_]u16{ 1, 2, 3, 4, 5, 6 };
++    const t: Table = .{ .bytes = std.mem.sliceAsBytes(&words), .rows = 3, .width = 2 };
++    var out: [4]u16 = undefined;
++    try t.gather(&.{ 2, 0 }, &out);
++    try std.testing.expectEqualSlices(u16, &.{ 5, 6, 1, 2 }, &out);
++    try std.testing.expectError(error.BadBf16Rows, t.gather(&.{3}, out[0..2]));
++}
+diff --git a/zig/src/families/flashnext/cuda_ple_fp8.zig b/zig/src/families/flashnext/cuda_ple_fp8.zig
+index 638e9dee7..b585239f1 100644
+--- a/zig/src/families/flashnext/cuda_ple_fp8.zig
++++ b/zig/src/families/flashnext/cuda_ple_fp8.zig
+@@ -77,12 +77,20 @@ pub fn format(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, wm: std.json.
+     return switch (t.dtype) {
+         .u8 => .nvfp4,
+         .f8_e4m3 => .fp8,
++        .bf16 => .bf16,
+         else => error.UnexpectedTensor,
+     };
+ }
+ 
+ /// One shard's ModelOpt table (NVFP4 with E4M3 scales a 16 values, or FP8 rows) and its positional reader.
+ pub fn openShard(g: *ple.Ngram, file: *ple.Open, shard: usize, nested: bool, w: Tensor) !void {
++    if (g.format == .bf16) {
++        const table = try @import("cuda_ple_bf16.zig").Table.init(w);
++        if (table.width != g.hash.dh) return error.UnexpectedTensor;
++        g.tables16[shard] = table;
++        g.readers[shard] = ple_reader.Reader.initBf16(&file.file, file.io, table);
++        return;
++    }
+     if (g.format == .fp8) {
+         // Shards open in order and share the scale. The first file owns the LUT through Ngram.deinit.
+         const lut: *const Lut = if (shard == 0) blk: {
+diff --git a/zig/src/families/flashnext/cuda_ple_reader.zig b/zig/src/families/flashnext/cuda_ple_reader.zig
+index a21a6ac27..fcc526611 100644
+--- a/zig/src/families/flashnext/cuda_ple_reader.zig
++++ b/zig/src/families/flashnext/cuda_ple_reader.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const core = @import("core");
+ const fp8 = @import("cuda_ple_fp8.zig");
++const bf16 = @import("cuda_ple_bf16.zig");
+ pub const Mode = enum { mmap, pread };
+ /// A row's bytes in the shard file.
+ pub const Span = struct { at: u64, len: u64 };
+@@ -10,7 +11,7 @@ pub const Reader = struct {
+     io: std.Io,
+     codes_at: u64,
+     scales_at: u64,
+-    table: union(enum) { nvfp4: core.nvfp4_rows.Table, fp8: fp8.Table },
++    table: union(enum) { nvfp4: core.nvfp4_rows.Table, fp8: fp8.Table, bf16: bf16.Table },
+     pub fn init(file: *const core.safetensors.File, io: std.Io, table: core.nvfp4_rows.Table) Reader {
+         const base = @intFromPtr(file.map.memory.ptr);
+         return .{ .file = file.file, .io = io, .codes_at = @intFromPtr(table.codes.ptr) - base, .scales_at = @intFromPtr(table.scales.ptr) - base, .table = .{ .nvfp4 = table } };
+@@ -19,11 +20,16 @@ pub const Reader = struct {
+     pub fn initFp8(file: *const core.safetensors.File, io: std.Io, table: fp8.Table) Reader {
+         return .{ .file = file.file, .io = io, .codes_at = @intFromPtr(table.codes.ptr) - @intFromPtr(file.map.memory.ptr), .scales_at = 0, .table = .{ .fp8 = table } };
+     }
+-    /// A row's codes, then its scales (empty for FP8).
++    /// A BF16 table: a row's bytes as stored.
++    pub fn initBf16(file: *const core.safetensors.File, io: std.Io, table: bf16.Table) Reader {
++        return .{ .file = file.file, .io = io, .codes_at = @intFromPtr(table.bytes.ptr) - @intFromPtr(file.map.memory.ptr), .scales_at = 0, .table = .{ .bf16 = table } };
++    }
++    /// A row's codes, then its scales (empty for FP8 and BF16).
+     pub fn spans(r: Reader, row: usize) [2]Span {
+         const codes: u64, const scales: u64 = switch (r.table) {
+             .nvfp4 => |t| .{ t.width / 2, t.width / 16 },
+             .fp8 => |t| .{ t.width, 0 },
++            .bf16 => |t| .{ t.width * 2, 0 },
+         };
+         return .{ .{ .at = r.codes_at + row * codes, .len = codes }, .{ .at = r.scales_at + row * scales, .len = scales } };
+     }
+@@ -38,6 +44,7 @@ pub const Reader = struct {
+                 if (row >= t.rows or out.len != t.width) return error.BadFp8Rows;
+                 if (overlap(dest, t.codes) or overlap(dest, std.mem.asBytes(t.lut))) return error.AliasedFp8Rows;
+             },
++            .bf16 => |t| if (row >= t.rows or out.len != t.width) return error.BadBf16Rows,
+         }
+         const at = r.spans(row);
+         var stack: [512]u8 = undefined;
+@@ -54,6 +61,7 @@ pub const Reader = struct {
+                 try local.gather(&.{0}, out);
+             },
+             .fp8 => |t| fp8.decodeRow(t.lut, codes, out),
++            .bf16 => @memcpy(dest, codes),
+         }
+     }
+     pub fn hint(r: Reader, row: usize) void {
+diff --git a/zig/src/families/flashnext/cuda_prompt_load.zig b/zig/src/families/flashnext/cuda_prompt_load.zig
+index 4cc057cce..8425e4f9c 100644
+--- a/zig/src/families/flashnext/cuda_prompt_load.zig
++++ b/zig/src/families/flashnext/cuda_prompt_load.zig
+@@ -431,7 +431,7 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+     if (@import("cuda_tfq3.zig").layerFile(gpa, store.io, store.dir, root)) |tffpw_path| {
+         defer gpa.free(tffpw_path);
+         native_experts = try @import("cuda_tfq3.zig").loadMixedRank(gpa, driver, store, mlp_root, tffpw_path, try @import("cuda_tfq3.zig").expectedLayer(root), world, rank, cut != null);
+-    } else if (store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.weight", .{mlp_root}))) {
++    } else if (store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.weight", .{mlp_root})) or store.has(try std.fmt.bufPrint(&buf, "{s}.experts.gate_up_proj", .{mlp_root}))) {
+         native_experts = try mixed.load(gpa, driver, store, mlp_root, world, rank, cut != null);
+     } else {
+         if (world != 1 or rank != 0) return error.UnsupportedQuantization;

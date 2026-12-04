@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:20:28 +0700
+Subject: [PATCH 4/4] server: read the tokenizer from tokenizer-compat/ when
+ the root has none
+
+Qwen4 releases keep tiktoken.model at the root and the Hugging Face
+tokenizer.json, its config and chat template in tokenizer-compat/. When only
+that folder holds a tokenizer.json the text side reads all of them there;
+config.json and the EOS documents stay the checkpoint's. The kept prompt
+identity folds tokenizer-compat/'s files too (unchanged for other folders).
+---
+ zig/src/native/disk_identity.zig |  9 +++++----
+ zig/src/server/hf_text.zig       | 12 +++++++-----
+ zig/src/server/hf_text_files.zig | 25 +++++++++++++++++++++++++
+ 3 files changed, 37 insertions(+), 9 deletions(-)
+
+diff --git a/zig/src/native/disk_identity.zig b/zig/src/native/disk_identity.zig
+index df5ce93d7..2740a02a6 100644
+--- a/zig/src/native/disk_identity.zig
++++ b/zig/src/native/disk_identity.zig
+@@ -9,19 +9,20 @@ pub const tfq3_table_bytes = 10816;
+ /// Prompt-file bytes, config/index bytes and stamps of every indexed or top-level safetensors shard.
+ const prompt_files = [_][]const u8{ "tokenizer.json", "tokenizer_config.json", "tokenizer.model", "chat_template.jinja", "chat_template.json" };
+ 
+-/// The tokenizer's and template's bytes: missing optional files leave no entry.
++/// The tokenizer and template bytes, then tokenizer-compat/'s (hf_text_files.textDir); missing files add nothing.
+ pub fn promptFiles(h: anytype, a: Allocator, io: std.Io, dir: []const u8) !void {
+-    for (prompt_files) |name| {
+-        const path = try std.fs.path.join(a, &.{ dir, name });
++    for ([_][]const u8{ "", "tokenizer-compat/" }) |sub| for (prompt_files) |name| {
++        const path = try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ dir, sub, name });
+         defer a.free(path);
+         const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 28)) catch |e| switch (e) {
+             error.FileNotFound => continue,
+             else => return e,
+         };
+         defer a.free(bytes);
++        h.update(sub);
+         h.update(name);
+         h.update(bytes);
+-    }
++    };
+ }
+ 
+ /// Config/index bytes and every shard stamp, behind the checkpoint's prompt-file identity.
+diff --git a/zig/src/server/hf_text.zig b/zig/src/server/hf_text.zig
+index 945490b5c..b4e6abc17 100644
+--- a/zig/src/server/hf_text.zig
++++ b/zig/src/server/hf_text.zig
+@@ -71,15 +71,17 @@ pub const HfText = struct {
+             };
+             return t;
+         };
+-        var read: []const u8 = dir;
+-        t.tok = openTokenizer(io, a, gpa, try @import("zonos_request").release.tokenizerAt(a, io, dir), &read) catch |e| {
++        // the tokenizer side (tokenizer.json, its config, the templates); config.json and EOS stay the checkpoint's
++        const text_dir = try files.textDir(io, a, dir);
++        var read: []const u8 = text_dir;
++        t.tok = openTokenizer(io, a, gpa, try @import("zonos_request").release.tokenizerAt(a, io, text_dir), &read) catch |e| {
+             problem.* = try std.fmt.allocPrint(pa, "cannot read {s}/tokenizer.json ({s})", .{ read, @errorName(e) });
+             return error.Load;
+         };
+         errdefer t.tok.deinit();
+         // each request renders its chat up to three times, and a chat's earlier messages come back every turn
+         t.tok.memo = try tokenizer.Memo.create(std.heap.smp_allocator, 64 << 20);
+-        const config = readJson(io, a, dir, "tokenizer_config.json");
++        const config = readJson(io, a, text_dir, "tokenizer_config.json");
+         // a Clef checkpoint's tokenizer splits words with the regex this field publishes, not tokenizer.json's
+         const clef = if (std.fs.path.join(a, &.{ dir, "joint_head_config.json" })) |head| if (std.Io.Dir.cwd().access(io, head, .{})) |_| true else |_| false else |_| false;
+         if (clef and config == .object) if (config.object.get("pretokenize_regex")) |re| {
+@@ -134,7 +136,7 @@ pub const HfText = struct {
+                 return error.Load;
+             };
+             t.overridden = true;
+-        } else try t.readTemplates(io, a, dir, config);
++        } else try t.readTemplates(io, a, text_dir, config);
+         if (template_override == null) t.source = @import("hf_text_parse.zig").builtIn(model_config, t.source) orelse t.source;
+         // DeepSeek-V4.x releases ship encoding.py, not Jinja: a checkpoint's Jinja is a third party's (--chat-template)
+         if (t.native_deepseek) {
+@@ -149,7 +151,7 @@ pub const HfText = struct {
+             problem.* = try std.fmt.allocPrint(pa, "invalid checkpoint EOS ({s})", .{@errorName(e)});
+             return error.Load;
+         };
+-        try t.readPostProcessor(io, a, dir);
++        try t.readPostProcessor(io, a, text_dir);
+         if (t.source.len > 0) {
+             var diag: template.Diag = .{};
+             defer if (diag.msg.len > 0) gpa.free(diag.msg);
+diff --git a/zig/src/server/hf_text_files.zig b/zig/src/server/hf_text_files.zig
+index 572612a9c..a96e75f65 100644
+--- a/zig/src/server/hf_text_files.zig
++++ b/zig/src/server/hf_text_files.zig
+@@ -21,6 +21,15 @@ pub fn readEosJson(io: std.Io, a: Allocator, dir: []const u8, name: []const u8,
+     return doc;
+ }
+ 
++/// Where the tokenizer side lives: `dir`, or its tokenizer-compat/ when only that holds a tokenizer.json (Qwen4).
++pub fn textDir(io: std.Io, a: Allocator, dir: []const u8) Allocator.Error![]const u8 {
++    const own = try std.fs.path.join(a, &.{ dir, "tokenizer.json" });
++    if (std.Io.Dir.cwd().access(io, own, .{})) |_| return dir else |_| {}
++    const compat = try std.fs.path.join(a, &.{ dir, "tokenizer-compat" });
++    const file = try std.fs.path.join(a, &.{ compat, "tokenizer.json" });
++    return if (std.Io.Dir.cwd().access(io, file, .{})) |_| compat else |_| dir;
++}
++
+ /// The checkpoint's tokenizer.json, else the tokenizer/ folder a pipeline keeps it in; `path` names what was read.
+ pub fn openTokenizer(io: std.Io, a: Allocator, gpa: Allocator, dir: []const u8, path: *[]const u8) !tokenizer.Tokenizer {
+     path.* = dir;
+@@ -86,6 +95,22 @@ test "tokenizer.json: a folder holding only tokenizer/ is opened there and `path
+     try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ dir, "tokenizer" }), path);
+ }
+ 
++test "textDir: the root's tokenizer.json wins, else tokenizer-compat/'s, else the root" {
++    const io = std.testing.io;
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
++    try std.testing.expectEqualStrings(dir, try textDir(io, a, dir));
++    try tmp.dir.createDirPath(io, "tokenizer-compat");
++    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = mini });
++    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ dir, "tokenizer-compat" }), try textDir(io, a, dir));
++    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = mini });
++    try std.testing.expectEqualStrings(dir, try textDir(io, a, dir));
++}
++
+ test "tokenizer.json: neither place has it, so the loader's own error is the answer" {
+     const io = std.testing.io;
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

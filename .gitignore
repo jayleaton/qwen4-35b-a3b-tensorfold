@@ -1,0 +1,3 @@
+# the kit's per-recipe records: machine-local, never proof
+.recipe/
+__pycache__/

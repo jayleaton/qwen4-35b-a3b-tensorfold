@@ -1,0 +1,10 @@
+[
+ {"id": "chat-capital", "chat": true, "messages": [{"role": "user", "content": "What is the capital of Australia? Answer in one sentence."}], "template_kwargs": {"enable_thinking": false}},
+ {"id": "chat-explain", "chat": true, "messages": [{"role": "user", "content": "Explain in three short bullet points why the sky is blue."}], "template_kwargs": {"enable_thinking": false}},
+ {"id": "chat-think", "chat": true, "messages": [{"role": "user", "content": "If a train travels 120 km in 1.5 hours, what is its average speed?"}]},
+ {"id": "code-fib", "chat": true, "messages": [{"role": "user", "content": "Write a Python function that returns the n-th Fibonacci number iteratively."}], "template_kwargs": {"enable_thinking": false}},
+ {"id": "raw-story", "text": "Once upon a time, in a small village by the sea, there lived", "no_stop": true},
+ {"id": "raw-code", "text": "def quicksort(arr):\n    \"\"\"Sort a list using quicksort.\"\"\"\n", "no_stop": true},
+ {"id": "raw-repeat", "text": "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown", "no_stop": true},
+ {"id": "raw-list", "text": "Here is a list of the planets in our solar system, in order from the Sun:\n1.", "no_stop": true}
+]

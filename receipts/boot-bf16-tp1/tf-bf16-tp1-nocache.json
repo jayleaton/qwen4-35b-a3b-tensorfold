@@ -1,0 +1,113 @@
+[
+ {
+  "id": "chat-capital",
+  "steps": 10,
+  "misses": []
+ },
+ {
+  "id": "chat-explain",
+  "steps": 64,
+  "misses": [
+   {
+    "step": 4,
+    "margin": 2.875,
+    "got_rank": 2,
+    "got_gap": 3.125
+   },
+   {
+    "step": 7,
+    "margin": 0.25,
+    "got_rank": 1,
+    "got_gap": 0.25
+   },
+   {
+    "step": 10,
+    "margin": 0.125,
+    "got_rank": 1,
+    "got_gap": 0.125
+   },
+   {
+    "step": 16,
+    "margin": 0.125,
+    "got_rank": 1,
+    "got_gap": 0.125
+   }
+  ]
+ },
+ {
+  "id": "chat-think",
+  "steps": 64,
+  "misses": [
+   {
+    "step": 42,
+    "margin": 0.25,
+    "got_rank": 1,
+    "got_gap": 0.25
+   },
+   {
+    "step": 44,
+    "margin": 0.375,
+    "got_rank": 1,
+    "got_gap": 0.375
+   }
+  ]
+ },
+ {
+  "id": "code-fib",
+  "steps": 64,
+  "misses": [
+   {
+    "step": 8,
+    "margin": 0.375,
+    "got_rank": 1,
+    "got_gap": 0.375
+   },
+   {
+    "step": 37,
+    "margin": 0.625,
+    "got_rank": 1,
+    "got_gap": 0.625
+   }
+  ]
+ },
+ {
+  "id": "raw-story",
+  "steps": 64,
+  "misses": [
+   {
+    "step": 9,
+    "margin": 0.25,
+    "got_rank": 1,
+    "got_gap": 0.25
+   },
+   {
+    "step": 42,
+    "margin": 0.125,
+    "got_rank": 1,
+    "got_gap": 0.125
+   }
+  ]
+ },
+ {
+  "id": "raw-code",
+  "steps": 64,
+  "misses": []
+ },
+ {
+  "id": "raw-repeat",
+  "steps": 64,
+  "misses": []
+ },
+ {
+  "id": "raw-list",
+  "steps": 64,
+  "misses": [
+   {
+    "step": 31,
+    "margin": 0.5,
+    "got_rank": 1,
+    "got_gap": 0.5
+   }
+  ]
+ }
+]

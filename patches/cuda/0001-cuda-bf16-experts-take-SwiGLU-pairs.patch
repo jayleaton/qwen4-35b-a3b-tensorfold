@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:19:54 +0700
+Subject: [PATCH 1/4] cuda: bf16 experts take SwiGLU pairs
+
+Bf16Experts was relu^2 only. M = 2 reads a gate block then its up block per
+32-column unit (the pack's half > 0 interleaves a gate-then-up matrix), with
+the SwiGLU epilogue experts.cuh uses; relu^2 entries keep their bits.
+---
+ zig/kernels/cuda/experts_bf16.cu | 54 +++++++++++++++++++-------------
+ zig/src/cuda/experts.zig         |  2 +-
+ zig/src/cuda/experts_bf16.zig    | 19 ++++++-----
+ 3 files changed, 45 insertions(+), 30 deletions(-)
+
+diff --git a/zig/kernels/cuda/experts_bf16.cu b/zig/kernels/cuda/experts_bf16.cu
+index df6d756ec..c8b1b890d 100644
+--- a/zig/kernels/cuda/experts_bf16.cu
++++ b/zig/kernels/cuda/experts_bf16.cu
+@@ -1,4 +1,4 @@
+-// Ours: grouped bf16 experts on mma-fragment blocks; a row's sums chain in input order, whatever its tile or form.
++// Ours: grouped bf16 experts on mma-fragment blocks (M = 2: a SwiGLU unit's gate then up block); sums in input order.
+ 
+ #include <cuda_bf16.h>
+ #include <stdint.h>
+@@ -12,7 +12,7 @@ constexpr int WV = 4;  // uint4 a lane a block
+ __device__ __forceinline__ uint4 ld_w(const uint4* p) { return tf_common::ld_nc(p); }
+ 
+ // RT row tiles of 16 pairs share each block's fragments; a unit is one item's 32-column block.
+-template <int EPI, int RT, int WARPS>
++template <int EPI, int M, int RT, int WARPS>
+ __device__ __forceinline__ void body(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                                      const uint4* __restrict__ W, int KG, int NB, const int* __restrict__ items,
+                                      const int* __restrict__ counts, const int* __restrict__ members,
+@@ -23,7 +23,7 @@ __device__ __forceinline__ void body(const __nv_bfloat16* __restrict__ X, int x_
+     const int it = unit / NB, cb = unit - it * NB;
+     const int e = __ldg(items + 3 * it), first = __ldg(items + 3 * it + 1), cnt = __ldg(items + 3 * it + 2);
+     if (e == skip) continue;
+-    const uint4* blk = W + ((size_t)e * NB + cb) * (size_t)KG * (32 * WV) + lane;
++    const uint4* blk = W + ((size_t)e * NB + cb) * M * (size_t)KG * (32 * WV) + lane;
+     for (int r0 = 0; r0 < cnt; r0 += 16 * RT) {
+       bool v[RT][2];
+       int pr[RT][2];
+@@ -37,16 +37,20 @@ __device__ __forceinline__ void body(const __nv_bfloat16* __restrict__ X, int x_
+           pr[r][h] = v[r][h] ? __ldg(members + first + i) : 0;
+           x[r][h] = X + (size_t)(slots ? pr[r][h] / slots : pr[r][h]) * x_stride + 4 * t;
+         }
+-      float acc[1][RT][NTW][4];
++      float acc[M][RT][NTW][4];
+ #pragma unroll
+-      for (int r = 0; r < RT; ++r)
++      for (int m = 0; m < M; ++m)
+ #pragma unroll
+-        for (int j = 0; j < NTW; ++j) acc[0][r][j][0] = acc[0][r][j][1] = acc[0][r][j][2] = acc[0][r][j][3] = 0.f;
++        for (int r = 0; r < RT; ++r)
++#pragma unroll
++          for (int j = 0; j < NTW; ++j) acc[m][r][j][0] = acc[m][r][j][1] = acc[m][r][j][2] = acc[m][r][j][3] = 0.f;
+       const uint2 zero = make_uint2(0u, 0u);
+       for (int g = 0; g < KG; ++g) {
+-        uint4 w[NTW];
++        uint4 w[M][NTW];
+ #pragma unroll
+-        for (int j = 0; j < NTW; ++j) w[j] = ld_w(blk + (size_t)g * (32 * WV) + 32 * j);
++        for (int m = 0; m < M; ++m)
++#pragma unroll
++          for (int j = 0; j < NTW; ++j) w[m][j] = ld_w(blk + ((size_t)m * KG + g) * (32 * WV) + 32 * j);
+ #pragma unroll
+         for (int r = 0; r < RT; ++r) {
+           uint2 xa[2], xb[2];
+@@ -58,13 +62,15 @@ __device__ __forceinline__ void body(const __nv_bfloat16* __restrict__ X, int x_
+ #pragma unroll
+           for (int q = 0; q < 2; ++q)
+ #pragma unroll
+-            for (int j = 0; j < NTW; ++j)
+-              mma(acc[0][r][j], xa[q].x, xb[q].x, xa[q].y, xb[q].y, q ? w[j].z : w[j].x, q ? w[j].w : w[j].y);
++            for (int m = 0; m < M; ++m)
++#pragma unroll
++              for (int j = 0; j < NTW; ++j)
++                mma(acc[m][r][j], xa[q].x, xb[q].x, xa[q].y, xb[q].y, q ? w[m][j].z : w[m][j].x, q ? w[m][j].w : w[m][j].y);
+         }
+       }
+ #pragma unroll
+       for (int r = 0; r < RT; ++r)
+-        epilogue<EPI, 1, RT>(acc, r, out, N, cb * COLS + 2 * t, pr[r][0], pr[r][1], v[r][0], v[r][1], 0.f);
++        epilogue<EPI, M, RT>(acc, r, out, N, cb * COLS + 2 * t, pr[r][0], pr[r][1], v[r][0], v[r][1], 0.f);
+     }
+   }
+ }
+@@ -72,23 +78,26 @@ __device__ __forceinline__ void body(const __nv_bfloat16* __restrict__ X, int x_
+ }  // namespace tf_bf16_experts
+ 
+ // Decode (items of up to 16 pairs) and prompt (up to 64) entries per epilogue: the NVFP4 entries' arguments, no scales.
+-#define TF_BF16_EXPERTS(NAME, EPI, RT, WARPS)                                                                         \
++#define TF_BF16_EXPERTS(NAME, EPI, M, RT, WARPS)                                                                         \
+   extern "C" __global__ void __launch_bounds__(WARPS * 32)                                                           \
+       NAME(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W, int KG, int NB, \
+            const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,           \
+            void* __restrict__ out, int N, int skip) {                                                                \
+-    tf_bf16_experts::body<EPI, RT, WARPS>(X, x_stride, slots, W, KG, NB, items, counts, members, out, N, skip);     \
++    tf_bf16_experts::body<EPI, M, RT, WARPS>(X, x_stride, slots, W, KG, NB, items, counts, members, out, N, skip);     \
+   }
+-TF_BF16_EXPERTS(tf_bf16_experts_up, 1, 1, 4)
+-TF_BF16_EXPERTS(tf_bf16_experts_down_f32, 0, 1, 4)
+-TF_BF16_EXPERTS(tf_bf16_experts_down_bf16, 3, 1, 4)
+-TF_BF16_EXPERTS(tf_bf16_experts_prompt_up, 1, 4, 4)
+-TF_BF16_EXPERTS(tf_bf16_experts_prompt_down_f32, 0, 4, 4)
+-TF_BF16_EXPERTS(tf_bf16_experts_prompt_down_bf16, 3, 4, 4)
++TF_BF16_EXPERTS(tf_bf16_experts_up, 1, 1, 1, 4)
++TF_BF16_EXPERTS(tf_bf16_experts_down_f32, 0, 1, 1, 4)
++TF_BF16_EXPERTS(tf_bf16_experts_down_bf16, 3, 1, 1, 4)
++TF_BF16_EXPERTS(tf_bf16_experts_prompt_up, 1, 1, 4, 4)
++TF_BF16_EXPERTS(tf_bf16_experts_prompt_down_f32, 0, 1, 4, 4)
++TF_BF16_EXPERTS(tf_bf16_experts_prompt_down_bf16, 3, 1, 4, 4)
++TF_BF16_EXPERTS(tf_bf16_experts_swiglu_up, 2, 2, 1, 4)
++TF_BF16_EXPERTS(tf_bf16_experts_prompt_swiglu_up, 2, 2, 4, 4)
+ 
+-// The repack, one thread a uint4: matrix e's [k][n] (in_out, x @ W) or [n][k] (nn.Linear) rows into its blocks.
++// The repack, a uint4 a thread: [k][n] (x @ W) or [n][k] rows into blocks; half > 0 alternates gate and up blocks.
+ extern "C" __global__ void tf_bf16_experts_pack(const __nv_bfloat16* __restrict__ src, long long e_stride, int ld,
+-                                                int n0, int k0, int in_out, int n, int k, uint4* __restrict__ dst) {
++                                                int n0, int k0, int in_out, int n, int k, int half,
++                                                uint4* __restrict__ dst) {
+   const int e = blockIdx.y;
+   const long long per = (long long)(n / 32) * (k / 32) * 32 * tf_bf16_experts::WV;
+   const long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+@@ -96,7 +105,8 @@ extern "C" __global__ void tf_bf16_experts_pack(const __nv_bfloat16* __restrict_
+   const int lane = (int)(q % 32), j = (int)(q / 32 % tf_bf16_experts::WV);
+   const long long b = q / (32 * tf_bf16_experts::WV);
+   const int kg = k / 32, g = (int)(b % kg), cb = (int)(b / kg);
+-  const int row = n0 + cb * 32 + 8 * j + (lane >> 2), col = k0 + g * 32 + 4 * (lane & 3);
++  const int base = half > 0 ? (cb >> 1) * 32 + (cb & 1) * half : cb * 32;
++  const int row = n0 + base + 8 * j + (lane >> 2), col = k0 + g * 32 + 4 * (lane & 3);
+   const __nv_bfloat16* s = src + e * e_stride;
+   uint16_t h[8];
+ #pragma unroll
+diff --git a/zig/src/cuda/experts.zig b/zig/src/cuda/experts.zig
+index da4aab8d6..ba0d028b5 100644
+--- a/zig/src/cuda/experts.zig
++++ b/zig/src/cuda/experts.zig
+@@ -36,7 +36,7 @@ pub const Layer = struct {
+     situ: [2]f32 = .{ 0, 0 }, // mxfp4: up's SiTU beta and linear beta (ERNIE 5.5's 4 and 25); 0: no up
+     after: bool = false, // exl3: clamp silu's output (min(silu(g), L): Ling), not its input (silu(min(g, L))); others refuse it
+     relu2: bool = false, // nvfp4: up is one projection under relu^2 (Nemotron), not SwiGLU's gate and up; iq2xxs: always
+-    swiglu: bool = false, // affine4: up is gate and up interleaved per group ([E][NI/32][D/64][2][288]) under SwiGLU
++    swiglu: bool = false, // affine4: gate and up interleaved per group ([E][NI/32][D/64][2][288]); bf16: [E][NI/32][2][D/32] blocks
+     shared: i32 = -1, // affine3: the expert whose tables are 4-bit (a SwiGLU pair at shared_up, down at shared_down)
+     shared_up: u64 = 0,
+     shared_down: u64 = 0,
+diff --git a/zig/src/cuda/experts_bf16.zig b/zig/src/cuda/experts_bf16.zig
+index f585ba087..cb742c1a3 100644
+--- a/zig/src/cuda/experts_bf16.zig
++++ b/zig/src/cuda/experts_bf16.zig
+@@ -1,4 +1,4 @@
+-//! bf16 experts (experts_bf16.cu): a checkpoint's bf16 weights in mma fragment blocks, relu^2 up, fp32 or bf16 down.
++//! bf16 experts (experts_bf16.cu): bf16 weights in mma fragment blocks, relu^2 or SwiGLU up, fp32 or bf16 down.
+ const module = @import("module.zig");
+ const launch_ = @import("launch.zig");
+ const stream_ = @import("stream.zig");
+@@ -18,6 +18,7 @@ const Layer = experts.Layer;
+ pub const Bf16Experts = struct {
+     mod: Module,
+     fns: [2][3]Function, // decode, prompt; by Epi
++    swiglu_fns: [2]Function, // decode, prompt: up over a gate and up pair
+     resident: [3]usize, // decode blocks the grid may hold: per SM times SMs
+     pack_fn: Function,
+ 
+@@ -29,6 +30,7 @@ pub const Bf16Experts = struct {
+     pub const symbols = struct {
+         pub const decode = [3][:0]const u8{ "tf_bf16_experts_up", "tf_bf16_experts_down_f32", "tf_bf16_experts_down_bf16" };
+         pub const prompt = [3][:0]const u8{ "tf_bf16_experts_prompt_up", "tf_bf16_experts_prompt_down_f32", "tf_bf16_experts_prompt_down_bf16" };
++        pub const swiglu = [2][:0]const u8{ "tf_bf16_experts_swiglu_up", "tf_bf16_experts_prompt_swiglu_up" };
+         pub const pack = "tf_bf16_experts_pack";
+     };
+ 
+@@ -36,7 +38,8 @@ pub const Bf16Experts = struct {
+         if (!kernels.available) return error.BuiltWithoutKernels;
+         var mod = try Module.load(d, kernels.experts_bf16);
+         errdefer mod.unload();
+-        var e: Bf16Experts = .{ .mod = mod, .fns = undefined, .resident = undefined, .pack_fn = try mod.function(symbols.pack) };
++        var e: Bf16Experts = .{ .mod = mod, .fns = undefined, .swiglu_fns = undefined, .resident = undefined, .pack_fn = try mod.function(symbols.pack) };
++        for (symbols.swiglu, 0..) |n, i| e.swiglu_fns[i] = try mod.function(n);
+         for (symbols.decode, symbols.prompt, 0..) |dn, pn, i| {
+             e.fns[0][i] = try mod.function(dn);
+             e.fns[1][i] = try mod.function(pn);
+@@ -51,7 +54,7 @@ pub const Bf16Experts = struct {
+ 
+     /// One call on a plan of at most `items` items: 16 pairs an item in decode, 64 in a prompt.
+     pub fn run(e: *const Bf16Experts, s: Stream, prompt: bool, epi: Epi, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32) !void {
+-        if (!l.relu2 or l.swiglu or l.limit != 0) return error.OptionNotBuilt;
++        if (l.relu2 == l.swiglu or l.limit != 0) return error.OptionNotBuilt; // one activation, no clamp
+         if (l.width % 32 != 0 or l.dims % 32 != 0) return error.UnexpectedShape; // whole blocks, as pack takes
+         const up = epi == .up;
+         const kg = (if (up) l.dims else l.width) / 32;
+@@ -70,7 +73,8 @@ pub const Bf16Experts = struct {
+         for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
+         a.add(@as(i32, @intCast(if (up) l.width else l.dims)));
+         a.add(skip);
+-        try launch_.launch(e.fns[@intFromBool(prompt)][ei], .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = warps * 32, .y = 1, .z = 1 } }, s, &a);
++        const f = if (up and l.swiglu) e.swiglu_fns[@intFromBool(prompt)] else e.fns[@intFromBool(prompt)][ei];
++        try launch_.launch(f, .{ .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 }, .block = .{ .x = warps * 32, .y = 1, .z = 1 } }, s, &a);
+     }
+ 
+     /// Bytes of `count` experts' blocks for n outputs from k inputs.
+@@ -78,8 +82,8 @@ pub const Bf16Experts = struct {
+         return count * (n / cols) * (k / 32) * block;
+     }
+ 
+-    /// A source matrix: experts `stride` apart, rows of `ld`, its first output and input, [k][n] (x @ W) or [n][k].
+-    pub const Source = struct { stride: usize = 0, ld: usize, n0: usize = 0, k0: usize = 0, in_out: bool };
++    /// A source matrix: experts `stride` apart, rows of `ld`, [k][n] or [n][k]; `half` > 0 packs gate-then-up pairs.
++    pub const Source = struct { stride: usize = 0, ld: usize, n0: usize = 0, k0: usize = 0, in_out: bool, half: usize = 0 };
+ 
+     /// `count` bf16 matrices of n outputs from k inputs at `src` into their blocks at `dst` (bytes(count, n, k)).
+     pub fn pack(e: *const Bf16Experts, s: Stream, src: u64, from: Source, dst: u64, count: usize, n: usize, k: usize) !void {
+@@ -88,7 +92,8 @@ pub const Bf16Experts = struct {
+         var a: launch_.Args = .{};
+         a.add(src);
+         a.add(@as(i64, @intCast(from.stride)));
+-        for ([_]usize{ from.ld, from.n0, from.k0, @intFromBool(from.in_out), n, k }) |v| a.add(@as(i32, @intCast(v)));
++        if (from.half != 0 and (2 * from.half != n or from.half % cols != 0)) return error.UnexpectedShape;
++        for ([_]usize{ from.ld, from.n0, from.k0, @intFromBool(from.in_out), n, k, from.half }) |v| a.add(@as(i32, @intCast(v)));
+         a.add(dst);
+         try launch_.launch(e.pack_fn, .{ .grid = .{ .x = @intCast((per + 255) / 256), .y = @intCast(count), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
+     }
