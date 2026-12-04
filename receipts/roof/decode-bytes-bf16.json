@@ -1,0 +1,41 @@
+{
+  "routed_total_gb": 64.42450944,
+  "experts": 256,
+  "top_k": 8,
+  "steps": {
+    "1": {
+      "distinct_experts_a_layer": 8.0,
+      "gb": {
+        "routed": 2.0133,
+        "attn": 2.5946,
+        "hyper-conn": 0.686,
+        "head": 1.0171,
+        "shared": 0.2518,
+        "router": 0.0419,
+        "ple": 0.0421,
+        "other": 0.0,
+        "embed row": 0.0,
+        "n-gram rows (16)": 0.0,
+        "GDN state r/w": 0.1258
+      },
+      "total_gb": 6.772689432
+    },
+    "16": {
+      "distinct_experts_a_layer": 101.96216232138948,
+      "gb": {
+        "routed": 25.6596,
+        "attn": 2.5946,
+        "hyper-conn": 0.686,
+        "head": 1.0171,
+        "shared": 0.2518,
+        "router": 0.0419,
+        "ple": 0.0421,
+        "other": 0.0,
+        "embed row": 0.0001,
+        "n-gram rows (16)": 0.0001,
+        "GDN state r/w": 2.0133
+      },
+      "total_gb": 32.30660150839519
+    }
+  }
+}

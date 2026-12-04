@@ -43,6 +43,23 @@ Receipts: `receipts/kl-nvfp4/`, `receipts/gate-nvfp4/` (every gate but the token
 `receipts/bench-nvfp4/` (4 samples, one token stream each cell; "tokens differ" is against BF16's hashes),
 `receipts/long-context-nvfp4/`.
 
+## Roofs (GB10)
+
+Measured ceilings (`receipts/roof/`): DRAM read 236 GB/s; dense BF16 92.6, FP8 186.8, NVFP4 326.5 TFLOP/s. Bytes a
+decode step reads, NVFP4 x1: routed 0.57 GB, attention (GDN, QSA, indexer) 2.59, hyper-connections 0.69, head 1.02,
+shared expert 0.25, router and PLE 0.08, GDN state 0.13 = 5.33 GB (BF16 6.77). Only the routed experts are NVFP4.
+
+| Case (NVFP4) | Bytes or FLOPs a step | Roof, one target pass a token | Measured (MTP on) | Measured / roof |
+| --- | --- | ---: | ---: | ---: |
+| decode x1 | 5.33 GB | 44.4 tok/s | 64.4 code, 55.6 chat | 145%, 125%; a pass at 66%, 57% of DRAM (2.21 tokens a round) |
+| decode x16, 16 different streams | 13.9 GB (~102 distinct experts a layer) | 273 tok/s | - | - |
+| decode x16, the bench cell (16 copies of one prompt: the same experts) | 7.2 GB (state x16) | 525 tok/s | 499 code, 451 chat | 95%, 86% |
+| cold prefill | 2.0 GFLOP experts at the NVFP4 peak + 3.6 GFLOP dense at the BF16 peak, + ~0.4 attention and GDN | ~20,000 tok/s | 3,460 (8K), 3,370 (32K) | 17% |
+
+BF16 for scale: decode x1 roof 34.9 tok/s (measured 46.5 / 47.3 with MTP), prefill roof ~15,000 tok/s (2,632 at 8K,
+17%). What decode can still win at x1 is the BF16 dense part (attention and head, 3.6 of the 5.33 GB); prefill's gap is
+kernel time, not the roof.
+
 ## Run it
 
 ```sh
@@ -74,6 +91,7 @@ None is proposed upstream from here; the maintainer decides.
 - `receipts/gate-bf16/`, `receipts/bench-bf16/`: `recipe gate` and `recipe bench` on the BF16 profiles.
 - `receipts/kl-nvfp4/`, `receipts/gate-nvfp4/`, `receipts/bench-nvfp4/`, `receipts/long-context-nvfp4/`: NVFP4,
   above.
+- `receipts/roof/`: the GB10's measured ceilings and each checkpoint's bytes a decode step.
 - `receipts/long-context-bf16/`: 3 BF16 streams at a 460,800-token window, and a needle found at 440,041 tokens.
 - `tools/kl_ids.py`, `tools/kl_rows.py`: the KL windows (wikitext-2 test and code) and KL / top-1 between two
   `flashnext-rows` dumps.
