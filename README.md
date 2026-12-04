@@ -44,6 +44,21 @@ Receipts: `receipts/q4check/`, `receipts/kl-nvfp4/`, `receipts/gate-nvfp4/` (eve
 `receipts/bench-nvfp4/` (4 samples, one token stream each cell; "tokens differ" is against BF16's hashes),
 `receipts/long-context-nvfp4/`.
 
+### NVFP4 experts with MXFP8 dense (a speed option, not shipped)
+
+`tools/mxfp8_dense.py` rewrites the NVFP4 checkpoint's attention (GDN, QSA, indexer) and shared expert as MXFP8 (E4M3
+codes, one UE8M0 scale a 32 inputs; TensorFold's native MXFP8 matmul): 320 projections, 23.96 GiB on the device.
+
+| | NVFP4 + MXFP8 dense | NVFP4 |
+| --- | ---: | ---: |
+| q4check teacher: KL / top-1 | 0.0301 / 95.26% | 0.0259 / 95.42% |
+| decode tok/s code x1 / x4 / x16 (MTP on) | 82.5 / 258.3 / 587.8 | 64.4 / 210.7 / 499.2 |
+| decode tok/s chat x1 / x4 / x16 | 69.3 / 220.0 / 514.4 | 55.6 / 183.3 / 450.8 |
+| MTP tokens a round (x1) | 2.03 (102 rounds, 153/207 accepted) | 2.21 |
+| cold prefill 8K | 3,278 | 3,460 |
+
+Receipts: `receipts/q4check/q4check-mxfp8d.json`, `receipts/bench-mxfp8d/default.json` (4 clean samples).
+
 ## Roofs (GB10)
 
 Measured ceilings (`receipts/roof/`): DRAM read 236 GB/s; dense BF16 92.6, FP8 186.8, NVFP4 326.5 TFLOP/s. Bytes a

@@ -1,0 +1,243 @@
+{
+ "schema": 1,
+ "kind": "bench",
+ "testkit": "0.5.12",
+ "kit": "12e393e7616da92fdfe1b7a49ca4fc768d1a74b4",
+ "dev": false,
+ "recipe": "qwen4-35b-a3b-tensorfold-spark",
+ "hardware": "gb10x1",
+ "machine": {
+  "gpu_sku": "NVIDIA GB10",
+  "gpu_count": 1,
+  "power_cap_w": null,
+  "card_topology": "single",
+  "tp": 1,
+  "pp": 1,
+  "arch": "aarch64",
+  "nvme_read_gbps": 0.8
+ },
+ "engine": {
+  "name": "cuda",
+  "rev": "c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0",
+  "tree": "762b4355d41821623fb09ac4d59af43f29121bd3",
+  "series": 7
+ },
+ "written": "2026-12-04T15:46:34Z",
+ "mock": false,
+ "arms": {
+  "default": {
+   "target": "default",
+   "profile": "default",
+   "ranks": 1,
+   "tp": 1,
+   "pp": 1,
+   "args": [
+    "--context",
+    "65536",
+    "--parallel",
+    "16",
+    "--no-update-check"
+   ],
+   "env": {},
+   "experiments": {},
+   "prompt_cache_gib": "engine default",
+   "binary": {
+    "md5": "b8c21c195250ccb2f5563623d13d2605",
+    "sha256": "66c92eeb9c0465bfef22d6884f806f6fc6b5bca8b7fe274563128371cbe2e9f0"
+   }
+  }
+ },
+ "order": [
+  "default",
+  "default",
+  "default",
+  "default"
+ ],
+ "cells": [
+  "decode.code.x1",
+  "decode.chat.x1",
+  "decode.code.x4",
+  "decode.chat.x4",
+  "decode.code.x16",
+  "decode.chat.x16",
+  "cold.8192"
+ ],
+ "bar": 0.03,
+ "samples": [
+  {
+   "arm": "default",
+   "metrics": {
+    "decode.code.x1": 82.35597461222191,
+    "decode.chat.x1": 69.20661237748668,
+    "decode.code.x4": 258.4,
+    "decode.chat.x4": 220.8,
+    "decode.code.x16": 588.9,
+    "decode.chat.x16": 516.6,
+    "cold.8192": 3276
+   },
+   "hashes": {
+    "decode.code.x1": "788633fcc0ec",
+    "decode.chat.x1": "32fe9390dfb6",
+    "decode.code.x4": "788633fcc0eccb2e91257abace71d2994295e222df230494a1f7ead270060ce9",
+    "decode.chat.x4": "32fe9390dfb6463dbb51f0720ac485edf68689907a1613a8b6c75f7b08b4af74",
+    "decode.code.x16": "788633fcc0eccb2e91257abace71d2994295e222df230494a1f7ead270060ce9",
+    "decode.chat.x16": "32fe9390dfb6463dbb51f0720ac485edf68689907a1613a8b6c75f7b08b4af74"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 27.048582309042104,
+   "bench_s": 72.3373166200472,
+   "clients_s": 72.33059180993587,
+   "cell_s": 100.6496664310107,
+   "cache": "not dropped (permission denied)",
+   "salt": "bd39e67b1172-01"
+  },
+  {
+   "arm": "default",
+   "metrics": {
+    "decode.code.x1": 82.8210637560639,
+    "decode.chat.x1": 69.3722945556355,
+    "decode.code.x4": 258.4,
+    "decode.chat.x4": 221.2,
+    "decode.code.x16": 589.3,
+    "decode.chat.x16": 517.4,
+    "cold.8192": 3279
+   },
+   "hashes": {
+    "decode.code.x1": "788633fcc0ec",
+    "decode.chat.x1": "32fe9390dfb6",
+    "decode.code.x4": "788633fcc0eccb2e91257abace71d2994295e222df230494a1f7ead270060ce9",
+    "decode.chat.x4": "32fe9390dfb6463dbb51f0720ac485edf68689907a1613a8b6c75f7b08b4af74",
+    "decode.code.x16": "788633fcc0eccb2e91257abace71d2994295e222df230494a1f7ead270060ce9",
+    "decode.chat.x16": "32fe9390dfb6463dbb51f0720ac485edf68689907a1613a8b6c75f7b08b4af74"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 26.01957741600927,
+   "bench_s": 70.59046212106477,
+   "clients_s": 70.58464507595636,
+   "cell_s": 97.89873968390748,
+   "cache": "not dropped (permission denied)",
+   "salt": "bd39e67b1172-02"
+  },
+  {
+   "arm": "default",
+   "metrics": {
+    "decode.code.x1": 82.5804725331931,
+    "decode.chat.x1": 69.31997220275069,
+    "decode.code.x4": 258.0,
+    "decode.chat.x4": 221.3,
+    "decode.code.x16": 588.1,
+    "decode.chat.x16": 515.8,
+    "cold.8192": 3277
+   },
+   "hashes": {
+    "decode.code.x1": "788633fcc0ec",
+    "decode.chat.x1": "32fe9390dfb6",
+    "decode.code.x4": "788633fcc0eccb2e91257abace71d2994295e222df230494a1f7ead270060ce9",
+    "decode.chat.x4": "32fe9390dfb6463dbb51f0720ac485edf68689907a1613a8b6c75f7b08b4af74",
+    "decode.code.x16": "788633fcc0eccb2e91257abace71d2994295e222df230494a1f7ead270060ce9",
+    "decode.chat.x16": "32fe9390dfb6463dbb51f0720ac485edf68689907a1613a8b6c75f7b08b4af74"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 26.051885214983486,
+   "bench_s": 70.80889263004065,
+   "clients_s": 70.80289318296127,
+   "cell_s": 98.25012402900029,
+   "cache": "not dropped (permission denied)",
+   "salt": "bd39e67b1172-03"
+  },
+  {
+   "arm": "default",
+   "metrics": {
+    "decode.code.x1": 82.07827153385227,
+    "decode.chat.x1": 69.38855434417125,
+    "decode.code.x4": 258.2,
+    "decode.chat.x4": 216.7,
+    "decode.code.x16": 585.0,
+    "decode.chat.x16": 507.6,
+    "cold.8192": 3278
+   },
+   "hashes": {
+    "decode.code.x1": "788633fcc0ec",
+    "decode.chat.x1": "32fe9390dfb6",
+    "decode.code.x4": "788633fcc0eccb2e91257abace71d2994295e222df230494a1f7ead270060ce9",
+    "decode.chat.x4": "32fe9390dfb6463dbb51f0720ac485edf68689907a1613a8b6c75f7b08b4af74",
+    "decode.code.x16": "788633fcc0eccb2e91257abace71d2994295e222df230494a1f7ead270060ce9",
+    "decode.chat.x16": "32fe9390dfb6463dbb51f0720ac485edf68689907a1613a8b6c75f7b08b4af74"
+   },
+   "unequal": 0,
+   "problems": [],
+   "boot_s": 26.02616309397854,
+   "bench_s": 71.73803428304382,
+   "clients_s": 71.73207426117733,
+   "cell_s": 99.04826203500852,
+   "cache": "not dropped (permission denied)",
+   "salt": "bd39e67b1172-04"
+  }
+ ],
+ "verdict": {
+  "a": "default",
+  "b": "default",
+  "bar": 0.03,
+  "verdict": "tokens differ",
+  "quick": false,
+  "primary": "decode.code.x1",
+  "means": {
+   "default": {
+    "decode.code.x1": 82.45894560883279,
+    "decode.chat.x1": 69.32185837001103,
+    "decode.code.x4": 258.25,
+    "decode.chat.x4": 220.0,
+    "decode.code.x16": 587.825,
+    "decode.chat.x16": 514.35,
+    "cold.8192": 3277.5
+   }
+  },
+  "change": {
+   "decode.code.x1": 0.0,
+   "decode.chat.x1": 0.0,
+   "decode.code.x4": 0.0,
+   "decode.chat.x4": 0.0,
+   "decode.code.x16": 0.0,
+   "decode.chat.x16": 0.0,
+   "cold.8192": 0.0
+  },
+  "control": null,
+  "control_drift": {},
+  "problems": [
+   "default decode.code.x1: tokens 788633fcc0ec, expected c996fe6f0435",
+   "default decode.chat.x1: tokens 32fe9390dfb6, expected ba0c7980d506",
+   "default decode.code.x4: tokens 788633fcc0ec, expected c996fe6f0435",
+   "default decode.chat.x4: tokens 32fe9390dfb6, expected ba0c7980d506",
+   "default decode.code.x16: tokens 788633fcc0ec, expected c996fe6f0435",
+   "default decode.chat.x16: tokens 32fe9390dfb6, expected ba0c7980d506",
+   "default decode.code.x1: tokens 788633fcc0ec, expected c996fe6f0435",
+   "default decode.chat.x1: tokens 32fe9390dfb6, expected ba0c7980d506",
+   "default decode.code.x4: tokens 788633fcc0ec, expected c996fe6f0435",
+   "default decode.chat.x4: tokens 32fe9390dfb6, expected ba0c7980d506",
+   "default decode.code.x16: tokens 788633fcc0ec, expected c996fe6f0435",
+   "default decode.chat.x16: tokens 32fe9390dfb6, expected ba0c7980d506",
+   "default decode.code.x1: tokens 788633fcc0ec, expected c996fe6f0435",
+   "default decode.chat.x1: tokens 32fe9390dfb6, expected ba0c7980d506",
+   "default decode.code.x4: tokens 788633fcc0ec, expected c996fe6f0435",
+   "default decode.chat.x4: tokens 32fe9390dfb6, expected ba0c7980d506",
+   "default decode.code.x16: tokens 788633fcc0ec, expected c996fe6f0435",
+   "default decode.chat.x16: tokens 32fe9390dfb6, expected ba0c7980d506",
+   "default decode.code.x1: tokens 788633fcc0ec, expected c996fe6f0435",
+   "default decode.chat.x1: tokens 32fe9390dfb6, expected ba0c7980d506",
+   "default decode.code.x4: tokens 788633fcc0ec, expected c996fe6f0435",
+   "default decode.chat.x4: tokens 32fe9390dfb6, expected ba0c7980d506",
+   "default decode.code.x16: tokens 788633fcc0ec, expected c996fe6f0435",
+   "default decode.chat.x16: tokens 32fe9390dfb6, expected ba0c7980d506"
+  ]
+ },
+ "seconds": 396.157,
+ "capabilities": {
+  "tensorfold-native": {
+   "schema": 1,
+   "version": "1.3.8"
+  }
+ }
+}

@@ -1,0 +1,8 @@
+{
+ "ref": "full_hf_ref_8x2048.pt",
+ "dump": "q4-mxfp8d.rows",
+ "tokens": 16384,
+ "kl": 0.030128878308460116,
+ "top1": 0.95263671875,
+ "max_abs_dlogit": 13.96875
+}
