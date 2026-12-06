@@ -1,0 +1,1558 @@
+From 151fba09fc365e1577c292e7990a4233cd2590eb Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 18:00:00 +0700
+Subject: [PATCH 1/6] qwen4 hip: load and serve the Qwen4-35B-A3B EXL3
+ checkpoint
+
+Squashed from the R9700 integration history (first-parent, oldest first):
+
+- hip exl3: routed rot_in and trellis linear over expert stacks, and an fp16 plain linear
+- flashnext hip: load and serve an EXL3 checkpoint (Qwen4-35B-A3B)
+---
+ zig/kernels/hip/exl3/exl3.hip                 |  81 ++++-
+ zig/src/core/contract/hip_records_exl3.zig    |  17 +-
+ zig/src/core/quant/exl3.zig                   |  27 ++
+ zig/src/core/quant/quant.zig                  |   5 +
+ zig/src/families/flashnext/config.zig         |  29 +-
+ zig/src/families/flashnext/hip/engine.zig     |  16 +-
+ zig/src/families/flashnext/hip/exl3_admit.zig | 106 +++++++
+ zig/src/families/flashnext/hip/exl3_load.zig  | 299 ++++++++++++++++++
+ zig/src/families/flashnext/hip/forward.zig    |  12 +-
+ zig/src/families/flashnext/hip/native.zig     |  22 +-
+ zig/src/families/flashnext/hip/tables.zig     |  11 +-
+ .../families/flashnext/hip/tables_bf16.zig    |  84 +++++
+ zig/src/families/flashnext/hip/tensors.zig    |  22 +-
+ zig/src/hip/kernel_tests.zig                  |   1 +
+ zig/src/hip/kernel_tests/exl3.zig             |   8 +-
+ zig/src/hip/kernel_tests/exl3_routed.zig      | 209 ++++++++++++
+ zig/src/hip/launches/exl3.zig                 |  95 +++++-
+ zig/src/hip/moe.zig                           |   4 +
+ zig/src/hip/moe_exl3.zig                      |  50 +++
+ zig/src/hip/ops/exl3.zig                      |  44 +++
+ zig/src/hip/ops/project.zig                   |   4 +
+ zig/src/hip/root.zig                          |   1 +
+ 22 files changed, 1125 insertions(+), 22 deletions(-)
+ create mode 100644 zig/src/core/quant/exl3.zig
+ create mode 100644 zig/src/families/flashnext/hip/exl3_admit.zig
+ create mode 100644 zig/src/families/flashnext/hip/exl3_load.zig
+ create mode 100644 zig/src/families/flashnext/hip/tables_bf16.zig
+ create mode 100644 zig/src/hip/kernel_tests/exl3_routed.zig
+ create mode 100644 zig/src/hip/moe_exl3.zig
+ create mode 100644 zig/src/hip/ops/exl3.zig
+
+diff --git a/zig/kernels/hip/exl3/exl3.hip b/zig/kernels/hip/exl3/exl3.hip
+index 065e151ba..d35277082 100644
+--- a/zig/kernels/hip/exl3/exl3.hip
++++ b/zig/kernels/hip/exl3/exl3.hip
+@@ -295,6 +295,23 @@ __device__ __forceinline__ void linear_body(const __half* xh_, const uint32_t* T
+     }
+ }
+ 
++// A lane's 4 values of one 128-wide block: x at `from` times suh at `k`, rotated, to xh at `to` as fp16 once.
++__device__ __forceinline__ void rot_block(const void* x, int x_kind, long long from, const __half* suh, long long k,
++                                          __half* xh, long long to, int lane) {
++    float v[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) v[j] = load(x, x_kind, from + j) * __half2float(suh[k + j]);
++    fwht128(v, lane);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) xh[to + j] = __float2half_rn(opaque(v[j] * kHadScale));
++}
++
++// Pair p's expert: ids[p], or expert 0 without ids; -1 for an id past the stack (another rank's, the shared slot).
++__device__ __forceinline__ int pair_expert(const int* ids, int experts, int p) {
++    const int e = ids ? ids[p] : 0;
++    return (e < 0 || e >= experts) ? -1 : e;
++}
++
+ }  // namespace
+ 
+ // xh = fp16((x * suh) H / sqrt(128)) a 128-wide block a wave, four a workgroup, a row a grid row (CUDA's rot_in).
+@@ -303,12 +320,68 @@ tf_exl3_rot_in(const void* x, int x_kind, const __half* suh, __half* xh, int K)
+     const int blk = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+     if (blk * 128 >= K) return;
+     const long long k = blk * 128 + 4 * lane, at = (long long)blockIdx.y * K + k;
+-    float v[4];
++    rot_block(x, x_kind, at, suh, k, xh, at, lane);
++}
++
++// rot_in for a pair a grid row: input row p / x_div, its expert's suh (row e of [experts, K]); no expert: zeros.
++extern "C" __global__ void __launch_bounds__(128)
++tf_exl3_rot_in_routed(const void* x, int x_kind, int x_div, const __half* suh, const int* ids, int experts,
++                      __half* xh, int K) {
++    const int blk = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
++    if (blk * 128 >= K) return;
++    const int p = blockIdx.y, e = pair_expert(ids, experts, p);
++    const long long k = blk * 128 + 4 * lane, to = (long long)p * K + k;
++    if (e < 0) {
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) v[j] = load(x, x_kind, at + j) * __half2float(suh[k + j]);
+-    fwht128(v, lane);
++        for (int j = 0; j < 4; ++j) xh[to + j] = __float2half_rn(0.f);
++        return;
++    }
++    rot_block(x, x_kind, (long long)(p / x_div) * K + k, suh + (long long)e * K, k, xh, to, lane);
++}
++
++// The linear for a pair a grid row, one row each: expert e's tiles, svh row and the pair's xh row; no expert: zeros.
++template <int K2>
++__device__ __forceinline__ void linear_routed_body(const __half* xh, const uint32_t* T, long long expert_words,
++                                                   long long stride_k, long long stride_nb, const __half* svh,
++                                                   const int* ids, int experts, void* y, int y_kind,
++                                                   long long y_stride, int K, int N) {
++    const int p = blockIdx.y, e = pair_expert(ids, experts, p);
++    char* row = static_cast<char*>(y) + p * y_stride * (y_kind == 0 ? 4 : 2);
++    if (e < 0) {
++        for (int c = threadIdx.x; c < 128; c += blockDim.x) store(row, y_kind, blockIdx.x * 128 + c, 0.f);
++        return;
++    }
++    linear_body<K2, 4>(xh + (long long)p * K, T + e * expert_words, stride_k, stride_nb, svh + (long long)e * N, row,
++                       y_kind, 1, K, N);
++}
++
++#define TF_EXL3_LINEAR_ROUTED(K2_)                                                                                     \
++    extern "C" __global__ void __launch_bounds__(128) tf_exl3_linear_routed_k##K2_(                                    \
++        const __half* xh, const uint32_t* T, long long expert_words, long long stride_k, long long stride_nb,          \
++        const __half* svh, const int* ids, int experts, void* y, int y_kind, long long y_stride, int K, int N) {      \
++        linear_routed_body<K2_>(xh, T, expert_words, stride_k, stride_nb, svh, ids, experts, y, y_kind, y_stride, K,   \
++                                N);                                                                                    \
++    }
++TF_EXL3_LINEAR_ROUTED(4)
++TF_EXL3_LINEAR_ROUTED(6)
++TF_EXL3_LINEAR_ROUTED(8)
++TF_EXL3_LINEAR_ROUTED(10)
++TF_EXL3_LINEAR_ROUTED(12)
++TF_EXL3_LINEAR_ROUTED(16)
++#undef TF_EXL3_LINEAR_ROUTED
++
++// y [rows, n] = x [rows, k] . w [n, k] over a checkpoint's unquantized fp16 linears: a wave a value, fp32 sums.
++extern "C" __global__ void __launch_bounds__(256)
++tf_exl3_plain(const void* x, int x_kind, const __half* w, void* y, int y_kind, int rows, int n, int k) {
++    const int col = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, r = blockIdx.y;
++    if (col >= n || r >= rows) return;
++    const long long xr = (long long)r * k;
++    const __half* wr = w + (long long)col * k;
++    float acc = 0.f;
++    for (int i = lane; i < k; i += 32) acc = fmaf(load(x, x_kind, xr + i), __half2float(wr[i]), acc);
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) xh[at + j] = __float2half_rn(opaque(v[j] * kHadScale));
++    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
++    if (lane == 0) store(y, y_kind, (long long)r * n + col, acc);
+ }
+ 
+ #define TF_EXL3_LINEAR(K2_, WK_)                                                                                       \
+diff --git a/zig/src/core/contract/hip_records_exl3.zig b/zig/src/core/contract/hip_records_exl3.zig
+index bb3d3f48f..236d36db0 100644
+--- a/zig/src/core/contract/hip_records_exl3.zig
++++ b/zig/src/core/contract/hip_records_exl3.zig
+@@ -1,4 +1,4 @@
+-//! Gate 5's records of EXL3's decode-row kernels (exl3.hip's tf_exl3_rot_in and tf_exl3_linear_k*_w*).
++//! Gate 5's records of EXL3's kernels (exl3.hip's rot_in, linear_k*_w*, their routed forms and the fp16 plain).
+ const std = @import("std");
+ const limits = @import("limits.zig");
+ const Record = @import("hip_records.zig").Record;
+@@ -26,6 +26,13 @@ fn linear(comptime k2: u32, comptime wk: u32, u: [limits.rdna.len][2]u32) Record
+     return launch(std.fmt.comptimePrint("tf_exl3_linear_k{d}_w{d}", .{ k2, wk }), wk * 32, wk * 8 * 128 * 4, with);
+ }
+ 
++/// The routed linear at `k2` half-bits, 4 waves and one row's sums in dynamic LDS: (VGPRs, SGPRs) a chip.
++fn routed(comptime k2: u32, u: [limits.rdna.len][2]u32) Record {
++    var with: [limits.rdna.len][3]u32 = undefined;
++    for (&with, u) |*x, v| x.* = .{ v[0], v[1], 4 * k2 * 128 };
++    return launch(std.fmt.comptimePrint("tf_exl3_linear_routed_k{d}", .{k2}), 128, 4 * 128 * 4, with);
++}
++
+ pub const records = [_]Record{
+     launch("tf_exl3_rot_in", 128, 0, .{ .{ 16, 12, 0 }, .{ 16, 18, 0 }, .{ 16, 10, 0 }, .{ 16, 9, 0 } }),
+     linear(4, 4, .{ .{ 206, 45 }, .{ 205, 45 }, .{ 205, 45 }, .{ 205, 46 } }),
+@@ -40,4 +47,12 @@ pub const records = [_]Record{
+     linear(12, 8, .{ .{ 222, 43 }, .{ 221, 43 }, .{ 221, 43 }, .{ 221, 44 } }),
+     linear(16, 4, .{ .{ 219, 45 }, .{ 218, 45 }, .{ 218, 45 }, .{ 218, 46 } }),
+     linear(16, 8, .{ .{ 227, 43 }, .{ 226, 43 }, .{ 226, 43 }, .{ 226, 44 } }),
++    launch("tf_exl3_rot_in_routed", 128, 0, .{ .{ 18, 19, 0 }, .{ 18, 19, 0 }, .{ 18, 19, 0 }, .{ 18, 19, 0 } }),
++    routed(4, .{ .{ 65, 31 }, .{ 65, 32 }, .{ 65, 31 }, .{ 65, 30 } }),
++    routed(6, .{ .{ 70, 31 }, .{ 70, 32 }, .{ 70, 31 }, .{ 70, 30 } }),
++    routed(8, .{ .{ 70, 31 }, .{ 70, 32 }, .{ 70, 31 }, .{ 70, 30 } }),
++    routed(10, .{ .{ 84, 31 }, .{ 79, 32 }, .{ 79, 31 }, .{ 79, 30 } }),
++    routed(12, .{ .{ 74, 32 }, .{ 74, 32 }, .{ 74, 32 }, .{ 74, 30 } }),
++    routed(16, .{ .{ 100, 31 }, .{ 100, 31 }, .{ 100, 31 }, .{ 100, 30 } }),
++    launch("tf_exl3_plain", 256, 0, .{ .{ 14, 16, 0 }, .{ 14, 18, 0 }, .{ 14, 16, 0 }, .{ 14, 14, 0 } }),
+ };
+diff --git a/zig/src/core/quant/exl3.zig b/zig/src/core/quant/exl3.zig
+new file mode 100644
+index 000000000..94adf90b0
+--- /dev/null
++++ b/zig/src/core/quant/exl3.zig
+@@ -0,0 +1,27 @@
++//! EXL3 trellis matrices on a device, as a checkpoint stores them: a format the engine names beside core's, as NVFP4.
++
++/// One matrix (or a stack of `experts` of one shape) on the device: mul1 trellis words, then fp16 suh and svh.
++pub const Matrix = struct {
++    /// [experts][K/16, N/16, 16 * bits] int16, the checkpoint's own layout.
++    trellis: u64,
++    /// fp16 [experts][K] and [experts][N].
++    suh: u64,
++    svh: u64,
++    /// Twice the bits a weight (the tile's int16 words over 8).
++    halves: u8,
++    experts: u32 = 1,
++};
++
++/// The bits of a stored trellis from its tile's last dimension (16 a bit), null for a half-bit or odd width.
++pub fn halvesOf(last: usize) ?u8 {
++    if (last == 0 or last % 16 != 0 or last / 16 > 8) return null;
++    return @intCast(last / 8);
++}
++
++test "a trellis's width from its tiles: whole bits only" {
++    const std = @import("std");
++    try std.testing.expectEqual(@as(?u8, 8), halvesOf(64));
++    try std.testing.expectEqual(@as(?u8, 16), halvesOf(128));
++    try std.testing.expectEqual(@as(?u8, null), halvesOf(72));
++    try std.testing.expectEqual(@as(?u8, null), halvesOf(144));
++}
+diff --git a/zig/src/core/quant/quant.zig b/zig/src/core/quant/quant.zig
+index 592202819..c44f01127 100644
+--- a/zig/src/core/quant/quant.zig
++++ b/zig/src/core/quant/quant.zig
+@@ -19,6 +19,8 @@ pub const nvfp4 = @import("nvfp4.zig");
+ /// AutoGPTQ v1 weights (4-bit symmetric groups of 128) and their fp64 reference; host only, as `fp8`.
+ pub const gptq = @import("gptq.zig");
+ pub const widen = @import("widen.zig");
++/// EXL3 trellis matrices on a device (no Format: the backend reads them as stored).
++pub const exl3 = @import("exl3.zig");
+ 
+ const Allocator = std.mem.Allocator;
+ 
+@@ -189,6 +191,8 @@ pub const Projection = struct {
+     nvfp4: ?nvfp4.Matrix = null,
+     /// ModelOpt FP8's matrix, the same way.
+     fp8: ?fp8.Matrix = null,
++    /// An EXL3 trellis matrix (mul1), the same way.
++    exl3: ?exl3.Matrix = null,
+ 
+     pub fn format(p: Projection) ?Format {
+         const h = p.handle orelse return null;
+@@ -245,4 +249,5 @@ test {
+     _ = fp8;
+     _ = nvfp4;
+     _ = widen;
++    _ = exl3;
+ }
+diff --git a/zig/src/families/flashnext/config.zig b/zig/src/families/flashnext/config.zig
+index f3d1fb7bd..7f9e2a680 100644
+--- a/zig/src/families/flashnext/config.zig
++++ b/zig/src/families/flashnext/config.zig
+@@ -5,6 +5,7 @@ const rope_config = @import("rope_config");
+ const checkpoint_config = @import("checkpoint_config");
+ 
+ pub const Kind = enum { linear_attention, sparse_attention };
++pub const Format = enum { affine, exl3 };
+ pub const Gate = enum { sigmoid, silu };
+ pub const max_layers = 512;
+ pub const Mtp = struct { layers: usize = 0, kinds: [16]Kind = @splat(.sparse_attention), hybrid: bool = false, dedicated_embeddings: bool = false, source_layer: ?usize = null, rope_theta: f64 = 10_000_000 };
+@@ -55,6 +56,8 @@ pub const Config = struct {
+     mrope_section: [3]usize,
+     eos: [16]u32 = @splat(0),
+     eos_count: usize = 0,
++    /// MLX affine (`global_affine` its default width), or EXL3 trellis tensors read as stored (HIP alone).
++    format: Format = .affine,
+     global_affine: affine.Spec,
+     /// A widths.Widths set by a tensor reader; widths.quantization reads it, so this file imports no core.
+     widths: ?*const anyopaque = null,
+@@ -203,7 +206,9 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
+     // transformers' qwen4_moe is qwen4_exp renamed: the same classes and weight names
+     if (!std.mem.eql(u8, checkpoint_config.canonicalModelType(tag.string), "qwen4_exp")) return error.NotFlashNext;
+     const quant = try quantBlock(root, text);
+-    if (quant.get("quant_method")) |v| if (v != .null and (v != .string or (!std.mem.eql(u8, v.string, "mlx") and !std.mem.eql(u8, v.string, "affine")))) return error.UnsupportedAffineMode;
++    const method: std.json.Value = quant.get("quant_method") orelse .null;
++    const exl3 = method == .string and std.mem.eql(u8, method.string, "exl3");
++    if (!exl3 and method != .null and (method != .string or (!std.mem.eql(u8, method.string, "mlx") and !std.mem.eql(u8, method.string, "affine")))) return error.UnsupportedAffineMode;
+     const rope = (rope_config.params(text) catch return error.InvalidFlashConfig) orelse std.json.ObjectMap.empty;
+     // `--context` sets Metal's YaRN factor, never the config
+     if (rope_config.scaled(text, rope)) |key| {
+@@ -258,7 +263,9 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
+         .mtp = try mtpConfig(text),
+         .mrope_interleaved = try boolean(rope, "mrope_interleaved", true),
+         .mrope_section = .{ 11, 11, 10 },
+-        .global_affine = try spec(quant, null),
++        .format = if (exl3) .exl3 else .affine,
++        // an EXL3 checkpoint declares bits a tensor in its trellis shapes: no affine width, none read on its path
++        .global_affine = if (exl3) try affine.Spec.init(4, 32) else try spec(quant, null),
+     };
+     if (c.layers > max_layers or c.heads % c.kv_heads != 0 or c.value_heads % c.key_heads != 0 or c.topk > c.experts) return error.InvalidFlashShape;
+     if (c.conv < 2 or c.hc_count == 0 or c.hc_lowrank == 0 or c.index_ratio == 0 or c.index_heads == 0 or c.index_kv_heads == 0 or c.index_heads % c.index_kv_heads != 0 or c.index_dim == 0 or c.index_budget == 0 or c.index_budget % c.index_ratio != 0) return error.InvalidFlashShape;
+@@ -371,6 +378,24 @@ pub fn pleRef(c: *const Config) !PleRef {
+     return .{ .eos = eos, .multipliers = multipliers, .sizes = sizes, .offsets = offsets };
+ }
+ 
++test "an EXL3 checkpoint's fractional bits parse as the exl3 format; another method stays refused" {
++    const a = std.testing.allocator;
++    const fixture = @embedFile("fixtures/config.json");
++    const affine_block = "\"group_size\": 32,\n        \"bits\": 6,\n        \"mode\": \"affine\"";
++    const text = try std.mem.replaceOwned(u8, a, fixture, affine_block, "\"quant_method\": \"exl3\", \"bits\": 4.08, \"codebook\": \"mul1\"");
++    defer a.free(text);
++    try std.testing.expect(!std.mem.eql(u8, text, fixture));
++    var c = try parse(a, text);
++    defer c.deinit();
++    try std.testing.expectEqual(Format.exl3, c.format);
++    var plain = try parse(a, fixture);
++    defer plain.deinit();
++    try std.testing.expectEqual(Format.affine, plain.format);
++    const other = try std.mem.replaceOwned(u8, a, text, "\"exl3\"", "\"awq\"");
++    defer a.free(other);
++    try std.testing.expectError(error.UnsupportedAffineMode, parse(a, other));
++}
++
+ test "qwen4_moe: transformers' official name for qwen4_exp parses to the same Config; other names stay refused" {
+     const a = std.testing.allocator;
+     const fixture = @embedFile("fixtures/config.json");
+diff --git a/zig/src/families/flashnext/hip/engine.zig b/zig/src/families/flashnext/hip/engine.zig
+index b4a499a78..36f0f3798 100644
+--- a/zig/src/families/flashnext/hip/engine.zig
++++ b/zig/src/families/flashnext/hip/engine.zig
+@@ -7,6 +7,7 @@ const config = @import("../config.zig");
+ const model = @import("model.zig");
+ const loader = @import("load.zig");
+ const tables = @import("tables.zig");
++const tables_bf16 = @import("tables_bf16.zig");
+ const cache = @import("cache.zig");
+ const forward = @import("forward.zig");
+ const head_mod = @import("head.zig");
+@@ -136,11 +137,22 @@ pub const Engine = struct {
+         const rank: ?core.quant.Rank = if (o.world > 1) .{ .rank = o.rank, .world = o.world } else null;
+         // the index drives both the MTP head's root (oMLX keeps it outside language_model) and the shard spelling
+         const map = try weightMapOf(e.keep.allocator(), io, dir);
+-        e.weights = try loader.load(gpa, &e.driver, &e.ck, &e.cfg, rank, e.act, index.mtpRoot(map));
++        // an EXL3 checkpoint: one rank, its n-gram tables unquantized in a file of their own beside the shards
++        const exl3 = e.cfg.format == .exl3;
++        if (exl3 and o.world > 1) return error.Exl3OneRank;
++        if (exl3) try e.ck.add(dir, tables_bf16.file);
++        e.weights = if (exl3)
++            try @import("exl3_load.zig").load(gpa, &e.driver, &e.ck, &e.cfg, e.act)
++        else
++            try loader.load(gpa, &e.driver, &e.ck, &e.cfg, rank, e.act, index.mtpRoot(map));
+         errdefer e.weights.deinit();
+         e.weights.model.tp = e.comm;
+         const spelling = index.ngramSpelling(map);
+-        e.tables = try tables.Tables.init(e.keep.allocator(), &e.ck, io, &e.cfg, e.weights.model.ple.layer, spelling);
++        const layer = e.weights.model.ple.layer;
++        e.tables = if (exl3)
++            try tables_bf16.init(e.keep.allocator(), &e.ck, io, &e.cfg, layer, @import("tensors.zig").transformers)
++        else
++            try tables.Tables.init(e.keep.allocator(), &e.ck, io, &e.cfg, layer, spelling);
+         // 1: the gather's threads must be gone before anything they read is freed (deinit runs last to first)
+         errdefer e.tables.deinit(e.keep.allocator());
+         const c = mixers.qkConstants(e.cfg.key_dim);
+diff --git a/zig/src/families/flashnext/hip/exl3_admit.zig b/zig/src/families/flashnext/hip/exl3_admit.zig
+new file mode 100644
+index 000000000..c7deae304
+--- /dev/null
++++ b/zig/src/families/flashnext/hip/exl3_admit.zig
+@@ -0,0 +1,106 @@
++//! An EXL3 checkpoint's admission on HIP before anything loads: one rank, the index's names, its bytes on the card.
++const std = @import("std");
++const config = @import("../config.zig");
++const plan = @import("plan.zig");
++const tensors = @import("tensors.zig");
++
++const stems = tensors.transformers;
++
++/// The device bytes the index declares, the host bytes of the n-gram tables, and the longest window that fits.
++pub const Fit = struct { weights: u64, host: u64, most: u64, fits: bool };
++
++/// Each name an EXL3 Flash Next needs, checked in `map`: the first one missing is an error, named in `missing`.
++fn names(a: std.mem.Allocator, map: std.json.ObjectMap, c: *const config.Config, missing: *[]const u8) !void {
++    const top = [_][]const u8{ stems.embed ++ ".weight", stems.lm_head ++ ".trellis", stems.mixer ++ ".hc_norm.weight" };
++    for (top) |n| try need(map, n, missing);
++    var buf: [128]u8 = undefined;
++    for (0..c.layers) |i| {
++        const stem = try tensors.layerIn(&buf, stems, i);
++        const mixer: []const u8 = switch (try c.kind(i)) {
++            .linear_attention => tensors.linear.qkv ++ ".trellis",
++            .sparse_attention => tensors.sparse.q ++ ".trellis",
++        };
++        const parts = [_][]const u8{
++            tensors.hc.attn ++ "." ++ tensors.hc.norm,
++            tensors.hc.mlp ++ "." ++ tensors.hc.norm,
++            tensors.moe.gate ++ ".weight",
++            tensors.moe.shared[2] ++ ".trellis",
++            "mlp.experts.0.gate_proj.trellis",
++            mixer,
++        };
++        for (parts) |p| try need(map, try std.fmt.allocPrint(a, "{s}.{s}", .{ stem, p }), missing);
++        const last = try std.fmt.allocPrint(a, "{s}.mlp.experts.{d}.down_proj.trellis", .{ stem, c.experts - 1 });
++        try need(map, last, missing);
++        if (c.ple[i]) try need(map, try std.fmt.allocPrint(a, "{s}.{s}.weight", .{ stem, tensors.ple.key }), missing);
++    }
++}
++
++fn need(map: std.json.ObjectMap, name: []const u8, missing: *[]const u8) !void {
++    if (map.get(name) != null) return;
++    missing.* = name;
++    return error.MissingExl3Tensor;
++}
++
++/// Admits EXL3 `c` with the index text `index_json` at `window` positions in `room` bytes, on one rank of `world`.
++pub fn admit(a: std.mem.Allocator, c: *const config.Config, index_json: []const u8, world: u32, window: u64, room: u64, scratch: u64, missing: *[]const u8) !Fit {
++    if (world != 1) return error.Exl3OneRank;
++    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, index_json, .{});
++    if (doc != .object) return error.InvalidFlashIndex;
++    const map = doc.object.get("weight_map") orelse return error.InvalidFlashIndex;
++    if (map != .object) return error.InvalidFlashIndex;
++    try names(a, map.object, c, missing);
++    const meta = doc.object.get("metadata") orelse return error.InvalidFlashIndex;
++    const total = if (meta == .object) meta.object.get("total_size") else null;
++    if (total == null or total.? != .integer or total.?.integer <= 0) return error.InvalidFlashIndex;
++    const weights: u64 = @intCast(total.?.integer);
++    // the tables as the source stores them: BF16 rows of ple_dim / heads values
++    const host = try plan.tableRows(c) * (c.ple_dim / try c.ngramHeadCount()) * 2 * c.ple_count;
++    const token = try plan.tokenBytes(c, 1, 2);
++    const stream = try plan.streamBytes(c, 1);
++    const most = plan.Fit.window(room, weights, scratch, token, stream);
++    return .{ .weights = weights, .host = host, .most = most, .fits = most >= window };
++}
++
++fn exl3Index(a: std.mem.Allocator, c: *const config.Config, drop: ?[]const u8) ![]const u8 {
++    var out: std.ArrayList(u8) = .empty;
++    try out.appendSlice(a, "{\"metadata\": {\"total_size\": 20098006588}, \"weight_map\": {");
++    const top = [_][]const u8{ stems.embed ++ ".weight", stems.lm_head ++ ".trellis", stems.mixer ++ ".hc_norm.weight" };
++    for (top) |n| try out.print(a, "\"{s}\": \"m.safetensors\",", .{n});
++    var buf: [128]u8 = undefined;
++    for (0..c.layers) |i| {
++        const stem = try tensors.layerIn(&buf, stems, i);
++        for ([_][]const u8{
++            "attn_hyper_connection.hc_norm.weight", "mlp_hyper_connection.hc_norm.weight",
++            "mlp.gate.weight",                      "mlp.shared_expert.down_proj.trellis",
++            "mlp.experts.0.gate_proj.trellis",      "linear_attn.in_proj_qkv.trellis",
++            "self_attn.q_proj.trellis",             "ple.key_proj.weight",
++        }) |p| {
++            const n = try std.fmt.allocPrint(a, "{s}.{s}", .{ stem, p });
++            if (drop) |d| if (std.mem.eql(u8, n, d)) continue;
++            try out.print(a, "\"{s}\": \"m.safetensors\",", .{n});
++        }
++        try out.print(a, "\"{s}.mlp.experts.{d}.down_proj.trellis\": \"m.safetensors\",", .{ stem, c.experts - 1 });
++    }
++    out.items[out.items.len - 1] = '}';
++    try out.append(a, '}');
++    return out.items;
++}
++
++test "EXL3 admission: the 4.08 bpw checkpoint fits a 32 GB card at 4096 positions; a missing name and --tp refuse" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var c = try config.parse(std.testing.allocator, @embedFile("../fixtures/config.json"));
++    defer c.deinit();
++    const gib: u64 = 1 << 30;
++    const idx = try exl3Index(a, &c, null);
++    var missing: []const u8 = "";
++    const v = try admit(a, &c, idx, 1, 4096, 29 * gib, 2 * gib, &missing);
++    try std.testing.expect(v.fits and v.weights == 20098006588 and v.host > 30 * gib);
++    try std.testing.expect(!(try admit(a, &c, idx, 1, 4096, 20 * gib, 2 * gib, &missing)).fits);
++    try std.testing.expectError(error.Exl3OneRank, admit(a, &c, idx, 2, 4096, 29 * gib, 2 * gib, &missing));
++    const name = "model.language_model.layers.3.mlp.gate.weight";
++    const gone = try exl3Index(a, &c, name);
++    try std.testing.expectError(error.MissingExl3Tensor, admit(a, &c, gone, 1, 4096, 29 * gib, 2 * gib, &missing));
++    try std.testing.expectEqualStrings(name, missing);
++}
+diff --git a/zig/src/families/flashnext/hip/exl3_load.zig b/zig/src/families/flashnext/hip/exl3_load.zig
+new file mode 100644
+index 000000000..d48c99259
+--- /dev/null
++++ b/zig/src/families/flashnext/hip/exl3_load.zig
+@@ -0,0 +1,299 @@
++//! An EXL3 checkpoint of Flash Next onto one HIP device: trellis matrices as stored, fp16 linears, float tensors.
++const std = @import("std");
++const hip = @import("hip");
++const core = @import("core");
++const config = @import("../config.zig");
++const tensors = @import("tensors.zig");
++const model = @import("model.zig");
++const weights = @import("load.zig");
++
++const quant = core.quant;
++const Tensor = core.checkpoint.Tensor;
++const Projection = model.Projection;
++const Allocator = std.mem.Allocator;
++const Set = hip.moe_exl3.Set;
++const stems = tensors.transformers;
++
++/// One stored trellis matrix (n, k): its words, suh and svh as the checkpoint holds them, and its width.
++const Stored = struct { trellis: Tensor, suh: Tensor, svh: Tensor, halves: u8, n: usize, k: usize };
++
++fn flat(bytes: []const u8) Tensor {
++    var shape: [core.safetensors.max_rank]usize = @splat(1);
++    shape[0] = bytes.len;
++    return .{ .dtype = .u8, .rank = 1, .shape = shape, .bytes = bytes };
++}
++
++const Loader = struct {
++    a: Allocator,
++    ck: *core.checkpoint.Checkpoint,
++    up: hip.Upload,
++    /// The checkpoint stores centred norms as gamma (true) or as gamma - 1 (false).
++    around_one: bool,
++
++    fn named(l: *const Loader, stem: []const u8, name: []const u8) ![]const u8 {
++        return std.fmt.allocPrint(l.a, "{s}.{s}", .{ stem, name });
++    }
++
++    fn weight(l: *const Loader, stem: []const u8, name: []const u8) ![]const u8 {
++        return std.fmt.allocPrint(l.a, "{s}.{s}.weight", .{ stem, name });
++    }
++
++    fn put(l: *const Loader, t: Tensor) !u64 {
++        return (try l.up.uploader().tensor(t)).ptr;
++    }
++
++    /// The matrix `stem`: mul1 codebook, whole-bit tiles a linear reads, K and N in 128-wide blocks, no bias.
++    fn stored(l: *const Loader, stem: []const u8) !Stored {
++        const mul1 = try l.named(stem, "mul1");
++        if (!l.ck.has(mul1)) {
++            std.log.err("{s}: EXL3 on HIP reads the mul1 codebook alone", .{stem});
++            return error.UnsupportedExl3Codebook;
++        }
++        _ = try l.ck.get(mul1);
++        if (l.ck.has(try l.named(stem, "bias"))) return error.UnsupportedExl3Bias;
++        const tr = try l.ck.get(try l.named(stem, "trellis"));
++        if (tr.dtype != .i16 or tr.rank != 3) return error.UnexpectedExl3Tensor;
++        const halves = quant.exl3.halvesOf(tr.shape[2]) orelse return error.UnsupportedExl3Width;
++        if (hip.launches.exl3.widthIndex(halves) == null) return error.UnsupportedExl3Width;
++        const k = tr.shape[0] * 16;
++        const n = tr.shape[1] * 16;
++        if (!hip.launches.exl3.fits(1, k, n)) return error.UnexpectedExl3Tensor;
++        const suh = try l.ck.get(try l.named(stem, "suh"));
++        const svh = try l.ck.get(try l.named(stem, "svh"));
++        if (suh.dtype != .f16 or suh.numel() != k or svh.dtype != .f16 or svh.numel() != n) return error.UnexpectedExl3Tensor;
++        return .{ .trellis = tr, .suh = suh, .svh = svh, .halves = halves, .n = n, .k = k };
++    }
++
++    /// The trellis matrix `stem` on the device.
++    fn exl3(l: *const Loader, stem: []const u8) !Projection {
++        const m = try l.stored(stem);
++        return .{ .n = @intCast(m.n), .k = @intCast(m.k), .exl3 = .{
++            .trellis = try l.put(m.trellis),
++            .suh = try l.put(m.suh),
++            .svh = try l.put(m.svh),
++            .halves = m.halves,
++        } };
++    }
++
++    /// Experts 0..count of a layer's `which` projection as one stack: one shape and width, each expert's in order.
++    fn stack(l: *const Loader, layer_stem: []const u8, which: []const u8, count: usize) !Projection {
++        var buf: [256]u8 = undefined;
++        const first = try l.stored(try tensors.expert(&buf, layer_stem, 0, which));
++        const tw = first.trellis.bytes.len;
++        const words = try l.a.alloc(u8, count * tw);
++        const suh = try l.a.alloc(u8, count * first.k * 2);
++        const svh = try l.a.alloc(u8, count * first.n * 2);
++        for (0..count) |e| {
++            const m = if (e == 0) first else try l.stored(try tensors.expert(&buf, layer_stem, e, which));
++            if (m.halves != first.halves or m.k != first.k or m.n != first.n) return error.UnevenExl3Experts;
++            @memcpy(words[e * tw ..][0..tw], m.trellis.bytes);
++            @memcpy(suh[e * first.k * 2 ..][0 .. first.k * 2], m.suh.bytes);
++            @memcpy(svh[e * first.n * 2 ..][0 .. first.n * 2], m.svh.bytes);
++        }
++        return .{ .n = @intCast(first.n), .k = @intCast(first.k), .exl3 = .{
++            .trellis = try l.put(flat(words)),
++            .suh = try l.put(flat(suh)),
++            .svh = try l.put(flat(svh)),
++            .halves = first.halves,
++            .experts = @intCast(count),
++        } };
++    }
++
++    /// An fp16 matrix (n, k) as stored, with `under`'s rows stacked below it (one product for both) when given.
++    fn plain(l: *const Loader, name: []const u8, under: ?[]const u8) !Projection {
++        const w = try l.ck.get(name);
++        if (w.dtype != .f16 or w.rank != 2) return error.UnexpectedExl3Tensor;
++        var t = w;
++        if (under) |u| {
++            const v = try l.ck.get(u);
++            if (v.dtype != .f16 or v.rank != 2 or v.shape[1] != w.shape[1]) return error.UnexpectedExl3Tensor;
++            const bytes = try l.a.alloc(u8, w.bytes.len + v.bytes.len);
++            @memcpy(bytes[0..w.bytes.len], w.bytes);
++            @memcpy(bytes[w.bytes.len..], v.bytes);
++            t.shape[0] += v.shape[0];
++            t.bytes = bytes;
++        }
++        const handle: quant.Handle = .{ .dense = .{ .weight = try l.put(t), .dtype = .f16 } };
++        return .{ .n = @intCast(t.shape[0]), .k = @intCast(t.shape[1]), .handle = handle };
++    }
++
++    /// A float tensor widened to fp32 values.
++    fn floats(l: *const Loader, name: []const u8) ![]f32 {
++        const t = try quant.convert.float32(l.a, try l.ck.get(name));
++        const v = try l.a.alloc(f32, t.bytes.len / 4);
++        @memcpy(std.mem.sliceAsBytes(v), t.bytes);
++        return v;
++    }
++
++    /// A float tensor on the device as fp32 (a conv's taps, A_log, dt_bias, the gated norm's weight).
++    fn vector(l: *const Loader, name: []const u8) !u64 {
++        return l.put(flat(std.mem.sliceAsBytes(try l.floats(name))));
++    }
++
++    /// A centred RMSNorm's fp32 scale from its stored value (tensors.centred).
++    fn scale(l: *const Loader, name: []const u8) !u64 {
++        const v = try l.floats(name);
++        for (v) |*x| x.* = tensors.centred(x.*, l.around_one);
++        return l.put(flat(std.mem.sliceAsBytes(v)));
++    }
++
++    fn hc(l: *const Loader, base: []const u8, inject: bool) !model.Hc {
++        const t = tensors.hc;
++        return .{
++            .scale = try l.scale(try l.named(base, t.norm)),
++            .down = try l.plain(try l.weight(base, t.down), if (inject) try l.weight(base, t.inject) else null),
++            .up = try l.plain(try l.weight(base, t.up), null),
++        };
++    }
++
++    fn linear(l: *const Loader, base: []const u8) !model.Linear {
++        const t = tensors.linear;
++        return .{
++            .qkv = try l.exl3(try l.named(base, t.qkv)),
++            .z = try l.exl3(try l.named(base, t.z)),
++            .a = try l.plain(try l.weight(base, t.a), null),
++            .b = try l.plain(try l.weight(base, t.b), null),
++            .out = try l.exl3(try l.named(base, t.out)),
++            // [C, 1, taps] as stored: the same bytes as the device's (channels, taps)
++            .conv = try l.vector(try l.named(base, t.conv)),
++            .a_log = try l.vector(try l.named(base, t.a_log)),
++            .dt_bias = try l.vector(try l.named(base, t.dt_bias)),
++            .norm = try l.vector(try l.named(base, t.norm)),
++        };
++    }
++
++    fn sparse(l: *const Loader, base: []const u8) !model.Sparse {
++        const t = tensors.sparse;
++        return .{
++            .q = try l.exl3(try l.named(base, t.q)),
++            .k = try l.exl3(try l.named(base, t.k)),
++            .v = try l.exl3(try l.named(base, t.v)),
++            .o = try l.exl3(try l.named(base, t.o)),
++            .index = try l.exl3(try l.named(base, t.index)),
++            .q_norm = try l.scale(try l.named(base, t.q_norm)),
++            .k_norm = try l.scale(try l.named(base, t.k_norm)),
++            .iq_norm = try l.scale(try l.named(base, t.iq_norm)),
++            .ik_norm = try l.scale(try l.named(base, t.ik_norm)),
++        };
++    }
++
++    /// The router's rows in fp32 with the shared expert's gate last, the routed stacks and the shared expert.
++    fn moe(l: *const Loader, base: []const u8, c: *const config.Config) !model.Routed {
++        const t = tensors.moe;
++        const gate = try l.floats(try l.weight(base, t.gate));
++        const shared_gate = try l.floats(try l.weight(base, t.shared_gate));
++        if (gate.len != c.experts * c.hidden or shared_gate.len != c.hidden) return error.UnexpectedExl3Tensor;
++        const rows = try std.mem.concat(l.a, f32, &.{ gate, shared_gate });
++        const routed: Set = .{
++            .gate = try l.stack(base, "gate_proj", c.experts),
++            .up = try l.stack(base, "up_proj", c.experts),
++            .down = try l.stack(base, "down_proj", c.experts),
++        };
++        const shared: Set = .{
++            .gate = try l.exl3(try l.named(base, t.shared[0])),
++            .up = try l.exl3(try l.named(base, t.shared[1])),
++            .down = try l.exl3(try l.named(base, t.shared[2])),
++        };
++        if (routed.gate.n != c.expert_width or routed.down.n != c.hidden or shared.down.n != c.hidden) return error.UnexpectedExl3Tensor;
++        return .{
++            .rows32 = try l.put(flat(std.mem.sliceAsBytes(rows))),
++            .top_k = c.topk,
++            .rows = c.experts + 1,
++            .exact = true,
++            .experts = .{
++                .fused = routed.gate,
++                .down = routed.down,
++                .count = c.experts,
++                .width = c.expert_width,
++                .dims = c.hidden,
++                .exl3 = .{ .routed = routed, .shared = shared },
++            },
++        };
++    }
++
++    fn layer(l: *const Loader, base: []const u8, c: *const config.Config, kind: config.Kind) !model.Layer {
++        return .{
++            .ahc = try l.hc(try l.named(base, tensors.hc.attn), true),
++            .mhc = try l.hc(try l.named(base, tensors.hc.mlp), true),
++            .mixer = switch (kind) {
++                .linear_attention => .{ .linear = try l.linear(base) },
++                .sparse_attention => .{ .sparse = try l.sparse(base) },
++            },
++            .moe = try l.moe(base, c),
++        };
++    }
++
++    fn ple(l: *const Loader, base: []const u8, index: usize) !model.Ple {
++        const t = tensors.ple;
++        return .{
++            .layer = index,
++            .kv = try l.plain(try l.weight(base, t.key), try l.weight(base, t.value)),
++            .key_scale = try l.scale(try l.named(base, t.norm_key)),
++            .query_scale = try l.scale(try l.named(base, t.norm_query)),
++            .conv_scale = try l.scale(try l.named(base, t.norm_conv)),
++            .conv = try l.vector(try l.named(base, t.conv)),
++        };
++    }
++};
++
++/// Whether the centred norms are stored as gamma, from every layer's attention hc norm mean (tensors.normsAroundOne).
++fn aroundOne(a: Allocator, ck: *core.checkpoint.Checkpoint, layers: usize) !bool {
++    const means = try a.alloc(f64, layers);
++    for (means, 0..) |*m, i| {
++        var buf: [128]u8 = undefined;
++        const stem = try tensors.layerIn(&buf, stems, i);
++        const name = try std.fmt.allocPrint(a, "{s}.{s}.{s}", .{ stem, tensors.hc.attn, tensors.hc.norm });
++        const t = try quant.convert.float32(a, try ck.get(name));
++        const n = t.bytes.len / 4;
++        var sum: f64 = 0;
++        for (0..n) |j| sum += @as(f32, @bitCast(std.mem.readInt(u32, t.bytes[j * 4 ..][0..4], .little)));
++        m.* = sum / @as(f64, @floatFromInt(n));
++    }
++    return tensors.normsAroundOne(means);
++}
++
++/// The whole model on one device from `ck` (EXL3 under transformers' names); the MTP head stays off.
++pub fn load(gpa: Allocator, d: *const hip.Runtime, ck: *core.checkpoint.Checkpoint, c: *const config.Config, act: model.Kind) !weights.Weights {
++    var w: weights.Weights = .{ .gpa = gpa };
++    errdefer w.deinit();
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const l: Loader = .{ .a = a, .ck = ck, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .around_one = try aroundOne(a, ck, c.layers) };
++    w.layers = try gpa.alloc(model.Layer, c.layers);
++    var ple: ?model.Ple = null;
++    // each layer read past the page cache by threads, the next while one uploads; the n-gram layer stays mapped
++    var direct = core.checkpoint.direct.Layers.init(gpa, ck, try core.checkpoint.loadReaders());
++    defer direct.deinit();
++    for (0..c.layers) |i| {
++        _ = arena.reset(.retain_capacity);
++        var buf: [128]u8 = undefined;
++        var at: [2][136]u8 = undefined;
++        const here = try std.fmt.bufPrint(&at[0], "{s}.", .{try tensors.layerIn(&buf, stems, i)});
++        const next = if (i + 1 < c.layers and !c.ple[i + 1])
++            try std.fmt.bufPrint(&at[1], "{s}.", .{try tensors.layerIn(&buf, stems, i + 1)})
++        else
++            null;
++        if (c.ple[i]) direct.mapped() else try direct.enter(here, next);
++        const base = try tensors.layerIn(&buf, stems, i);
++        w.layers[i] = try l.layer(base, c, try c.kind(i));
++        if (c.ple[i]) ple = try l.ple(base, i);
++    }
++    direct.mapped();
++    _ = arena.reset(.retain_capacity);
++    const embed = try ck.get(stems.embed ++ ".weight");
++    if (embed.dtype != .bf16 or embed.rank != 2 or embed.shape[0] != c.vocab or embed.shape[1] != c.hidden) return error.UnexpectedExl3Tensor;
++    const head = try l.exl3(stems.lm_head);
++    if (head.n != c.vocab or head.k != c.hidden) return error.UnexpectedExl3Tensor;
++    const table: quant.Handle = .{ .dense = .{ .weight = try l.put(embed), .dtype = .bf16 } };
++    w.model = .{
++        .dims = try model.Dims.of(c, 1),
++        .act = act,
++        .embed = .{ .n = @intCast(c.vocab), .k = @intCast(c.hidden), .handle = table },
++        .layers = w.layers,
++        .mix = try l.hc(stems.mixer, false),
++        .head = head,
++        .ple = ple orelse return error.NoPleLayer,
++    };
++    return w;
++}
+diff --git a/zig/src/families/flashnext/hip/forward.zig b/zig/src/families/flashnext/hip/forward.zig
+index 804414186..5a924ae79 100644
+--- a/zig/src/families/flashnext/hip/forward.zig
++++ b/zig/src/families/flashnext/hip/forward.zig
+@@ -265,7 +265,17 @@ fn ple(
+     defer o.arena.release(mark);
+     const emb = try take(o, m.act, rows * d.ple_dim);
+     const first = row0 * ngram.heads;
+-    try o.l.tf_embed_rows(
++    // BF16 rows as the source stores them (tables_bf16.zig): the staged rows are the table, read by their order
++    if (t.rows.raw) try o.l.tf_embed_dense(
++        @ptrFromInt(in.words + first * t.wordBytes()),
++        @backingInt(Kind.bf16),
++        @ptrFromInt(in.local),
++        @intCast(rows * ngram.heads),
++        @intCast(t.rows.dims),
++        @ptrFromInt(emb.ptr),
++        @backingInt(m.act),
++        o.stream,
++    ) else try o.l.tf_embed_rows(
+         @ptrFromInt(in.words + first * t.wordBytes()),
+         @ptrFromInt(in.scales + first * t.tableBytes()),
+         @ptrFromInt(in.biases + first * t.tableBytes()),
+diff --git a/zig/src/families/flashnext/hip/native.zig b/zig/src/families/flashnext/hip/native.zig
+index 895f23a24..3b03f421c 100644
+--- a/zig/src/families/flashnext/hip/native.zig
++++ b/zig/src/families/flashnext/hip/native.zig
+@@ -14,8 +14,8 @@ const worker = @import("worker.zig");
+ pub const model_type = "qwen4_exp";
+ /// Most MTP drafts `--mtp-drafts` may ask of the head.
+ pub const mtp_max_drafts = @import("facts.zig").mtp_max_drafts;
+-/// The MLX affine checkpoints the plan admits; the HIP products read 2- to 8-bit codes in groups of 32 to 128.
+-pub const formats: []const []const u8 = &.{ "mlx-q3g32", "mlx-q4g32", "mlx-q6g32" };
++/// The MLX affine checkpoints the plan admits (2- to 8-bit codes in groups of 32 to 128), and EXL3 mul1 on one GPU.
++pub const formats: []const []const u8 = &.{ "mlx-q3g32", "mlx-q4g32", "mlx-q6g32", "exl3" };
+ /// Positions a stream holds when neither --context nor the checkpoint's config names a window.
+ pub const default_context: i64 = 32768;
+ /// The engine cuts prompts itself.
+@@ -98,6 +98,7 @@ fn check(
+     defer c.deinit();
+     const text = readIndex(a, io, dir) catch |err| return refuse(a, problem, "cannot read {s}/model.safetensors.index.json ({s})", .{ dir, @errorName(err) });
+     const bytes = cardRoom(gpa, io, dev) catch |err| return refuse(a, problem, "the native HIP engine cannot read the GPU's memory ({s})", .{@errorName(err)});
++    if (c.format == .exl3) return checkExl3(a, &c, text, o, bytes, problem);
+     const v = admit(a, gpa, &c, text, o.world, o.rank, o.window, bytes, problem) catch |err| return err;
+     if (!v.fits) return refuse(
+         a,
+@@ -110,6 +111,23 @@ fn check(
+     );
+ }
+ 
++/// An EXL3 checkpoint's admission (exl3_admit.zig): one rank, its names, its bytes and one stream in `room`.
++fn checkExl3(a: std.mem.Allocator, c: *const config.Config, text: []const u8, o: anytype, room: u64, problem: *[]const u8) Refused!void {
++    var missing: []const u8 = "";
++    const v = @import("exl3_admit.zig").admit(a, c, text, o.world, o.window, room, scratch_bytes, &missing) catch |err| return switch (err) {
++        error.Exl3OneRank => refuse(a, problem, "Flash Next EXL3 on HIP serves on one GPU; serve without --tp", .{}),
++        error.MissingExl3Tensor => refuse(a, problem, "the EXL3 checkpoint's index lacks {s}", .{missing}),
++        else => refuse(a, problem, "the EXL3 checkpoint's index is unreadable ({s})", .{@errorName(err)}),
++    };
++    if (!v.fits) return refuse(
++        a,
++        problem,
++        "Flash Next EXL3 holds {d:.2} GiB of weights ({d:.1} GiB of n-gram tables in host memory) and {d:.1} GiB of " ++
++            "scratch, of the {d:.2} GiB this card grants: a {d}-token window does not fit (at most {d}); lower --context",
++        .{ gibs(v.weights), gibs(v.host), gibs(scratch_bytes), gibs(room), o.window, v.most },
++    );
++}
++
+ /// The positions a stream holds: the window and a verify's rows past it, on 64.
+ fn capacity(window: usize) usize {
+     return std.mem.alignForward(usize, window + cache.max_window + 1, 64);
+diff --git a/zig/src/families/flashnext/hip/tables.zig b/zig/src/families/flashnext/hip/tables.zig
+index 3e803543c..7629021a0 100644
+--- a/zig/src/families/flashnext/hip/tables.zig
++++ b/zig/src/families/flashnext/hip/tables.zig
+@@ -31,6 +31,8 @@ pub const Rows = struct {
+     dims: usize,
+     bits: u8,
+     group: usize,
++    /// BF16 rows as the source stores them (`bits` 16): no scales or biases.
++    raw: bool = false,
+ 
+     /// Bytes of a row's packed words, and of its scales (as of its biases).
+     pub fn wordBytes(r: *const Rows) usize {
+@@ -38,7 +40,7 @@ pub const Rows = struct {
+     }
+ 
+     pub fn tableBytes(r: *const Rows) usize {
+-        return r.dims / r.group * 2;
++        return if (r.raw) 0 else r.dims / r.group * 2;
+     }
+ 
+     /// The shard sizes the reference splits rows into: `wide` rows for the first `extra` shards, then `narrow`.
+@@ -235,7 +237,7 @@ pub const Tables = struct {
+         const dims = c.ple_dim / heads;
+         if (shards[0].words.len != (starts[1] - starts[0]) * dims * spec.?.bits / 8) return error.UnexpectedNgramTable;
+         const sizes = Rows.split(starts);
+-        var r: Rows = .{
++        const r: Rows = .{
+             .shards = shards,
+             .starts = starts,
+             .wide = sizes.wide,
+@@ -245,6 +247,11 @@ pub const Tables = struct {
+             .bits = spec.?.bits,
+             .group = spec.?.group,
+         };
++        return fromRows(a, io, c, r);
++    }
++
++    /// The tables over `r`'s shards: the hasher, the gather's parked workers and its pages' advice.
++    pub fn fromRows(a: std.mem.Allocator, io: std.Io, c: *const config.Config, r: Rows) !Tables {
+         const live = try r.spans(a);
+         errdefer a.free(live);
+         var t: Tables = .{
+diff --git a/zig/src/families/flashnext/hip/tables_bf16.zig b/zig/src/families/flashnext/hip/tables_bf16.zig
+new file mode 100644
+index 000000000..aaf443e5e
+--- /dev/null
++++ b/zig/src/families/flashnext/hip/tables_bf16.zig
+@@ -0,0 +1,84 @@
++//! The n-gram tables as the source stores them, BF16 rows with no group tables (an EXL3 checkpoint's own file).
++const std = @import("std");
++const core = @import("core");
++const config = @import("../config.zig");
++const tensors = @import("tensors.zig");
++const tables = @import("tables.zig");
++
++/// The file beside an EXL3 checkpoint's shards that holds the source's n-gram tables unquantized.
++pub const file = "ngram_embedding.safetensors";
++
++/// Shard `i`'s stem: the source's `shard_N` spelling under the layer's stem.
++fn shardStem(a: std.mem.Allocator, layer_stem: []const u8, i: usize) ![]const u8 {
++    var nb: [256]u8 = undefined;
++    return a.dupe(u8, try tensors.ple.table(&nb, layer_stem, "shard_", i));
++}
++
++/// The tables of PLE layer `layer` under `stems`, BF16 rows of `ple_dim / heads` values, split as the reference does.
++pub fn init(
++    a: std.mem.Allocator,
++    ck: *core.checkpoint.Checkpoint,
++    io: std.Io,
++    c: *const config.Config,
++    layer: usize,
++    stems: tensors.Stems,
++) !tables.Tables {
++    const heads = try c.ngramHeadCount();
++    const ref = try config.pleRef(c);
++    var lb: [128]u8 = undefined;
++    const stem = try tensors.layerIn(&lb, stems, layer);
++    try sameOffsets(a, ck, stem, ref);
++    var total: usize = 0;
++    for (ref.sizes) |s| total += @intCast(s);
++    const rows = try std.math.divCeil(usize, total, c.ngram_divisor) * c.ngram_divisor;
++    const base = rows / c.ngram_shards;
++    const extra = rows % c.ngram_shards;
++    const dims = c.ple_dim / heads;
++    const shards = try a.alloc(tables.Shard, c.ngram_shards);
++    const starts = try a.alloc(usize, c.ngram_shards + 1);
++    starts[0] = 0;
++    for (shards, 0..) |*s, i| {
++        const name = try std.fmt.allocPrint(a, "{s}.weight", .{try shardStem(a, stem, i)});
++        const n = base + @intFromBool(i < extra);
++        starts[i + 1] = starts[i] + n;
++        const w = try ck.get(name);
++        if (w.dtype != .bf16 or w.rank != 2 or w.shape[0] != n or w.shape[1] != dims) return error.UnexpectedNgramTable;
++        // a gather reads these rows in no order: readahead per row would fetch a window for it
++        try ck.adviseRandom(name);
++        s.* = .{ .words = w.bytes, .scales = &.{}, .biases = &.{} };
++    }
++    const sizes = tables.Rows.split(starts);
++    return tables.Tables.fromRows(a, io, c, .{
++        .shards = shards,
++        .starts = starts,
++        .wide = sizes.wide,
++        .narrow = sizes.narrow,
++        .extra = sizes.extra,
++        .dims = dims,
++        .bits = 16,
++        .group = dims,
++        .raw = true,
++    });
++}
++
++/// The file's head offsets and table sizes, where it keeps them, are the ones the config derives.
++fn sameOffsets(a: std.mem.Allocator, ck: *core.checkpoint.Checkpoint, stem: []const u8, ref: config.PleRef) !void {
++    for ([_]struct { []const u8, []const i64 }{
++        .{ "ngram_heads_offsets", &ref.offsets },
++        .{ "ngram_heads_vocab_sizes", &ref.sizes },
++    }) |pair| {
++        const name = try std.fmt.allocPrint(a, "{s}.ple.ple_embedding.{s}", .{ stem, pair[0] });
++        if (!ck.has(name)) continue;
++        const t = try ck.get(name);
++        if (t.dtype != .i64 or t.bytes.len != pair[1].len * 8) return error.UnexpectedNgramTable;
++        for (pair[1], 0..) |want, i| {
++            if (std.mem.readInt(i64, t.bytes[i * 8 ..][0..8], .little) != want) return error.UnexpectedNgramTable;
++        }
++    }
++}
++
++test "a BF16 table's rows carry no group tables: a row's bytes are its 2-byte values" {
++    const r: tables.Rows = .{ .shards = &.{}, .starts = &.{0}, .wide = 0, .narrow = 0, .extra = 0, .dims = 128, .bits = 16, .group = 128, .raw = true };
++    try std.testing.expectEqual(@as(usize, 256), r.wordBytes());
++    try std.testing.expectEqual(@as(usize, 0), r.tableBytes());
++}
+diff --git a/zig/src/families/flashnext/hip/tensors.zig b/zig/src/families/flashnext/hip/tensors.zig
+index 5480b30ff..e479bedd5 100644
+--- a/zig/src/families/flashnext/hip/tensors.zig
++++ b/zig/src/families/flashnext/hip/tensors.zig
+@@ -10,7 +10,27 @@ pub const mixer = "language_model.model.hyper_connection_mixer";
+ 
+ /// Decoder layer `i`'s stem.
+ pub fn layer(buf: []u8, i: usize) ![]const u8 {
+-    return std.fmt.bufPrint(buf, "language_model.model.layers.{d}", .{i});
++    return layerIn(buf, mlx, i);
++}
++
++/// The text model's stems: mlx-lm's `language_model.model`, or transformers' `model.language_model` (EXL3 keeps it).
++pub const Stems = struct { model: []const u8, embed: []const u8, lm_head: []const u8, mixer: []const u8 };
++pub const mlx: Stems = .{ .model = "language_model.model", .embed = embed, .lm_head = lm_head, .mixer = mixer };
++pub const transformers: Stems = .{
++    .model = "model.language_model",
++    .embed = "model.language_model.embed_tokens",
++    .lm_head = "lm_head",
++    .mixer = "model.language_model.hyper_connection_mixer",
++};
++
++/// Decoder layer `i`'s stem under `s`.
++pub fn layerIn(buf: []u8, s: Stems, i: usize) ![]const u8 {
++    return std.fmt.bufPrint(buf, "{s}.layers.{d}", .{ s.model, i });
++}
++
++/// A layer's routed expert `e` (transformers' `mlp.experts.E`, one matrix each) and its projection `which`.
++pub fn expert(buf: []u8, layer_stem: []const u8, e: usize, which: []const u8) ![]const u8 {
++    return std.fmt.bufPrint(buf, "{s}.mlp.experts.{d}.{s}", .{ layer_stem, e, which });
+ }
+ 
+ /// The MTP head's tensors (one decoder layer, `layer0`) as suffixes under the root `index.mtpRoot` names.
+diff --git a/zig/src/hip/kernel_tests.zig b/zig/src/hip/kernel_tests.zig
+index a58fc20ec..164323c4d 100644
+--- a/zig/src/hip/kernel_tests.zig
++++ b/zig/src/hip/kernel_tests.zig
+@@ -60,6 +60,7 @@ test {
+     _ = @import("kernel_tests/tap.zig");
+     _ = @import("kernel_tests/draft.zig");
+     _ = @import("kernel_tests/exl3.zig");
++    _ = @import("kernel_tests/exl3_routed.zig");
+     _ = @import("kernel_tests/dsv41.zig");
+     _ = @import("kernel_tests/ops.zig");
+     _ = @import("kernel_tests/conv_split.zig");
+diff --git a/zig/src/hip/kernel_tests/exl3.zig b/zig/src/hip/kernel_tests/exl3.zig
+index 51695281b..7f39fcf6c 100644
+--- a/zig/src/hip/kernel_tests/exl3.zig
++++ b/zig/src/hip/kernel_tests/exl3.zig
+@@ -11,7 +11,7 @@ const at = rig.at;
+ const had: f32 = 0.08838834764831845;
+ 
+ /// The kernels' unscaled 128-point butterfly in fp32: stages 1 to 64 apart, a + b low and a - b high.
+-fn fwht(v: *[128]f32) void {
++pub fn fwht(v: *[128]f32) void {
+     var d: usize = 1;
+     while (d < 128) : (d *= 2) {
+         var base: usize = 0;
+@@ -25,7 +25,7 @@ fn fwht(v: *[128]f32) void {
+ }
+ 
+ /// Random trellis words in the checkpoint's layout, [K/16, N/16, tile words].
+-fn randomTrellis(rng: *rig.Rng, w: fmt.Width, k: usize, n: usize) ![]i16 {
++pub fn randomTrellis(rng: *rig.Rng, w: fmt.Width, k: usize, n: usize) ![]i16 {
+     const tr = try gpa.alloc(i16, (k / 16) * (n / 16) * w.tileWords());
+     for (tr) |*v| v.* = @bitCast(@as(u16, @truncate(rng.next())));
+     return tr;
+@@ -86,7 +86,7 @@ fn signedTile(rng: *rig.Rng, w: fmt.Width, neg: bool, words: []i16) void {
+ }
+ 
+ /// [K/16, N/16, tile words] from a pool of 16 one-signed tiles, a tile picked by its position.
+-fn signedTrellis(rng: *rig.Rng, w: fmt.Width, neg: bool, k: usize, n: usize) ![]i16 {
++pub fn signedTrellis(rng: *rig.Rng, w: fmt.Width, neg: bool, k: usize, n: usize) ![]i16 {
+     const words = w.tileWords();
+     var pool: [16 * 128]i16 = undefined;
+     for (0..16) |i| signedTile(rng, w, neg, pool[i * words ..][0..words]);
+@@ -116,7 +116,7 @@ fn layout(w: fmt.Width, k: usize, n: usize, as_strips: bool) [2]u64 {
+     return if (as_strips) .{ 8 * tw, (k / 16) * 8 * tw } else .{ (n / 16) * tw, 8 * tw };
+ }
+ 
+-fn randomHalves(rng: *rig.Rng, n: usize) ![]u16 {
++pub fn randomHalves(rng: *rig.Rng, n: usize) ![]u16 {
+     const out = try gpa.alloc(u16, n);
+     for (out) |*v| v.* = rig.f16Bits(rng.unit());
+     return out;
+diff --git a/zig/src/hip/kernel_tests/exl3_routed.zig b/zig/src/hip/kernel_tests/exl3_routed.zig
+new file mode 100644
+index 000000000..293b872e2
+--- /dev/null
++++ b/zig/src/hip/kernel_tests/exl3_routed.zig
+@@ -0,0 +1,209 @@
++//! EXL3's routed and plain kernels: each pair's expert decoded as exl3_format does, the dense bits, zeros past.
++const std = @import("std");
++const core = @import("core");
++const rig = @import("rig.zig");
++const base = @import("exl3.zig");
++const exl3 = @import("../launches/exl3.zig");
++const fmt = core.exl3_format;
++const Rig = rig.Rig;
++const gpa = rig.gpa;
++const at = rig.at;
++
++const had: f32 = 0.08838834764831845;
++const experts = 3;
++
++/// fp32 to bf16, rounded to nearest even as the kernels' store does.
++fn bf16Round(v: f32) u16 {
++    if (std.math.isNan(v)) return 0x7fc0;
++    const u: u32 = @bitCast(v);
++    return @intCast((u + ((u >> 16) & 1) + 0x7fff) >> 16);
++}
++
++// one-signed tiles an expert, so a one-hot row's zeros enter dot2 with the weights' sign (as exl3.zig's identity test)
++test "the routed linear decodes each pair's expert as exl3_format does, bit for bit; a pair past the stack is zeros" {
++    const t = try Rig.open(1 << 20);
++    defer t.close();
++    var rng: rig.Rng = .{ .state = 0xE3D4 };
++    const k = 256;
++    const n = 256;
++    const ids = [_]i32{ 2, 0, 1, experts, -1, 1, 2, 0 };
++    const pairs = ids.len;
++    var dids = try t.upload(&ids);
++    defer dids.free();
++    const ones = try gpa.alloc(u16, experts * n);
++    defer gpa.free(ones);
++    @memset(ones, 0x3c00);
++    var dsvh = try t.upload(ones);
++    defer dsvh.free();
++    var dy = try t.alloc(pairs * n * 4);
++    defer dy.free();
++    const wq = try gpa.alloc(f16, experts * k * n);
++    defer gpa.free(wq);
++    const xh = try gpa.alloc(u16, pairs * k);
++    defer gpa.free(xh);
++    for (exl3.widths) |halves| {
++        const w = fmt.Width{ .halves = @intCast(halves) };
++        const words = w.tileWords() * (k / 16) * (n / 16);
++        const stack = try gpa.alloc(i16, experts * words);
++        defer gpa.free(stack);
++        for (0..experts) |e| {
++            const one = try base.signedTrellis(&rng, w, e % 2 == 1, k, n);
++            defer gpa.free(one);
++            @memcpy(stack[e * words ..][0..words], one);
++            fmt.unpack(w, .mul1, one, k / 16, n / 16, wq[e * k * n ..][0 .. k * n]);
++        }
++        // pair p: a one at row (37 p) % k, its zeros signed as its expert's weights
++        for (ids, 0..) |e, p| {
++            const neg = e >= 0 and e < experts and @mod(e, 2) == 1;
++            @memset(xh[p * k ..][0..k], if (neg) 0x8000 else 0);
++            xh[p * k + (37 * p) % k] = 0x3c00;
++        }
++        var dx = try t.upload(xh);
++        defer dx.free();
++        var dt = try t.upload(stack);
++        defer dt.free();
++        const r: exl3.Route = .{ .ids = at(dids), .experts = experts, .pairs = pairs };
++        try exl3.linearRouted(&t.on, at(dx), at(dt), halves, at(dsvh), r, at(dy), 0, n, k, n, t.stream.handle);
++        try t.stream.synchronize();
++        const got = try rig.download(f32, dy);
++        defer gpa.free(got);
++        for (ids, 0..) |e, p| for (0..n / 128) |b| {
++            var v: [128]f32 = @splat(0);
++            const live = e >= 0 and e < experts;
++            if (live) {
++                const row = (37 * p) % k;
++                for (&v, 0..) |*x, q| x.* = wq[@as(usize, @intCast(e)) * k * n + row * n + b * 128 + q];
++                base.fwht(&v);
++            }
++            for (v, 0..) |x, q| {
++                const want: u32 = if (live) @bitCast(x * had * 1.0) else 0;
++                const have: u32 = @bitCast(got[p * n + b * 128 + q]);
++                if (want != have) {
++                    const where = .{ halves / 2, p, e, b * 128 + q, have, want };
++                    std.debug.print("{d}-bit pair {d} (expert {d}) column {d}: {x} where {x}\n", where);
++                    return error.TestUnexpectedResult;
++                }
++            }
++        };
++    }
++}
++
++test "routed rot_in and linear equal the dense kernels on each pair's row and expert, at any stride and with no ids" {
++    const t = try Rig.open(1 << 20);
++    defer t.close();
++    var rng: rig.Rng = .{ .state = 0xE3D5 };
++    const k = 512;
++    const n = 256;
++    const rows = 3;
++    const slots = 3;
++    const pairs = rows * slots;
++    const ids = [_]i32{ 0, 2, 1, 1, experts, 0, 2, 2, -1 };
++    const w = fmt.Width{ .halves = 8 };
++    const words = w.tileWords() * (k / 16) * (n / 16);
++    const stack = try base.randomTrellis(&rng, w, k * experts, n);
++    defer gpa.free(stack);
++    const suh = try base.randomHalves(&rng, experts * k);
++    defer gpa.free(suh);
++    const svh = try base.randomHalves(&rng, experts * n);
++    defer gpa.free(svh);
++    const x = try gpa.alloc(u16, rows * k);
++    defer gpa.free(x);
++    for (x) |*v| v.* = rig.bf16Bits(rng.unit() * 2);
++    var dt = try t.upload(stack);
++    defer dt.free();
++    var dsuh = try t.upload(suh);
++    defer dsuh.free();
++    var dsvh = try t.upload(svh);
++    defer dsvh.free();
++    var dx = try t.upload(x);
++    defer dx.free();
++    var dids = try t.upload(&ids);
++    defer dids.free();
++    var dxh = try t.alloc(pairs * k * 2);
++    defer dxh.free();
++    var dy = try t.alloc(pairs * 2 * n * 4);
++    defer dy.free();
++    var rxh = try t.alloc(k * 2);
++    defer rxh.free();
++    var ry = try t.alloc(n * 4);
++    defer ry.free();
++    const s = t.stream.handle;
++    // y at a stride of 2 n from column n, as the gate and up share a pair's row
++    for ([_]bool{ true, false }) |routed| {
++        const r: exl3.Route = .{ .ids = if (routed) at(dids) else 0, .experts = if (routed) experts else 1, .pairs = pairs };
++        try exl3.rotInRouted(&t.on, at(dx), 2, slots, at(dsuh), r, at(dxh), k, s);
++        try exl3.linearRouted(&t.on, at(dxh), at(dt), w.halves, at(dsvh), r, at(dy) + n * 4, 0, 2 * n, k, n, s);
++        try t.stream.synchronize();
++        const xh = try rig.download(u16, dxh);
++        defer gpa.free(xh);
++        const y = try rig.download(f32, dy);
++        defer gpa.free(y);
++        for (0..pairs) |p| {
++            const e: i32 = if (routed) ids[p] else 0;
++            const live = e >= 0 and e < experts;
++            const eu: usize = if (live) @intCast(e) else 0;
++            const xrow = at(dx) + (p / slots) * k * 2;
++            try exl3.rotIn(&t.on, xrow, 2, at(dsuh) + eu * k * 2, at(rxh), 1, k, s);
++            const tr = exl3.stored(at(dt) + eu * words * 2, w.halves, n);
++            try exl3.linear(&t.on, at(rxh), tr, at(dsvh) + eu * n * 2, at(ry), 0, 1, k, n, s);
++            try t.stream.synchronize();
++            const want_xh = try rig.download(u16, rxh);
++            defer gpa.free(want_xh);
++            const want_y = try rig.download(f32, ry);
++            defer gpa.free(want_y);
++            if (!live) @memset(want_xh, 0);
++            if (!live) @memset(want_y, 0);
++            try std.testing.expectEqualSlices(u16, want_xh, xh[p * k ..][0..k]);
++            const have_y = y[p * 2 * n + n ..][0..n];
++            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want_y), std.mem.sliceAsBytes(have_y));
++        }
++    }
++}
++
++test "the fp16 linears' product sums each lane's fp32 chain, then the wave's butterfly, into fp32 and bf16" {
++    const t = try Rig.open(1 << 20);
++    defer t.close();
++    var rng: rig.Rng = .{ .state = 0xE3D6 };
++    const rows = 5;
++    const n = 70;
++    const k = 300;
++    const x = try gpa.alloc(u16, rows * k);
++    defer gpa.free(x);
++    for (x) |*v| v.* = rig.bf16Bits(rng.unit() * 2);
++    const w = try base.randomHalves(&rng, n * k);
++    defer gpa.free(w);
++    var dx = try t.upload(x);
++    defer dx.free();
++    var dw = try t.upload(w);
++    defer dw.free();
++    var d32 = try t.alloc(rows * n * 4);
++    defer d32.free();
++    var d16 = try t.alloc(rows * n * 2);
++    defer d16.free();
++    try exl3.plain(&t.on, at(dx), 2, at(dw), at(d32), 0, rows, n, k, t.stream.handle);
++    try exl3.plain(&t.on, at(dx), 2, at(dw), at(d16), 2, rows, n, k, t.stream.handle);
++    try t.stream.synchronize();
++    const got32 = try rig.download(f32, d32);
++    defer gpa.free(got32);
++    const got16 = try rig.download(u16, d16);
++    defer gpa.free(got16);
++    for (0..rows) |r| for (0..n) |c| {
++        var lane: [32]f32 = @splat(0);
++        for (&lane, 0..) |*acc, j| {
++            var i = j;
++            while (i < k) : (i += 32) {
++                const xv: f32 = @floatCast(rig.bf16Value(x[r * k + i]));
++                const wv: f32 = @floatCast(rig.f16Value(w[c * k + i]));
++                acc.* = @mulAdd(f32, xv, wv, acc.*);
++            }
++        }
++        var off: usize = 16;
++        while (off > 0) : (off /= 2) {
++            var next: [32]f32 = undefined;
++            for (&next, 0..) |*v, j| v.* = lane[j] + lane[j ^ off];
++            lane = next;
++        }
++        try std.testing.expectEqual(@as(u32, @bitCast(lane[0])), @as(u32, @bitCast(got32[r * n + c])));
++        try std.testing.expectEqual(bf16Round(lane[0]), got16[r * n + c]);
++    };
++}
+diff --git a/zig/src/hip/launches/exl3.zig b/zig/src/hip/launches/exl3.zig
+index 704bcebbb..d780af2c2 100644
+--- a/zig/src/hip/launches/exl3.zig
++++ b/zig/src/hip/launches/exl3.zig
+@@ -19,12 +19,25 @@ pub const wave_counts = [_]u32{ 4, 8 };
+ pub const Fns = struct {
+     rot_in: Function,
+     linear: [widths.len][wave_counts.len]Function,
++    /// The routed forms (a pair a grid row, its expert's tiles), at 4 waves, and the fp16 linears' product.
++    rot_routed: Function,
++    linear_routed: [widths.len]Function,
++    plain: Function,
+ 
+     pub fn load(m: Module) Error!Fns {
+-        var f: Fns = .{ .rot_in = try m.function("tf_exl3_rot_in"), .linear = undefined };
+-        inline for (widths, 0..) |k2, i| inline for (wave_counts, 0..) |wk, j| {
+-            f.linear[i][j] = try m.function(std.fmt.comptimePrint("tf_exl3_linear_k{d}_w{d}", .{ k2, wk }));
++        var f: Fns = .{
++            .rot_in = try m.function("tf_exl3_rot_in"),
++            .linear = undefined,
++            .rot_routed = try m.function("tf_exl3_rot_in_routed"),
++            .linear_routed = undefined,
++            .plain = try m.function("tf_exl3_plain"),
+         };
++        inline for (widths, 0..) |k2, i| {
++            inline for (wave_counts, 0..) |wk, j| {
++                f.linear[i][j] = try m.function(std.fmt.comptimePrint("tf_exl3_linear_k{d}_w{d}", .{ k2, wk }));
++            }
++            f.linear_routed[i] = try m.function(std.fmt.comptimePrint("tf_exl3_linear_routed_k{d}", .{k2}));
++        }
+         return f;
+     }
+ };
+@@ -99,6 +112,82 @@ pub fn linear(
+     try l.go(f, dim(n / 128, 1, 1), dim(wk * 32, 1, 1), sharedBytes(wk, rows), s, &a);
+ }
+ 
++/// A checkpoint's trellis as stored, [K/16, N/16, tile words]: its strides in 32-bit words.
++pub fn stored(words: u64, halves: u32, n: usize) Trellis {
++    const tw: u64 = 4 * @as(u64, halves);
++    return .{ .words = words, .halves = halves, .stride_k = (n / 16) * tw, .stride_nb = 8 * tw };
++}
++
++/// 32-bit words of one expert's stored trellis: the stride between experts of a stack.
++pub fn expertWords(halves: u32, k: usize, n: usize) u64 {
++    return (k / 16) * (n / 16) * 4 * @as(u64, halves);
++}
++
++/// A pair's rows a grid row: ids (int32, a pair each; 0 for expert 0 alone) and the stack's expert count.
++pub const Route = struct { ids: u64, experts: usize, pairs: usize };
++
++/// rot_in for each pair: input row p / x_div, expert ids[p]'s suh row of [experts, k]; an id past the stack zeros.
++pub fn rotInRouted(l: *const Launcher, x: u64, x_kind: c_int, x_div: usize, suh: u64, r: Route, xh: u64, k: usize, s: S) Error!void {
++    if (!fits(r.pairs, k, 128) or x_kind < 0 or x_kind > 2 or x_div == 0 or r.experts == 0) return invalid("exl3 rot_in routed");
++    var a: Args = .{};
++    try a.add(x);
++    try a.add(x_kind);
++    try a.add(@as(c_int, @intCast(x_div)));
++    try a.add(suh);
++    try a.add(r.ids);
++    try a.add(@as(c_int, @intCast(r.experts)));
++    try a.add(xh);
++    try a.add(@as(c_int, @intCast(k)));
++    try l.go(l.exl3.rot_routed, dim(cdiv(k / 128, 4), r.pairs, 1), dim(128, 1, 1), 0, s, &a);
++}
++
++/// y row p (at p y_stride, kind 0 fp32 or 2 bf16) = the linear of xh row p by expert ids[p] of a stack; past it zeros.
++pub fn linearRouted(l: *const Launcher, xh: u64, words: u64, halves: u32, svh: u64, r: Route, y: u64, y_kind: c_int, y_stride: usize, k: usize, n: usize, s: S) Error!void {
++    const wi = widthIndex(halves) orelse return invalid("exl3 linear routed width");
++    if (!fits(r.pairs, k, n) or (y_kind != 0 and y_kind != 2) or y_stride < n or r.experts == 0) return invalid("exl3 linear routed");
++    const t = stored(words, halves, n);
++    var a: Args = .{};
++    try a.add(xh);
++    try a.add(words);
++    try a.add(@as(c_longlong, @intCast(expertWords(halves, k, n))));
++    try a.add(@as(c_longlong, @intCast(t.stride_k)));
++    try a.add(@as(c_longlong, @intCast(t.stride_nb)));
++    try a.add(svh);
++    try a.add(r.ids);
++    try a.add(@as(c_int, @intCast(r.experts)));
++    try a.add(y);
++    try a.add(y_kind);
++    try a.add(@as(c_longlong, @intCast(y_stride)));
++    try a.add(@as(c_int, @intCast(k)));
++    try a.add(@as(c_int, @intCast(n)));
++    try l.go(l.exl3.linear_routed[wi], dim(n / 128, r.pairs, 1), dim(128, 1, 1), sharedBytes(4, 1), s, &a);
++}
++
++/// y [rows, n] (kind 0 fp32, 1 fp16, 2 bf16) = x [rows, k] . w [n, k], w a checkpoint's fp16 matrix as stored.
++pub fn plain(l: *const Launcher, x: u64, x_kind: c_int, w: u64, y: u64, y_kind: c_int, rows: usize, n: usize, k: usize, s: S) Error!void {
++    const most: usize = std.math.maxInt(c_int);
++    if (rows == 0 or n == 0 or k == 0 or rows > most or n > most or k > most) return invalid("exl3 plain");
++    if (x_kind < 0 or x_kind > 2 or y_kind < 0 or y_kind > 2) return invalid("exl3 plain kinds");
++    var a: Args = .{};
++    try a.add(x);
++    try a.add(x_kind);
++    try a.add(w);
++    try a.add(y);
++    try a.add(y_kind);
++    try a.add(@as(c_int, @intCast(rows)));
++    try a.add(@as(c_int, @intCast(n)));
++    try a.add(@as(c_int, @intCast(k)));
++    try l.go(l.exl3.plain, dim(cdiv(n, 8), rows, 1), dim(256, 1, 1), 0, s, &a);
++}
++
++test "exl3 launches: the stored layout's strides and an expert's words" {
++    // 4-bit gate of a 2048 -> 512 expert: 8 words a tile row of 128 columns (tile words 32), 128 x 32 tiles
++    const t = stored(0, 8, 512);
++    try std.testing.expectEqual(@as(u64, 32 * 32), t.stride_k);
++    try std.testing.expectEqual(@as(u64, 8 * 32), t.stride_nb);
++    try std.testing.expectEqual(@as(u64, 128 * 32 * 32), expertWords(8, 2048, 512));
++}
++
+ test "exl3 launches: shapes in whole blocks, CUDA's wave counts, and LDS for at most 8 rows" {
+     try std.testing.expect(fits(1, 5120, 129280) and fits(128, 512, 128));
+     try std.testing.expect(!fits(0, 512, 128) and !fits(1, 640 - 64, 128) and !fits(1, 512, 192) and !fits(1, 0, 128));
+diff --git a/zig/src/hip/moe.zig b/zig/src/hip/moe.zig
+index 0716143c8..4f3218ece 100644
+--- a/zig/src/hip/moe.zig
++++ b/zig/src/hip/moe.zig
+@@ -23,6 +23,8 @@ pub const Experts = struct {
+     dims: usize,
+     limit: f32 = 0,
+     shared: ?Shared = null,
++    /// EXL3 stacks in place of `fused` and `down` (moe_exl3.zig), with the shared expert as a stack of one.
++    exl3: ?@import("moe_exl3.zig").Stacks = null,
+ };
+ 
+ /// The router's rows in fp32 (E + 1, D), the shared expert's gate last, and the experts.
+@@ -114,6 +116,7 @@ pub fn expertRows(rows: usize, top_k: usize, experts: usize) u32 {
+ pub fn run(o: Ops, kind: Kind, r: Routed, x: Tensor, rows: usize, prefill: bool) ops.Error!Tensor {
+     _ = prefill; // the affine experts' arithmetic does not depend on it (the plan's tiles come from `o`)
+     const ex = r.experts;
++    if (ex.exl3) |stacks| return @import("moe_exl3.zig").run(o, kind, r, stacks, x, rows);
+     const slots = r.top_k + 1;
+     const size = planRows(o, r.exact, rows);
+     const pairs = rows * slots;
+@@ -177,6 +180,7 @@ pub const Parts = struct { y: u64, wts: u64, slots: usize };
+ 
+ pub fn parts(o: Ops, kind: Kind, r: Routed, x: Tensor, rows: usize) ops.Error!Parts {
+     std.debug.assert(r.experts.shared == null);
++    if (r.experts.exl3 != null) return error.BadShape; // EXL3 stacks combine in moe_exl3.run alone
+     const slots = r.top_k + 1;
+     const size = planRows(o, r.exact, rows);
+     const cap = capacity(size * slots, r.rows);
+diff --git a/zig/src/hip/moe_exl3.zig b/zig/src/hip/moe_exl3.zig
+new file mode 100644
+index 000000000..1bd5fce1e
+--- /dev/null
++++ b/zig/src/hip/moe_exl3.zig
+@@ -0,0 +1,50 @@
++//! The routed MoE of EXL3 experts: the router and pick rule as moe.zig's, each pair through its expert, slots summed.
++const ops = @import("ops/ops.zig");
++const exl3 = @import("ops/exl3.zig");
++const Routed = @import("moe.zig").Routed;
++
++const Ops = ops.Ops;
++const Tensor = ops.Tensor;
++const Kind = ops.Kind;
++const Projection = ops.Projection;
++
++/// One expert set's gate, up and down: stacks of the routed experts' trellis matrices, or the shared expert's one.
++pub const Set = struct { gate: Projection, up: Projection, down: Projection };
++
++/// A layer's routed stack and its shared expert (a stack of one), each matrix with its own suh and svh.
++pub const Stacks = struct { routed: Set, shared: Set };
++
++/// `x` (rows, D) to (rows, D) in `kind`: the top-k experts by moe.zig's pick, plus the shared one by its gate.
++pub fn run(o: Ops, kind: Kind, r: Routed, s: Stacks, x: Tensor, rows: usize) ops.Error!Tensor {
++    if (r.remap != 0) return error.BadShape; // one rank holds every expert
++    const d = r.experts.dims;
++    const slots = r.top_k + 1;
++    const pairs = rows * slots;
++    const logits = try o.arena.of(f32, rows * r.rows);
++    const pick = try o.arena.of(i32, pairs);
++    const wts = try o.arena.of(f32, pairs);
++    try o.moeRouterRows(x, r.rows32, r.rows16, logits, rows, d, r.rows);
++    // the shared slot's id is the stack's count: its pairs are past the stack and read zero rows
++    try o.moeSelect(logits, pick, wts, null, 0, rows, r.count(), r.top_k);
++    const y = try set(o, s.routed, x, pick, pairs, slots);
++    const shared = try set(o, s.shared, x, 0, rows, 1);
++    const out: Tensor = .{ .ptr = try o.arena.take(rows * d * kind.size()), .kind = kind };
++    try o.moeCombineGate(y, wts, shared, out, rows, slots, d);
++    return out;
++}
++
++/// down(silu(gate) * up) for each pair (input row p / x_div, expert ids[p]): (pairs, D) fp32.
++fn set(o: Ops, e: Set, x: Tensor, ids: u64, pairs: usize, x_div: usize) ops.Error!u64 {
++    const w: usize = e.gate.n;
++    if (e.up.n != w or e.down.k != w) return error.BadShape;
++    // gate and up side by side in a pair's row, as tf_moe_act reads them
++    const both = try o.arena.of(f32, pairs * 2 * w);
++    try exl3.routed(o, x, x_div, e.gate, ids, pairs, both, 2 * w);
++    try exl3.routed(o, x, x_div, e.up, ids, pairs, both + w * 4, 2 * w);
++    // the activation in fp16, the dtype EXL3's reference holds it in
++    const act: Tensor = .{ .ptr = try o.arena.take(pairs * w * 2), .kind = .f16 };
++    try o.moeAct(both, act, pairs, w, 0);
++    const y = try o.arena.of(f32, pairs * e.down.n);
++    try exl3.routed(o, act, 1, e.down, ids, pairs, y, e.down.n);
++    return y;
++}
+diff --git a/zig/src/hip/ops/exl3.zig b/zig/src/hip/ops/exl3.zig
+new file mode 100644
+index 000000000..880bacd78
+--- /dev/null
++++ b/zig/src/hip/ops/exl3.zig
+@@ -0,0 +1,44 @@
++//! EXL3 products: a trellis projection (rot_in, then the linear), a routed stack's pairs, a checkpoint's fp16 linears.
++const t = @import("types.zig");
++const quant = @import("core").quant;
++const launch = @import("../launches/exl3.zig");
++const Ops = @import("ops.zig").Ops;
++const Error = t.Error;
++const Tensor = t.Tensor;
++const Projection = quant.Projection;
++const Matrix = quant.exl3.Matrix;
++
++/// matmul(x, proj) on a trellis matrix: fp32 when `f32_out` (or x is fp16), else x's kind rounded once.
++pub fn project(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out: bool) Error!Tensor {
++    if (m == 0 or h.experts != 1 or proj.partial) return error.BadShape;
++    const k: usize = proj.k;
++    const n: usize = proj.n;
++    const xh = try o.arena.take(m * k * 2);
++    const kind: t.Kind = if (f32_out or x.kind != .bf16) .f32 else .bf16;
++    const out: Tensor = .{ .ptr = try o.arena.take(m * n * kind.size()), .kind = kind };
++    try launch.rotIn(o.l, x.ptr, @backingInt(x.kind), h.suh, xh, m, k, o.stream);
++    try launch.linear(o.l, xh, launch.stored(h.trellis, h.halves, n), h.svh, out.ptr, @backingInt(kind), m, k, n, o.stream);
++    if (f32_out or kind == x.kind or x.kind == .f32) return out;
++    const narrow: Tensor = .{ .ptr = try o.arena.take(m * n * 2), .kind = x.kind };
++    try o.cast(out, narrow, m * n);
++    return narrow;
++}
++
++/// Each pair's product by its expert of a stack (`ids` int32 a pair, 0: expert 0 alone), fp32 at `y_stride` a row.
++pub fn routed(o: Ops, x: Tensor, x_div: usize, proj: Projection, ids: u64, pairs: usize, y: u64, y_stride: usize) Error!void {
++    const h = proj.exl3 orelse return error.BadShape;
++    const k: usize = proj.k;
++    const r: launch.Route = .{ .ids = ids, .experts = h.experts, .pairs = pairs };
++    const xh = try o.arena.take(pairs * k * 2);
++    try launch.rotInRouted(o.l, x.ptr, @backingInt(x.kind), x_div, h.suh, r, xh, k, o.stream);
++    try launch.linearRouted(o.l, xh, h.trellis, h.halves, h.svh, r, y, 0, y_stride, k, proj.n, o.stream);
++}
++
++/// matmul(x, w) on a checkpoint's fp16 matrix [N, K] as stored: fp32 when `f32_out`, else x's kind.
++pub fn plain(o: Ops, x: Tensor, proj: Projection, w: u64, m: usize, f32_out: bool) Error!Tensor {
++    if (m == 0 or proj.partial) return error.BadShape;
++    const kind: t.Kind = if (f32_out) .f32 else x.kind;
++    const out: Tensor = .{ .ptr = try o.arena.take(m * proj.n * kind.size()), .kind = kind };
++    try launch.plain(o.l, x.ptr, @backingInt(x.kind), w, out.ptr, @backingInt(kind), m, proj.n, proj.k, o.stream);
++    return out;
++}
+diff --git a/zig/src/hip/ops/project.zig b/zig/src/hip/ops/project.zig
+index 60b1a97e4..7933e6ad8 100644
+--- a/zig/src/hip/ops/project.zig
++++ b/zig/src/hip/ops/project.zig
+@@ -9,6 +9,7 @@ pub const DenseTile = @import("../launches/dense.zig").Tile;
+ const registry = @import("core").registry;
+ const Ops = @import("ops.zig").Ops;
+ const counting = @import("../launches/util.zig").counting;
++const exl3 = @import("exl3.zig");
+ const Error = t.Error;
+ const Tensor = t.Tensor;
+ const Affine = t.Affine;
+@@ -33,6 +34,7 @@ fn affineOf(proj: Projection, h: mlx.Matrix) Affine {
+ pub fn project(o: Ops, x: Tensor, proj: Projection, m: usize, f32_out: bool) Error!Tensor {
+     if (proj.nvfp4) |h| return nvfp4Project(o, x, proj, h, m, f32_out);
+     if (proj.fp8) |h| return fp8Project(o, x, proj, h, m, f32_out);
++    if (proj.exl3) |h| return exl3.project(o, x, proj, h, m, f32_out);
+     switch (proj.handle orelse {
+         return error.BadShape;
+     }) {
+@@ -55,6 +57,8 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, m: usize, f32_out: bool) Err
+                 try denseGemm(o, o.l.dense.serve, x, h.weight, out, m, proj.n, proj.k);
+                 return out;
+             },
++            // an EXL3 checkpoint's unquantized linears, kept in the fp16 they are stored in
++            .f16 => return exl3.plain(o, x, proj, h.weight, m, f32_out),
+             else => {
+                 return error.BadShape;
+             },
+diff --git a/zig/src/hip/root.zig b/zig/src/hip/root.zig
+index 6fc91ffc7..f4960debf 100644
+--- a/zig/src/hip/root.zig
++++ b/zig/src/hip/root.zig
+@@ -49,6 +49,7 @@ pub const fp8 = @import("launches/fp8.zig");
+ pub const registry = @import("core").registry;
+ pub const collective = @import("collective.zig");
+ pub const moe = @import("moe.zig");
++pub const moe_exl3 = @import("moe_exl3.zig");
+ pub const moe_nemotron = @import("moe_nemotron.zig");
+ pub const reduce = @import("reduce.zig");
+ /// Joins this rank's tensor-parallel group: RCCL's (comm/), behind collective.zig.
