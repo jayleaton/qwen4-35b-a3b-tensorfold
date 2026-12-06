@@ -6,7 +6,7 @@ Subject: [PATCH 4/6] qwen4 hip: R9700 RC1 (prefill RC merged, measured kernel
 
 Squashed from the R9700 integration history (first-parent, oldest first):
 
-- Merge prefill RC S10 (doug/q4r9-integ) into stage 8nb as the unified R9700 RC
+- Merge the prefill RC into the unified R9700 RC
 - contract hip: record measured usage of the unified RC's kernels (97 stale after the prefill merge); one-line pleKv doc
 - hip/exl3: match tf_fn_hc_norm_bf16 sum_sq order in fused hc_norm_gates
 ---
