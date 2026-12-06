@@ -1,0 +1,74 @@
+# Qwen4-35B-A3B (EXL3 4.36 bpw, v3) on one AMD Radeon AI PRO R9700 (32 GB, gfx1201), served by a patched TensorFold
+# HIP build with the DFlash2 drafter on by default. This is the recipe kit's manifest (schema 2); README.md walks
+# through it by hand, and fetch.sh, setup.sh and pins.json repeat the pins with every file's size and sha256.
+# Paths are relative to this file's folder, r9700/.
+
+[recipe]
+name = "qwen4-35b-a3b-tensorfold-r9700"
+model = "jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3"
+model_type = "qwen4_exp"       # the HIP Flash Next family that serves Qwen4-35B-A3B (capabilities --json)
+format = "exl3"                # exllamav3 trellis weights, loaded as shipped
+ships = ["default"]
+served_name = "qwen4-35b-a3b"
+port = 8080
+
+# The kit revision this recipe runs with: the r9700x1 hardware profile's branch (hardware/r9700x1-roofline).
+[kit]
+rev = "f26827fba179203a8405a8404f8691e62df0c828"
+testkit = ">=0.1,<1"
+schema = 2
+
+# Public upstream TensorFold at a pinned main commit plus patches/hip (six patches, git am).
+[engine.hip]
+repo = "https://github.com/ashhart/TensorFold.git"
+rev = "c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0"   # upstream main, 2026-12-04
+tree = "4ecc0da25c3154e837d17041ac33525302d44d9b"
+series = ["patches/hip"]
+
+# Built with zig 0.17.0 and ROCm's hipcc (HIP 7.17); vars are defaults the environment overrides.
+[engine.hip.build]
+vars = { HIPCC = "/opt/rocm/bin/hipcc", ARCH = "gfx1201", JOBS = "12" }
+executables = ["HIPCC"]
+steps = [["zig", "build", "-Dgpu={ARCH}", "-Dhipcc={HIPCC}", "-j{JOBS}"]]
+outputs = ["zig-out/native-hip/bin/tensorfold-native"]
+
+[weights]
+rev = "48f2070541a10df2c2b47be7cc8b78c3d24257c1"
+sha256 = "config/weights.sha256"
+
+[hardware]
+profile = "r9700x1"            # stock clocks, 0 mV, 300 W
+
+[gates]
+conformance = "gates/conformance.json"
+hashes = "gates/hashes.json"
+mmlu = "testkit:mmlu200"
+tool_chains = "testkit:office-tools"
+grounded = "testkit:office-grounded"
+
+[bench]
+cells = ["decode.code.x1", "decode.chat.x1", "decode.code.x16", "cold.8192", "cold.32768"]
+rounds = 2
+bar = 0.03
+control = true
+
+[soak]
+minutes = 30
+workers = 4
+probe_min = 5
+
+# The shipped profile: every exact speed lever on, the DFlash2 drafter drafting for a lone stream, images through
+# the checkpoint's vision tower. fetch.sh links the drafter here as drafter/ (no declared licence: README, Licences);
+# run the kit from this folder, its default --recipe, so the relative path resolves.
+[profile.default]
+topology = {}
+context = 131072
+parallel = 1
+flags = { no-update-check = true, vision = true, policy = "exl3_int8=on,hc_i8=on,head_screen=on", drafter = "drafter", drafter-bits = "4", prompt-cache-gib = "4" }
+
+# No drafter download: the checkpoint's own MTP head drafts three tokens a round (recipe serve mtp ...).
+[arm.mtp]
+base = "default"
+flags = { drafter = false, drafter-bits = false, mtp-drafts = "3" }
+
+# Sixteen streams and the 460,800-token window change --context, which an arm cannot: README has their serve commands.
