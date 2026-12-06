@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Local CI: every check runs on this machine; GitHub only records that it passed.
+#
+#   .local-ci/run check            run this repo's checks (.local-ci/checks.sh) on this checkout
+#   .local-ci/run attest [PR]      on the PR's pushed head, clean tree: run the checks, post the `local-ci`
+#                                  commit status on that SHA and fill the PR body's "Local CI" section
+#   .local-ci/run merge PR [PR..]  merge each PR whose exact head `local-ci` passed; reports and skips the rest
+set -euo pipefail
+# A git hook's GIT_DIR and the like would point git at another checkout.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+cd "$(git rev-parse --show-toplevel)"
+
+context=local-ci
+checks_summary="" merge_method=squash
+# shellcheck source=/dev/null
+. .local-ci/checks.sh
+
+fail() {
+  echo "local-ci: $*" >&2
+  exit 1
+}
+
+repo() { gh repo view --json nameWithOwner --jq .nameWithOwner; }
+
+# The newest `local-ci` status on a commit: "<state>\t<description>", or nothing.
+status_of() {
+  gh api "repos/$(repo)/commits/$1/statuses?per_page=100" \
+    --jq "[.[] | select(.context == \"$context\")][0] | select(. != null) | \"\(.state)\t\(.description)\""
+}
+
+post_status() {
+  gh api --silent --method POST "repos/$(repo)/statuses/$1" \
+    -f state="$2" -f context="$context" -f description="${3:0:140}"
+}
+
+# Replace (or append) the body section between the local-ci markers.
+fill_body() {
+  local pr=$1 section=$2 body start='<!-- local-ci:start -->' end='<!-- local-ci:end -->'
+  body=$(gh pr view "$pr" --json body --jq .body)
+  body=$(START="$start" END="$end" SECTION="$section" python3 -I -c '
+import os, sys
+body, start, end = sys.stdin.read(), os.environ["START"], os.environ["END"]
+block = start + "\n" + os.environ["SECTION"] + "\n" + end
+if start in body and end in body:
+    head, rest = body.split(start, 1)
+    body = head + block + rest.split(end, 1)[1]
+else:
+    body = body.rstrip() + "\n\n## Local CI\n\n" + block + "\n"
+print(body, end="")' <<<"$body")
+  gh pr edit "$pr" --body "$body" >/dev/null
+}
+
+# The checks in their own shell, so errexit holds even where the caller tests the result.
+checks() { bash -euo pipefail -c '. .local-ci/checks.sh && run_checks'; }
+
+cmd_check() {
+  checks
+  echo "local-ci: PASS ($checks_summary) at $(git rev-parse --short HEAD)"
+}
+
+cmd_attest() {
+  local pr=${1:-} head pr_head state log rc=0 when
+  [[ -n $pr ]] || pr=$(gh pr view --json number --jq .number) || fail "no PR for this branch: open one first"
+  head=$(git rev-parse HEAD)
+  pr_head=$(gh pr view "$pr" --json headRefOid --jq .headRefOid)
+  [[ $head == "$pr_head" ]] || fail "HEAD $head is not PR #$pr's pushed head $pr_head: push, or check out that head"
+  [[ -z $(git status --porcelain) ]] || fail "the tree has changes or untracked files: attest a clean checkout of the head"
+  state=$(status_of "$head" | cut -f1)
+  [[ $state != failure ]] || fail "$head already failed local-ci; a failed head is final: fix forward with a new commit"
+
+  log=$(git rev-parse --path-format=absolute --git-common-dir)/local-ci/$head.log
+  mkdir -p "$(dirname "$log")"
+  set +e
+  checks 2>&1 | tee "$log"
+  rc=${PIPESTATUS[0]}
+  set -e
+  when=$(date -u +%Y-%m-%dT%H:%MZ)
+  if [[ $rc != 0 ]]; then
+    post_status "$head" failure "failed: $checks_summary"
+    fill_body "$pr" "local-ci **failed** on \`$head\` ($when): \`$checks_summary\`. Fix forward with a new commit."
+    fail "checks failed on $head (log: $log); posted local-ci failure"
+  fi
+  post_status "$head" success "passed: $checks_summary"
+  fill_body "$pr" "local-ci passed on \`$head\` ($when): \`$checks_summary\`"
+  echo "local-ci: attested PR #$pr head $head (passed: $checks_summary)"
+}
+
+merge_one() {
+  local pr=$1 info state draft head mergeable merge_state review status admin=() tries=0 sha note
+  while :; do
+    info=$(gh pr view "$pr" --json state,isDraft,headRefOid,mergeable,mergeStateStatus,reviewDecision \
+      --jq '[.state, .isDraft, .headRefOid, .mergeable, .mergeStateStatus, (.reviewDecision // "")] | @tsv')
+    IFS=$'\t' read -r state draft head mergeable merge_state review <<<"$info"
+    [[ $mergeable == UNKNOWN && $tries -lt 5 ]] || break
+    tries=$((tries + 1))
+    sleep 2
+  done
+  [[ $state == OPEN ]] || { echo "#$pr: $state, not merged"; return 1; }
+  [[ $draft == false ]] || { echo "#$pr: draft; mark it ready"; return 1; }
+  status=$(status_of "$head")
+  [[ ${status%%$'\t'*} == success ]] ||
+    { echo "#$pr: head $head has no passing local-ci (${status:-none}); run .local-ci/run attest $pr"; return 1; }
+  [[ $mergeable != CONFLICTING ]] || { echo "#$pr: conflicts with its base; rebase, push, attest"; return 1; }
+  case $merge_state in
+  CLEAN | HAS_HOOKS | UNSTABLE) ;;
+  BEHIND) echo "#$pr: behind its base; rebase, push, attest"; return 1 ;;
+  BLOCKED)
+    [[ $review == REVIEW_REQUIRED ]] || { echo "#$pr: blocked ($review); not a missing review, not merged"; return 1; }
+    admin=(--admin)
+    ;;
+  *) echo "#$pr: merge state $merge_state; not merged"; return 1 ;;
+  esac
+  gh pr merge "$pr" "--$merge_method" --match-head-commit "$head" "${admin[@]}"
+  sha=$(gh pr view "$pr" --json mergeCommit --jq .mergeCommit.oid)
+  note=""
+  [[ ${#admin[@]} == 0 ]] || note=" The required review was bypassed under JJ's standing auto-merge on local CI."
+  gh pr comment "$pr" --body "Merged by \`.local-ci/run merge\` on head \`$head\`, which local-ci attested (${status#*$'\t'}).$note" >/dev/null
+  echo "#$pr: merged as $sha"
+}
+
+cmd_merge() {
+  [[ $# -gt 0 ]] || fail "usage: .local-ci/run merge PR [PR...]"
+  local rc=0 pr
+  for pr in "$@"; do merge_one "$pr" || rc=1; done
+  return "$rc"
+}
+
+case ${1:-} in
+check) cmd_check ;;
+attest) cmd_attest "${2:-}" ;;
+merge) shift && cmd_merge "$@" ;;
+*)
+  sed -n '3,7s/^# \{0,1\}//p' "$0" >&2
+  exit 2
+  ;;
+esac
