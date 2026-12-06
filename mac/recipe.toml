@@ -38,7 +38,7 @@ serve_flag = "--drafter {drafter}"
 repo = "https://github.com/ashhart/TensorFold.git"
 base = "df7412d48269ce802e0e5a02d4b86c54d790d4c0"           # upstream main, 2026-12-04
 base_tree = "2de6040c3f44ee0bfbc51fc497ce539120f8bfb9"
-patched_tree = "be53bfc51bbfd357ecd197c58d6e2e90a60de804"   # git rev-parse HEAD^{tree} after the series
+patched_tree = "a02c43c1d46cbc94bb15487e27133e6624cc7cfc"   # git rev-parse HEAD^{tree} after the series
 patches = [
   "patches/metal/0001-qwen4-metal-serve-the-routed-qwen4_moe-EXL3-checkpoi.patch",
   "patches/metal/0002-qwen4-metal-images-vision-with-M-RoPE-positions.patch",
@@ -48,12 +48,14 @@ patches = [
   "patches/metal/0006-qwen4-metal-2048-row-prompt-chunks.patch",
   "patches/metal/0007-qwen4-MTP-drafts-mtp-drafts-and-per-round-draft-choi.patch",
   "patches/metal/0008-qwen4-metal-decode-and-verify-window-fusions.patch",
+  "patches/metal/0009-qwen4-metal-one-row-decode-launch-fusions.patch",
+  "patches/metal/0010-qwen4-metal-prompt-routed-units-of-128-rows-and-lean.patch",
 ]
 steps = [
   "git clone --filter=blob:none --no-checkout https://github.com/ashhart/TensorFold.git ENGINE_DIR",
   "git -C ENGINE_DIR checkout --detach df7412d48269ce802e0e5a02d4b86c54d790d4c0",
   "git -C ENGINE_DIR am --committer-date-is-author-date patches/metal/*.patch",
-  "test \"$(git -C ENGINE_DIR rev-parse 'HEAD^{tree}')\" = be53bfc51bbfd357ecd197c58d6e2e90a60de804",
+  "test \"$(git -C ENGINE_DIR rev-parse 'HEAD^{tree}')\" = a02c43c1d46cbc94bb15487e27133e6624cc7cfc",
 ]
 setup = "./setup.sh ENGINE_DIR"   # all of [engine] and [build]
 
@@ -70,10 +72,12 @@ grammar = [
 
 [serve]
 # An OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/responses) that runs standalone.
+# The default drafts with the checkpoint's own MTP head (Apache-2.0, part of the checkpoint, no extra download).
+# --mtp-drafts is a native-server flag that `serve --help` does not list: a count from 0 to 64, 0 = plain decode.
 command = """{binary} serve {model} --name qwen4-35b-a3b --host 127.0.0.1 --port 8080 \
---context 32768 --parallel 1 --prompt-cache-gib 4 --vision --no-update-check"""
-speedup_mtp = "--mtp-drafts 3"            # the checkpoint's own MTP head; no extra download
-speedup_drafter = "--drafter {drafter}"   # optional and unlicensed, see [drafter]
+--context 32768 --parallel 1 --prompt-cache-gib 4 --vision --mtp-drafts 3 --no-update-check"""
+plain = "drop --mtp-drafts 3 (or pass --mtp-drafts 0)"
+optional_drafter = "--drafter {drafter}"   # optional and unlicensed, see [drafter]
 
 [verify]
 kl_reference = "python3 -I tools/kl.py --make-ref HF_BF16_DIR REF.safetensors"   # Qwen/Qwen4-35B-A3B, see README
@@ -81,12 +85,14 @@ kl_serve = "TF_QWEN4_LOGITS=/tmp/kl-dump.bin {binary} serve {model} --name qwen4
 kl_score = "python3 -I tools/kl.py http://127.0.0.1:8899 qwen4-35b-a3b REF.safetensors /tmp/kl-dump.bin"
 kl_expected = "KL 0.05332, top-1 90.55% on the public wikitext-2 8 x 2048 reference that kl_reference builds"
 kl_internal = "KL 0.02130, top-1 95.78% on an internal 8 x 2048 chat/math reference (not reproducible publicly); exllamav3's own EXL3 build: 0.02195 / 95.85%"
-drafted_equals_plain = "18/18 sequences token-identical with and without drafts"
+drafted_equals_plain = "18/18 sequences token-identical with --mtp-drafts 3 and without (and with DFlash2)"
 cached_equals_uncached = "a 4-turn chat with --prompt-cache-gib 4 equals the same chat with 0"
 
 [hardware]
 measured_on = "Apple M5 Ultra, 96 GiB unified memory"
 memory_peak_gib = 29.48
 memory_booked_gib = 31.00         # peak + 1.5 GiB, rounded up to 0.25 GiB
+prefill_tok_s = "2,909 / 2,733 / 2,649 at 2K / 8K / 32K"
+decode_x1_tok_s = "plain 109.3; MTP code 185.9; MTP rewrite 600.7 (server-reported)"
 disk_gb = 64                      # checkpoint and drafter; the engine checkout and build need a few GB more
 note = "only the M5 Ultra has been measured; numbers from one chip do not predict another or a smaller memory size"

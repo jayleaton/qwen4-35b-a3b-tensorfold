@@ -1,8 +1,8 @@
 # Qwen4 35B-A3B (EXL3) on Apple Silicon
 
 TensorFold serving [jayleaton/Qwen4-35B-A3B-EXL3](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3) (EXL3,
-4.08 bits per weight) on one Apple Silicon Mac through Metal: vision, MTP drafting, the prompt cache, and presence and
-frequency penalties. The engine is public upstream TensorFold at a pinned commit plus the eight patches in
+4.08 bits per weight) on one Apple Silicon Mac through Metal: MTP drafting by default, vision, the prompt cache, and
+presence and frequency penalties. The engine is public upstream TensorFold at a pinned commit plus the ten patches in
 `patches/metal`. Its OpenAI-compatible server runs standalone; it is also how the model is served inside
 [LocalRouter](https://github.com/jayleaton/localrouter).
 
@@ -15,24 +15,22 @@ an agent to follow without the scripts.
 | | |
 | --- | --- |
 | Model | Qwen4-35B-A3B, EXL3 4.08 bpw, `jayleaton/Qwen4-35B-A3B-EXL3` @ `b1234ee8328f` (Apache-2.0) |
-| Engine | [TensorFold](https://github.com/ashhart/TensorFold) `df7412d482` (upstream main, 2026-12-04) + `patches/metal` 0001-0008 |
-| Default serve | `--context 32768 --parallel 1 --prompt-cache-gib 4 --vision`, plain decode |
-| Optional speed-up | `--mtp-drafts 3`: the checkpoint's own MTP head, no extra download |
+| Engine | [TensorFold](https://github.com/ashhart/TensorFold) `df7412d482` (upstream main, 2026-12-04) + `patches/metal` 0001-0010 |
+| Default serve | `--context 32768 --parallel 1 --prompt-cache-gib 4 --vision --mtp-drafts 3`: MTP drafts from the checkpoint's own head (Apache-2.0, built into the checkpoint, no extra download) |
 | Optional drafter | `RadixArk/Qwen4-35B-A3B-Dflash2` @ `cb9d9b218715`, opt-in only. **Unlicensed: its repository declares no licence** ([Licences](#licences)) |
 | Measured on | Apple M5 Ultra, 96 GiB unified memory |
 | Memory | 29.48 GiB peak, 31.00 GiB booked |
-| Gates | KL against HF BF16: 0.05332 / 90.55% on public wikitext-2 (8×2048, reproducible), 0.02130 / 95.78% on an internal set; 18/18 drafted == plain; cached == uncached |
+| Gates | KL against HF BF16: 0.05332 / 90.55% on public wikitext-2 (8×2048, reproducible), 0.02130 / 95.78% on an internal set; 18/18 MTP == plain (and DFlash2 == plain); cached == uncached |
 
-The speed and memory numbers were measured on the same engine code before it was cut into this series; the KL gate
-and a text, image and drafted request were re-run on a build from `setup.sh`.
+Every number below comes from the engine at exactly this patched tree. The KL gates and the MTP check were run on a
+build from `setup.sh`; the rest come from the same engine commit measured before it was cut into this series.
 
 ### Through LocalRouter (end to end)
 
 | What | Result |
 | --- | --- |
-| 31.8K-token prompt, time to first token | 13.7 s |
-| Decode, code, with `--drafter` | 156 tok/s |
-| Decode range across the prompt set | 94-156 tok/s |
+| Time to first token, 3,095 / 9,530 / 31,612-token prompts | 1.46 / 3.80 / 12.7 s |
+| Decode, code, with `--drafter` | 188.5 tok/s |
 | 2560×1440 image, time to first token | 4.2 s |
 | Memory | 29.48 GiB peak (phys_footprint over a 31.6K-token prompt, a 2560×1440 image and the 4 GiB prompt cache), with the drafter loaded; 31.00 GiB booked (peak + 1.5 GiB, rounded up to 0.25 GiB) |
 
@@ -43,9 +41,11 @@ table above.
 
 | Cell | Result |
 | --- | --- |
-| Plain decode, code, one stream | 107 tok/s |
-| DFlash2 decode, code, one stream (`--drafter`) | 265 tok/s |
-| Prefill 2K / 8K / 32K | 2,722 / 2,557 / 1,922 tok/s |
+| Plain decode, one stream (chat / code / prose) | 109.3 tok/s |
+| **MTP (default)**, code, one stream | 185.9 tok/s (179.8 on the recipe's own check) |
+| **MTP (default)**, file rewrite, one stream, server-reported decode | 600.7 tok/s (595.7 on the recipe's own check), 13.1 tokens a round |
+| DFlash2 (`--drafter`), code, four streams | 356.0 tok/s aggregate |
+| Prefill 2K / 8K / 32K | 2,909 / 2,733 / 2,649 tok/s |
 
 ### Gates
 
@@ -57,7 +57,8 @@ table above.
     internal and not reproducible publicly. For context, exllamav3's own EXL3 build of this checkpoint scored 0.02195
     (top-1 95.85%) on the same internal set.
 - **Drafted == plain:** 18 of 18 sequences (multi-turn chat, code and images, alone and four at once) are
-  token-identical with and without drafts (DFlash2, MTP and auto).
+  token-identical with and without drafts: with `--mtp-drafts 3` (re-checked on a build from this series), and with
+  DFlash2 and auto.
 - **Cached == uncached:** a 4-turn chat with a 4 GiB prompt cache equals the same chat with the cache off, token for
   token.
 - **Penalties:** presence and frequency penalties match an unpenalized forward minus the penalty, drafts on and off.
@@ -66,14 +67,16 @@ table above.
 ### Features
 
 - Vision (`--vision`): images through the checkpoint's tower with interleaved M-RoPE positions. Video parts are refused.
-- MTP drafts (`--mtp-drafts N`) from the checkpoint's own head; DFlash2 drafts (`--drafter DIR`, opt-in); with both, a
-  per-round choice between them and prompt copies.
+- MTP drafts (`--mtp-drafts N`, on in the default serve command at 3) from the checkpoint's own head, plus prompt
+  copies; DFlash2 drafts (`--drafter DIR`, opt-in); with both, a per-round choice between them.
 - Prompt cache (`--prompt-cache-gib N`): later turns resume past their images and earlier turns.
 - `presence_penalty` and `frequency_penalty`, greedy or sampled, drafted or not.
 
 ### Known limits
 
 - **Small text in images:** 2 of 5 small text-label test images were misread.
+- **`--mtp-drafts` is not listed by `serve --help`:** it is a flag of the native server, which takes a count from 0
+  to 64 (0 is plain decode). The binary has no MTP default, so pass it explicitly.
 - **Code decode through LocalRouter** is behind Qwen3.8-27B on the same Mac.
 - **Cold page cache:** the n-gram table (`ngram_embedding.safetensors`, 41 GB) is memory-mapped. Its pages count in
   memory only while touched, so prompts are slow on a cold page cache, or after the OS reclaims those pages, because
@@ -93,16 +96,16 @@ of free disk for the checkpoint.
 ./setup.sh ~/src/tensorfold          # clone TensorFold at the pin, git am patches/metal, check the tree, build
 ```
 
-Serve (plain decode):
+Serve (MTP drafts, the default):
 
 ```sh
 ~/src/tensorfold/zig-out/native/bin/tensorfold-native serve ~/models/Qwen4-35B-A3B-EXL3 \
   --name qwen4-35b-a3b --host 127.0.0.1 --port 8080 --context 32768 --parallel 1 \
-  --prompt-cache-gib 4 --vision --no-update-check
+  --prompt-cache-gib 4 --vision --mtp-drafts 3 --no-update-check
 ```
 
-The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`). Add `--mtp-drafts 3`
-for MTP drafts. PNG images work as is; JPEG images need libjpeg-turbo 3.1.4.1's TurboJPEG library
+The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`). Drafted replies equal
+plain ones token for token; drop `--mtp-drafts 3` (or pass `--mtp-drafts 0`) for plain decode. PNG images work as is; JPEG images need libjpeg-turbo 3.1.4.1's TurboJPEG library
 (`TENSORFOLD_LIBTURBOJPEG` names its file), and the server refuses JPEG and warns at start without it.
 
 For `tool_choice` required/named and `response_format` json_schema, build the grammar library too:
@@ -120,6 +123,7 @@ redistribute it; check with its authors first. Nothing here fetches or uses it u
 ```sh
 ./fetch.sh ~/models --with-drafter   # adds Qwen4-35B-A3B-Dflash2/ (0.79 GB)
 # then add to the serve command:  --drafter ~/models/Qwen4-35B-A3B-Dflash2
+# (with both --drafter and --mtp-drafts, each round picks its draft source)
 ```
 
 ## KL gate
@@ -191,6 +195,8 @@ Each patch applies with `git am` in order, and the release binary builds after e
 | 0006 | Prefill: 2048-row prompt chunks with prompt kernels that keep the decode arithmetic |
 | 0007 | MTP drafts (`--mtp-drafts`), per-round draft choice, and the n-gram suffix index for prompt copies (adapted from rad, MIT) |
 | 0008 | Decode and verify-window fusions (bit-exact) |
+| 0009 | One-row decode launch fusions: each launch's last group runs the next one's body (bit-exact; `TF_QWEN4_FUSE` selects them) |
+| 0010 | Prefill: 128-row routed units, idle tile simdgroups skip their tensor ops, hyper-connection activations once a row; `TF_QWEN4_INT8_DENSE` option (default off) |
 
 ## Credits
 

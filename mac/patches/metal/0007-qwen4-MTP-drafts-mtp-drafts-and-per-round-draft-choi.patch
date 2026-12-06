@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 10:30:21 +0800
-Subject: [PATCH 7/8] qwen4: MTP drafts (--mtp-drafts) and per-round draft
+Subject: [PATCH 07/10] qwen4: MTP drafts (--mtp-drafts) and per-round draft
  choice
 
 The checkpoint's MTP head drafts on Metal, chained on the device in one
@@ -484,7 +484,7 @@ index 0000000000..8efcfd893b
 +    b.release(t.svh);
 +}
 diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
-index a15d147457..f265be0444 100644
+index a15d147457..0ad58893e6 100644
 --- a/zig/src/families/qwen4/engine.zig
 +++ b/zig/src/families/qwen4/engine.zig
 @@ -10,13 +10,15 @@ pub fn Engine(comptime G: type) type {
@@ -613,7 +613,7 @@ index a15d147457..f265be0444 100644
              pub fn encode(_: @This(), _: *G, _: Tensor, _: []const Segment) !void {}
          };
 -        /// NoDraw for a prompt chunk: only each segment's last row reaches the readout and head.
-+        /// NoDraw for a prompt chunk: only each segment's last row reaches the readout; an MTP head reads rows later.
++        /// NoDraw for a prompt chunk: only each segment's last row reaches the readout, and a loaded MTP head takes its rows behind the forward.
          pub const LastRows = struct {
 +            pub const prompt = true;
              pub fn encode(_: @This(), _: *G, _: Tensor, _: []const Segment) !void {}
