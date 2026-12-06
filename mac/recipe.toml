@@ -1,0 +1,92 @@
+# Qwen4-35B-A3B (EXL3, 4.08 bpw) on one Apple Silicon Mac, served by a patched TensorFold build.
+#
+# This file is the whole recipe: a person or an agent can follow it top to bottom with no other file.
+# fetch.sh, setup.sh and tools/kl.py run the same steps, and pins.json repeats the pins with every file's sha256.
+# Paths (patches/, tools/, fetch.sh, setup.sh) are relative to this file's folder, mac/.
+#   [model]     the checkpoint to serve: Hugging Face repository and the exact revision.
+#   [drafter]   an optional speculative-decoding drafter. Not fetched or used unless you ask for it; unlicensed.
+#   [engine]    where the engine source comes from: the upstream repository, the base commit and its tree, the patch
+#               series applied in order with `git am`, and the tree that must result (a check that nothing drifted).
+#   [build]     what to install, the command that builds the server, and where the binary lands.
+#   [serve]     the command that serves the model; {binary}, {model} and {drafter} are the paths from the steps above.
+#   [verify]    checks that a build is the build these numbers came from.
+#   [hardware]  what the numbers were measured on, and what a machine needs.
+
+[recipe]
+name = "qwen4-35b-a3b-tensorfold-mac"
+licence = "MIT (this repository's scripts and docs); patches: Apache-2.0 (TensorFold's)"
+
+[model]
+repo = "jayleaton/Qwen4-35B-A3B-EXL3"
+revision = "b1234ee8328f5f520ae61739d8c7a1b5c5c2c56b"
+format = "exl3"
+bits_per_weight = 4.08
+download_gb = 62                  # of which ngram_embedding.safetensors, memory-mapped at serve time, is 41
+licence = "Apache-2.0"
+fetch = "./fetch.sh MODELS_DIR"   # every file by size and sha256 (pins.json)
+
+[drafter]
+optional = true
+repo = "RadixArk/Qwen4-35B-A3B-Dflash2"
+revision = "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
+download_gb = 0.79
+licence = "NONE DECLARED: the repository states no licence, so there is no stated grant to use or redistribute it"
+fetch = "./fetch.sh MODELS_DIR --with-drafter"
+serve_flag = "--drafter {drafter}"
+
+[engine]
+repo = "https://github.com/ashhart/TensorFold.git"
+base = "df7412d48269ce802e0e5a02d4b86c54d790d4c0"           # upstream main, 2026-12-04
+base_tree = "2de6040c3f44ee0bfbc51fc497ce539120f8bfb9"
+patched_tree = "be53bfc51bbfd357ecd197c58d6e2e90a60de804"   # git rev-parse HEAD^{tree} after the series
+patches = [
+  "patches/metal/0001-qwen4-metal-serve-the-routed-qwen4_moe-EXL3-checkpoi.patch",
+  "patches/metal/0002-qwen4-metal-images-vision-with-M-RoPE-positions.patch",
+  "patches/metal/0003-qwen4-metal-presence-and-frequency-penalties.patch",
+  "patches/metal/0004-qwen4-serve-drafter-DFlash2-on-Metal.patch",
+  "patches/metal/0005-qwen4-units-fold-the-hc32-boundary-norm-and-write-th.patch",
+  "patches/metal/0006-qwen4-metal-2048-row-prompt-chunks.patch",
+  "patches/metal/0007-qwen4-MTP-drafts-mtp-drafts-and-per-round-draft-choi.patch",
+  "patches/metal/0008-qwen4-metal-decode-and-verify-window-fusions.patch",
+]
+steps = [
+  "git clone --filter=blob:none --no-checkout https://github.com/ashhart/TensorFold.git ENGINE_DIR",
+  "git -C ENGINE_DIR checkout --detach df7412d48269ce802e0e5a02d4b86c54d790d4c0",
+  "git -C ENGINE_DIR am --committer-date-is-author-date patches/metal/*.patch",
+  "test \"$(git -C ENGINE_DIR rev-parse 'HEAD^{tree}')\" = be53bfc51bbfd357ecd197c58d6e2e90a60de804",
+]
+setup = "./setup.sh ENGINE_DIR"   # all of [engine] and [build]
+
+[build]
+needs = ["macOS on Apple Silicon", "Xcode (the Metal compiler)", "zig 0.17.0", "git"]
+command = "zig build native -Dcpu=apple_m1 -Dversion=1.0.0"   # run in ENGINE_DIR; apple_m1 runs on M1 through M5
+binary = "ENGINE_DIR/zig-out/native/bin/tensorfold-native"
+# Optional: tool_choice required/named and response_format json_schema need the grammar library.
+grammar = [
+  "git clone --branch v0.2.8 --recurse-submodules https://github.com/mlc-ai/xgrammar XGRAMMAR_DIR",  # commit 97787376faee
+  "zig build grammar -Dxgrammar=XGRAMMAR_DIR",
+]
+# Optional: JPEG images need libjpeg-turbo 3.1.4.1's TurboJPEG library (TENSORFOLD_LIBTURBOJPEG names its file).
+
+[serve]
+# An OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/responses) that runs standalone.
+command = """{binary} serve {model} --name qwen4-35b-a3b --host 127.0.0.1 --port 8080 \
+--context 32768 --parallel 1 --prompt-cache-gib 4 --vision --no-update-check"""
+speedup_mtp = "--mtp-drafts 3"            # the checkpoint's own MTP head; no extra download
+speedup_drafter = "--drafter {drafter}"   # optional and unlicensed, see [drafter]
+
+[verify]
+kl_reference = "python3 -I tools/kl.py --make-ref HF_BF16_DIR REF.safetensors"   # Qwen/Qwen4-35B-A3B, see README
+kl_serve = "TF_QWEN4_LOGITS=/tmp/kl-dump.bin {binary} serve {model} --name qwen4-35b-a3b --port 8899 --context 16384 --parallel 4 --prompt-cache-gib 0 --no-update-check"
+kl_score = "python3 -I tools/kl.py http://127.0.0.1:8899 qwen4-35b-a3b REF.safetensors /tmp/kl-dump.bin"
+kl_expected = "KL 0.05332, top-1 90.55% on the public wikitext-2 8 x 2048 reference that kl_reference builds"
+kl_internal = "KL 0.02130, top-1 95.78% on an internal 8 x 2048 chat/math reference (not reproducible publicly); exllamav3's own EXL3 build: 0.02195 / 95.85%"
+drafted_equals_plain = "18/18 sequences token-identical with and without drafts"
+cached_equals_uncached = "a 4-turn chat with --prompt-cache-gib 4 equals the same chat with 0"
+
+[hardware]
+measured_on = "Apple M5 Ultra, 96 GiB unified memory"
+memory_peak_gib = 29.48
+memory_booked_gib = 31.00         # peak + 1.5 GiB, rounded up to 0.25 GiB
+disk_gb = 64                      # checkpoint and drafter; the engine checkout and build need a few GB more
+note = "only the M5 Ultra has been measured; numbers from one chip do not predict another or a smaller memory size"
