@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 00:38:38 +0700
+Subject: [PATCH 31/33] flashnext: hyper-connection weights as MXFP8 at load
+ (TF_FLASHNEXT_HC_WEIGHTS=mxfp8)
+
+Opt-in. The default, bf16, keeps the stored weights. mxfp8 converts a BF16
+checkpoint's hyper-connection down and up weights at load: E4M3 codes in
+groups of 32, each group sharing one power-of-two scale. They then run on the
+existing MXFP8 qmmf path. The checkpoint file is unchanged.
+
+Spark GB10, Qwen4-35B-A3B NVFP4-MXFP8D, head screen on in both arms, ABBA in
+one lock hold (decode graph on, PDL off):
+
+                 bf16    mxfp8
+  no-drafts x1   50.4    53.8   +6.9%
+  no-drafts x16 226.7   230.5   +1.7%
+  MTP x1         89.5    88.2   -1.5%
+  MTP x16       285.1   284.7   -0.1%
+
+In both arms, drafted replies equal undrafted ones, x16 equals x1, and runs
+repeat exactly; the bf16 arm equals the base. Against bf16, teacher-forced
+over 16 prompts up to each prompt's first divergence (886 positions): mean KL
+0.0084 nats a token, the same top token at 98.2%. MTP acceptance is 66.4%
+against 67.4%.
+---
+ docs/environment-names.md                     |  2 +
+ docs/environment.md                           |  1 +
+ .../families/flashnext/cuda_hc_weights.zig    | 69 +++++++++++++++++++
+ zig/src/families/flashnext/cuda_prompt_wt.zig |  9 +--
+ zig/src/platform/environment.zig              |  1 +
+ .../platform/environment_flashnext_test.zig   |  4 +-
+ 6 files changed, 80 insertions(+), 6 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_hc_weights.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 11d43366c..0dffdc167 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -560,6 +560,8 @@ reports the setting's own value, does not count as logging.
+ | `TF_FLASHNEXT_LOAD_THREADS` | release, tool, test | other |
+ | `TF_FLASHNEXT_LOGITS` | release, tool, test | writes-content |
+ | `TF_FLASHNEXT_OWNED` | release, tool, test | other |
++| `TF_FLASHNEXT_HC_WEIGHTS` | release, tool, test | other |
++| `TF_FLASHNEXT_HEAD_SCREEN` | release, tool, test | other |
+ | `TF_FLASHNEXT_PDL` | release, tool, test | other |
+ | `TF_FLASHNEXT_PLE_CACHE_MIB` | release, tool, test | other |
+ | `TF_FLASHNEXT_PLE_IO` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 3ccf45ae3..5a3bf99e5 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -289,6 +289,7 @@ stops the start with the variable, the supplied text and the accepted forms.
+ | `TF_FLASHNEXT_KV_TIER_DIR` | Directory of the per-stream block files under `nvme` (unlinked at release); default `/tmp` |
+ | `TF_FLASHNEXT_CONFIDENCE` | Finite number, negative values included; default -0.4, the chain's own stop |
+ | `TF_FLASHNEXT_PROMPT` | Exactly `rows` for the rows path; unset or blank keeps the plain path |
++| `TF_FLASHNEXT_HC_WEIGHTS` | Exactly `bf16` or `mxfp8`; unset or blank is `bf16`, which keeps a BF16 checkpoint's hyper-connection down and up weights as stored. `mxfp8` converts them at load to E4M3 codes in groups of 32, each group sharing one power-of-two scale, which halves the bytes they read. Replies change from `bf16`'s; within `mxfp8`, drafted replies equal undrafted ones and concurrent streams equal their solo runs |
+ | `TF_FLASHNEXT_DRAFT_HEAD` | Exactly `bf16` or `affine4`; unset or blank is `affine4`, a bf16 language head's draft rows held as 4-bit affine groups of 32. `bf16` keeps the rows as stored. Drafts only, so replies are unchanged |
+ | `FZ_BATCH_MTP_CHAIN` | Exactly `0` or `1`; `1` chains a batch's MTP drafts; default 0 |
+ | `FZ_BATCH_MTP_SERIAL` | Exactly `0` or `1`; `1` gives each stream its own draft command buffers; default 0 |
+diff --git a/zig/src/families/flashnext/cuda_hc_weights.zig b/zig/src/families/flashnext/cuda_hc_weights.zig
+new file mode 100644
+index 000000000..71eacb927
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_hc_weights.zig
+@@ -0,0 +1,69 @@
++//! TF_FLASHNEXT_HC_WEIGHTS: a BF16 checkpoint's hyper-connection weights as stored, or as MXFP8 made at load.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const projection = @import("cuda_projection.zig");
++
++const name = "TF_FLASHNEXT_HC_WEIGHTS";
++
++/// How the BF16 hyper-connection weights are held; the order is the setting's accepted words.
++pub const Mode = enum { bf16, mxfp8 };
++
++pub fn mode() Mode {
++    // the startup check refused every malformed value already, so a plain default stands here
++    return @fromBackingInt(@intCast(@import("sys").environment.read(u1, name, 0) catch 0));
++}
++
++/// A BF16 [n, k] weight (row-major bytes) as `m` holds it.
++pub fn project(gpa: std.mem.Allocator, driver: *const cuda.Driver, m: Mode, bytes: []const u8, n: usize, k: usize) !projection.Projection {
++    const t: core.safetensors.Tensor = .{ .dtype = .bf16, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = bytes };
++    if (m == .bf16) return projection.dense(gpa, driver, t);
++    const codes = try gpa.alloc(u8, n * k);
++    defer gpa.free(codes);
++    const scales = try gpa.alloc(u8, n * k / 32);
++    defer gpa.free(scales);
++    try mxfp8(bytes, codes, scales);
++    return projection.mxfp8(gpa, driver, .{ .dtype = .f8_e4m3, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = codes }, .{ .dtype = .u8, .rank = 2, .shape = .{ n, k / 32, 1, 1, 1 }, .bytes = scales });
++}
++
++/// BF16 groups of 32 as E4M3 codes (nearest even) under the least UE8M0 scale keeping the group within 448.
++pub fn mxfp8(bytes: []const u8, codes: []u8, scales: []u8) !void {
++    const count = bytes.len / 2;
++    if (count % 32 != 0 or codes.len != count or scales.len != count / 32) return error.UnexpectedTensor;
++    for (scales, 0..) |*sb, g| {
++        var amax: f32 = 0;
++        for (0..32) |i| amax = @max(amax, @abs(value(bytes, g * 32 + i)));
++        var e: i32 = 0;
++        if (amax > 0) {
++            e = @intFromFloat(@ceil(std.math.log2(amax / 448.0)));
++            while (std.math.ldexp(@as(f32, 448), e) < amax) e += 1;
++        }
++        e = std.math.clamp(e, -127, 127);
++        sb.* = @intCast(e + 127);
++        const inv = std.math.ldexp(@as(f32, 1), -e);
++        for (0..32) |i| codes[g * 32 + i] = core.exlr8.codec.e4m3FromF32(value(bytes, g * 32 + i) * inv);
++    }
++}
++
++fn value(bytes: []const u8, i: usize) f32 {
++    return @bitCast(@as(u32, std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little)) << 16);
++}
++
++test "MXFP8 groups keep each value within half an E4M3 step of its scale and the largest exactly in range" {
++    var bytes: [64 * 2]u8 = undefined;
++    for (0..64) |i| {
++        const v: f32 = (@as(f32, @floatFromInt(i)) - 31.5) * 0.37;
++        const bits: u32 = @bitCast(v);
++        std.mem.writeInt(u16, bytes[i * 2 ..][0..2], @truncate(bits >> 16), .little);
++    }
++    var codes: [64]u8 = undefined;
++    var scales: [2]u8 = undefined;
++    try mxfp8(&bytes, &codes, &scales);
++    for (0..64) |i| {
++        const s = std.math.ldexp(@as(f32, 1), @as(i32, scales[i / 32]) - 127);
++        const back = core.exlr8.codec.e4m3Value(codes[i]) * s;
++        const v = value(&bytes, i);
++        try std.testing.expect(@abs(back - v) <= @abs(v) / 16 + s / 512);
++    }
++    try std.testing.expectError(error.UnexpectedTensor, mxfp8(bytes[0..62], codes[0..31], scales[0..1]));
++}
+diff --git a/zig/src/families/flashnext/cuda_prompt_wt.zig b/zig/src/families/flashnext/cuda_prompt_wt.zig
+index cf446eac7..d3b977c97 100644
+--- a/zig/src/families/flashnext/cuda_prompt_wt.zig
++++ b/zig/src/families/flashnext/cuda_prompt_wt.zig
+@@ -538,7 +538,6 @@ pub fn loadHc(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *Store, prefi
+ }
+ 
+ fn loadDenseHc(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *Store, prefix: []const u8, inject: bool) !HcW {
+-    const projection = @import("cuda_projection.zig");
+     var buf: [200]u8 = undefined;
+     const n = low + if (inject) streams else @as(usize, 0);
+     const data = try gpa.alloc(u8, n * wide * 2);
+@@ -551,11 +550,13 @@ fn loadDenseHc(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *Store, pref
+         if (!inj.is(.bf16, &.{ streams, wide }) or inj.bytes.len != streams * wide * 2) return error.UnexpectedTensor;
+         @memcpy(data[low * wide * 2 ..], inj.bytes);
+     }
+-    var dq = try projection.dense(gpa, driver, .{ .dtype = .bf16, .rank = 2, .shape = .{ n, wide, 1, 1, 1 }, .bytes = data });
++    const hcw = @import("cuda_hc_weights.zig");
++    const m = hcw.mode();
++    var dq = try hcw.project(gpa, driver, m, data, n, wide);
+     errdefer dq.free();
+     const up = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.input_mix_weight_up.weight", .{prefix}));
+-    if (!up.is(.bf16, &.{ wide, low })) return error.UnexpectedTensor;
+-    var uq = try projection.dense(gpa, driver, up);
++    if (!up.is(.bf16, &.{ wide, low }) or up.bytes.len != wide * low * 2) return error.UnexpectedTensor;
++    var uq = try hcw.project(gpa, driver, m, up.bytes, wide, low);
+     errdefer uq.free();
+     const gamma = try store.normScale(gpa, try store.tensor(try std.fmt.bufPrint(&buf, "{s}.hc_norm.weight", .{prefix})));
+     defer gpa.free(gamma);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 7f936ac11..b3f5c5681 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -318,6 +318,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "HF_TOKEN", .scope = .hub, .kind = .path, .trim = " \t\n\r\x0b\x0c", .forms = "a Hugging Face token without control characters (pull only)" },
+     .{ .name = "HUGGING_FACE_HUB_TOKEN", .scope = .hub, .kind = .path, .trim = " \t\n\r\x0b\x0c", .forms = "a Hugging Face token without control characters (pull only)" },
+     .{ .name = "HF_TOKEN_PATH", .scope = .hub, .kind = .path, .forms = "a path without control characters to the Hugging Face token file (pull only)" },
++    .{ .name = "TF_FLASHNEXT_HC_WEIGHTS", .scope = .flashnext, .kind = .word, .words = &.{ "bf16", "mxfp8" }, .forms = "bf16 or mxfp8 (unset or blank keeps bf16, a BF16 checkpoint's hyper-connection weights as stored)" },
+     .{ .name = "TF_FLASHNEXT_DRAFT_HEAD", .scope = .flashnext, .kind = .word, .words = &.{ "bf16", "affine4" }, .forms = "bf16 or affine4 (unset or blank keeps affine4, a bf16 language head's draft rows as 4-bit groups of 32; bf16 keeps the rows as stored)" },
+     // Family rank and prompt settings below are read through their own family's startup scope.
+     .{ .name = "TF_GLM_INDEX_CUDA", .scope = .glm, .kind = .word, .words = &.{ "1", "0", "scores" }, .forms = "1 (both kernels), 0 (neither) or scores (scores only; unset or blank is both)" },
+diff --git a/zig/src/platform/environment_flashnext_test.zig b/zig/src/platform/environment_flashnext_test.zig
+index 1e1d23447..17cc035d5 100644
+--- a/zig/src/platform/environment_flashnext_test.zig
++++ b/zig/src/platform/environment_flashnext_test.zig
+@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "Flash Next strict env: the table holds all 57 settings: 35 switches, 14 integers, 3 reals, 5 structured" {
++test "Flash Next strict env: the table holds all 58 settings: 35 switches, 14 integers, 3 reals, 6 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .flashnext) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 35, 14, 3, 5 }, counts);
++    try t.expectEqual([4]usize{ 35, 14, 3, 6 }, counts);
+ }
+ 
+ test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {

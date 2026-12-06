@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:08:20 +0700
+Subject: [PATCH 23/33] flashnext: DFlash2 times the target's shared verify
+ widths at load
+
+Window prices past 8 rows were extrapolated in proportion to the 8-row pass, so
+a four-stream round looked four times dearer than it is. The load now also
+times 12 to 64 rows; shared rounds interpolate between measured widths.
+---
+ zig/src/families/flashnext/cuda_dflash.zig    |  2 +-
+ .../families/flashnext/cuda_dflash_open.zig   | 11 +++----
+ .../families/flashnext/cuda_dflash_price.zig  | 29 ++++++++++++-------
+ 3 files changed, 25 insertions(+), 17 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index f680393df..4d7c050c5 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -106,7 +106,7 @@ pub const Draft = struct {
+     /// One draft's share of a hold (timed at load over the block's 7 drafts).
+     step_ms: f64 = 1.0,
+     /// The target's verify window by rows (cuda_dflash_price.zig): what the depth rule prices a round by.
+-    costs: [8]lanes.config.Cost = undefined,
++    costs: [@import("cuda_dflash_price.zig").widths.len]lanes.config.Cost = undefined,
+     n_costs: usize = 0,
+     /// Hold frames replayed as CUDA graphs (TF_FLASHNEXT_WINDOW_GRAPH, as the target's windows).
+     graphs: frame.Graphs = .{},
+diff --git a/zig/src/families/flashnext/cuda_dflash_open.zig b/zig/src/families/flashnext/cuda_dflash_open.zig
+index f98d0b9f4..ba311dc58 100644
+--- a/zig/src/families/flashnext/cuda_dflash_open.zig
++++ b/zig/src/families/flashnext/cuda_dflash_open.zig
+@@ -63,13 +63,14 @@ pub fn Open(comptime Cuda: type) type {
+             if (own.lanes.count() != 0) return error.TapsAfterStreams;
+             const c = try Config.read(gpa, io, dir, config.target);
+             if (!std.mem.eql(u32, c.tapList(), t.list())) return error.TapsMismatch;
+-            // the target's verify widths timed before any stream: without them the depth rule chains 3 at most
+-            var costs: [8]lanes.config.Cost = undefined;
+-            const widths = costs[0..@min(costs.len, c.block)];
+-            try @import("cuda_dflash_price.zig").windows(own.engine, @TypeOf(own.tri()), own.tri(), io, widths);
++            // the target's verify widths timed before any stream: lone windows to the block, shared rounds past it
++            const price = @import("cuda_dflash_price.zig");
++            var costs: [price.widths.len]lanes.config.Cost = undefined;
++            const widths: []lanes.config.Cost = &costs;
++            try price.windows(own.engine, @TypeOf(own.tri()), own.tri(), io, widths);
+             const d = try Draft.init(gpa, io, own.engine, &own.glue, c, dir, t.rows, widths);
+             const hold = d.step_ms * @as(f64, @floatFromInt(c.block - 1));
+-            std.log.info("flashnext: DFlash2 drafter: a hold {d:.2} ms; the target's window {d:.2} ms at 1 row, {d:.2} at {d}", .{ hold, widths[0].ms, widths[widths.len - 1].ms, widths.len });
++            std.log.info("flashnext: DFlash2 drafter: a hold {d:.2} ms; the target's window {d:.2} ms at 1 row, {d:.2} at 8, {d:.2} at {d}", .{ hold, widths[0].ms, widths[7].ms, widths[widths.len - 1].ms, widths[widths.len - 1].width });
+             return .{ .drafter = d.drafter(), .ctx = d, .close = close, .reserve = reserve };
+         }
+     };
+diff --git a/zig/src/families/flashnext/cuda_dflash_price.zig b/zig/src/families/flashnext/cuda_dflash_price.zig
+index 76c6d0eb1..ac6c6046a 100644
+--- a/zig/src/families/flashnext/cuda_dflash_price.zig
++++ b/zig/src/families/flashnext/cuda_dflash_price.zig
+@@ -1,4 +1,4 @@
+-//! A DFlash2 drafter's window prices: the target's pass over each verify width, timed once at load for the depth rule.
++//! A DFlash2 drafter's window prices: the target's pass over verify widths, timed once at load for the depth rule.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+@@ -9,21 +9,27 @@ const Cost = lanes.config.Cost;
+ const lead = 64;
+ const runs = 3;
+ 
++/// The widths timed: each lone window to a block of 8, then shared rounds to 8 streams of 8 (interpolated between).
++pub const widths = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 };
++
+ /// A sequence that holds the prompt and every timed window after it.
+-pub fn seqRows(widths: usize) usize {
+-    return std.mem.alignForward(usize, lead + runs * widths * (widths + 1) / 2, 64);
++pub fn seqRows(timed: []const u32) usize {
++    var rows: usize = lead;
++    for (timed) |w| rows += runs * w;
++    return std.mem.alignForward(usize, rows, 64);
+ }
+ 
+-/// out[w - 1]: the target's pass over w rows, every row's scores kept as a verify keeps them, w = 1 .. out.len.
++/// out[i]: the target's pass over widths[i] rows, every row's scores kept as a verify keeps them.
+ pub fn windows(e: *prompt.Engine, comptime Tri: type, tri: Tri, io: std.Io, out: []Cost) !void {
+-    var seq = try e.newSeq(seqRows(out.len));
++    const timed = widths[0..out.len];
++    var seq = try e.newSeq(seqRows(timed));
+     defer seq.deinit(e.gpa);
+     var ids: [lead]u32 = undefined;
+     for (&ids, 0..) |*x, i| x.* = @intCast(1000 + 7919 * i % 100_000);
+     try e.forward(Tri, tri, &seq, &ids, .{ .prompt = true });
+-    var scores = try cuda.DeviceBuffer.alloc(e.driver, out.len * prompt.vocabulary * 2);
++    var scores = try cuda.DeviceBuffer.alloc(e.driver, timed[timed.len - 1] * prompt.vocabulary * 2);
+     defer scores.free();
+-    for (out, 1..) |*c, w| {
++    for (out, timed) |*c, w| {
+         var quickest = std.math.inf(f64);
+         for (0..runs) |_| {
+             try e.stream.synchronize();
+@@ -32,12 +38,13 @@ pub fn windows(e: *prompt.Engine, comptime Tri: type, tri: Tri, io: std.Io, out:
+             try e.stream.synchronize();
+             quickest = @min(quickest, @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6);
+         }
+-        c.* = .{ .width = @intCast(w), .ms = quickest };
++        c.* = .{ .width = w, .ms = quickest };
+     }
+ }
+ 
+ test "the timed sequence holds the prompt and every width's passes" {
+-    try std.testing.expectEqual(@as(usize, 192), seqRows(8));
+-    try std.testing.expect(seqRows(8) >= lead + runs * 36);
+-    try std.testing.expectEqual(@as(usize, 0), seqRows(1) % 64);
++    try std.testing.expectEqual(@as(usize, 192), seqRows(widths[0..8]));
++    try std.testing.expect(seqRows(&widths) >= lead + runs * 232);
++    try std.testing.expectEqual(@as(usize, 0), seqRows(widths[0..1]) % 64);
++    try std.testing.expect(widths[widths.len - 1] <= lead);
+ }

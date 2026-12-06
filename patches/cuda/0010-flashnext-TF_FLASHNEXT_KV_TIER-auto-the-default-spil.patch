@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 11:21:30 +0700
+Subject: [PATCH 10/33] flashnext: TF_FLASHNEXT_KV_TIER=auto, the default,
+ spills only when the streams overflow the room
+
+Unset is now auto: caches stay whole on the device, and admission's new
+kvPressure hook makes a spill tier for every stream only when the streams asked
+for at the window overflow the room it found (the file on a unified-memory GPU,
+where host memory is the same pool; host memory elsewhere). off or device never
+spills; host and nvme still force a tier. A tier that cannot start leaves the
+device caches and admission counts them.
+
+On GB10 with the BF16 checkpoint one 460,000-token stream fits and stays on
+the device with the same logits hash at every step; 16 streams at a 140,000
+window spill to the file and give the device-only hash at every step; 8 streams
+at a 460,000 window are admitted at about 0.8 GiB each where device caches
+alone would need 10.2 GiB each.
+---
+ docs/environment.md                           |  2 +-
+ docs/profiles.md                              |  2 +-
+ zig/src/core/profile.zig                      |  2 +-
+ zig/src/families/flashnext/cuda_kv_auto.zig   | 52 +++++++++++++++++++
+ zig/src/families/flashnext/cuda_kv_tier.zig   | 17 ++++--
+ zig/src/families/flashnext/cuda_lanes.zig     |  3 ++
+ .../families/flashnext/cuda_lanes_load.zig    |  3 ++
+ zig/src/native/cuda.zig                       |  2 +-
+ zig/src/native/cuda_streams.zig               |  8 ++-
+ 9 files changed, 82 insertions(+), 9 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_kv_auto.zig
+
+diff --git a/docs/environment.md b/docs/environment.md
+index 750eb522b..cf9017c80 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -281,7 +281,7 @@ stops the start with the variable, the supplied text and the accepted forms.
+ | `TF_FLASHNEXT_CHUNK_SOLO` | Whole prompt rows a pass with no stream decoding, from the chunk `TF_FLASHNEXT_CHUNK` resolves to through 16384; unset or blank is the larger of that chunk and 8192 on a server of one stream, and that chunk elsewhere |
+ | `TF_FLASHNEXT_FACT_ROWS` | Whole row count; default 64; `0` never takes the tiles |
+ | `TF_FLASHNEXT_KV_PAGE_TEST` | Whole page size the kernels take: whole blocks of the indexer's ratio up to the window; unset or blank leaves the plain caches |
+-| `TF_FLASHNEXT_KV_TIER` | Exactly `device`, `host` or `nvme`; unset or blank is `device`, whole caches. `host` and `nvme` keep each attention layer's keys, values and indexer keys in a device ring of recent positions and copy older blocks to pinned host memory (`host`: every block) or to an O_DIRECT file behind a bounded host LRU (`nvme`); one GPU, our own glue, no pages; kept prompt states are refused |
++| `TF_FLASHNEXT_KV_TIER` | Exactly `auto`, `off`, `device`, `host` or `nvme`; unset or blank is `auto`: whole device caches unless the requested streams at the window overflow the room admission finds, then a spill tier for every stream (`nvme` on a unified-memory GPU, else `host`). `off` or `device` never spills; `host` and `nvme` always do: each attention layer's keys, values and indexer keys in a device ring of recent positions over pinned host memory (`host`: every block) or an O_DIRECT file behind a bounded host LRU (`nvme`); one GPU, our own glue, no pages; kept prompt states are refused |
+ | `TF_FLASHNEXT_KV_TIER_CORRUPT` | Whole block number; with the tier on, that block's evicted bytes are damaged in every layer so a gate can see the hash change; unset is none |
+ | `TF_FLASHNEXT_KV_TIER_WINDOW` | Whole positions, a multiple of 4 from 2052 to the window; default 4096: recent positions each ring keeps past an eviction |
+ | `TF_FLASHNEXT_KV_TIER_HOST_MIB` | Whole MiB of a stream's host LRU under `nvme`; unset, blank or `0` is 256, never under one row's 514 blocks a layer |
+diff --git a/docs/profiles.md b/docs/profiles.md
+index 471fc2398..b4682ad01 100644
+--- a/docs/profiles.md
++++ b/docs/profiles.md
+@@ -54,7 +54,7 @@ Coverage includes:
+   dense/MoE, Flash Next, Kolibri-1, Gemma 4, Spark2.5, Dory, LFM2.5-24B-A2B, Muse Spark Open, Ripple,
+   Inkling 2 Mini):
+   `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS`, exact `1` only.
+-- Flash Next on CUDA: `TF_FLASHNEXT_KV_PAGES`, `TF_FLASHNEXT_KV_PAGES_ALL`; `TF_FLASHNEXT_KV_TIER` (`host` or `nvme`)
++- Flash Next on CUDA: `TF_FLASHNEXT_KV_PAGES`, `TF_FLASHNEXT_KV_PAGES_ALL`; `TF_FLASHNEXT_KV_TIER` (`auto` unset; `off`, `host` or `nvme`)
+   with `TF_FLASHNEXT_KV_TIER_WINDOW`, `TF_FLASHNEXT_KV_TIER_HOST_MIB` and `TF_FLASHNEXT_KV_TIER_DIR`.
+ - Dory on CUDA: `TENSORFOLD_DORY_KV_PAGES`, full-attention caches in pool pages unless it is exactly `0`; unset,
+   every stream's caches are contiguous and made at open.
+diff --git a/zig/src/core/profile.zig b/zig/src/core/profile.zig
+index 9c2015ee5..bcee865d3 100644
+--- a/zig/src/core/profile.zig
++++ b/zig/src/core/profile.zig
+@@ -185,7 +185,7 @@ pub const entries = [_]Entry{
+     .{ .id = .TF_KV_SHARE, .families = &.{ "gemma4", "gemma4_unified", "kolibri1", "spark2_5", "glm5_next", "glm_moe_dsa", "dory", "hy_v4_flash" }, .class = .identical, .effect = "Keep prompt states over the core KV pool", .evidence = "#1657" },
+     .{ .id = .TF_FLASHNEXT_KV_PAGES, .families = flash, .class = .experimental, .effect = "KV pool page size; no profile qualifies it yet", .evidence = "#1660" },
+     .{ .id = .TF_FLASHNEXT_KV_PAGES_ALL, .families = flash, .class = .debug, .syntax = .one, .effect = "Put every stream on pool pages for checks", .evidence = "#1660" },
+-    .{ .id = .TF_FLASHNEXT_KV_TIER, .families = flash, .class = .experimental, .syntax = .present, .report_values = &.{ "host", "nvme" }, .effect = "Keys and values in device rings over a host or NVMe block tier; copies only, unqualified", .evidence = "Default device; GB10 logits-hash gate: host and nvme equal device at 128K and 450K, tier off equal to before" },
++    .{ .id = .TF_FLASHNEXT_KV_TIER, .families = flash, .class = .experimental, .syntax = .present, .report_values = &.{ "off", "host", "nvme" }, .effect = "auto (unset): device caches unless the streams overflow the room, then a spill tier; host or nvme force one", .evidence = "Default device; GB10 logits-hash gate: host and nvme equal device at 128K and 450K, tier off equal to before" },
+     .{ .id = .TF_FLASHNEXT_KV_TIER_CORRUPT, .families = flash, .class = .debug, .effect = "Damage one evicted block's bytes in every layer, the tier gate's planted fault", .evidence = "Read only with the tier on" },
+     .{ .id = .TF_FLASHNEXT_KV_TIER_WINDOW, .families = flash, .class = .experimental, .effect = "Recent positions each ring keeps past an eviction under TF_FLASHNEXT_KV_TIER", .evidence = "Read only with the tier on" },
+     .{ .id = .TF_FLASHNEXT_KV_TIER_HOST_MIB, .families = flash, .class = .experimental, .effect = "Host LRU MiB a stream keeps under TF_FLASHNEXT_KV_TIER=nvme", .evidence = "Read only with the tier on" },
+diff --git a/zig/src/families/flashnext/cuda_kv_auto.zig b/zig/src/families/flashnext/cuda_kv_auto.zig
+new file mode 100644
+index 000000000..1aef26624
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_kv_auto.zig
+@@ -0,0 +1,52 @@
++//! TF_FLASHNEXT_KV_TIER=auto, the default: caches on the device unless the streams asked for overflow the room.
++const std = @import("std");
++const cuda = @import("cuda");
++const kv_tier = @import("cuda_kv_tier.zig");
++
++/// What a spill tier needs once admission knows the room (set at load when the policy is auto and a tier can run).
++pub const Auto = struct {
++    settings: kv_tier.Settings,
++    device: cuda.abi.Device,
++    rows: usize,
++    window: usize,
++    /// A stream's own caches on the device alone, the part of its bytes the tier replaces.
++    device_bytes: usize,
++};
++
++/// The spill tier on a unified-memory device is the file (host memory is the same pool); elsewhere host memory.
++pub fn spillMode(d: *const cuda.Driver, device: cuda.abi.Device) kv_tier.Mode {
++    var integrated: c_int = 0;
++    if (d.api.cuDeviceGetAttribute(&integrated, .integrated, device) != cuda.abi.success) return .host;
++    return if (integrated != 0) .nvme else .host;
++}
++
++/// The family's admission hook: a stream's bytes for `wanted` streams in `room`, the tier made when they overflow it.
++pub fn Hook(comptime Cuda: type) type {
++    return struct {
++        pub fn pressure(ctx: *anyopaque, room: u64, wanted: u32, bytes: usize) !usize {
++            const own: *Cuda = @ptrCast(@alignCast(ctx));
++            const a = own.auto orelse return bytes;
++            own.auto = null;
++            const gib = 1 << 30;
++            const need = @as(u128, wanted) * bytes;
++            if (need <= room) {
++                std.log.info("flashnext kv tier auto: {d} streams of {d:.2} GiB fit {d:.2} GiB; caches stay on the device", .{ wanted, f(bytes, gib), f(room, gib) });
++                return bytes;
++            }
++            var s = a.settings;
++            s.mode = spillMode(own.engine.driver, a.device);
++            own.tier = kv_tier.Shared.init(own.gpa, own.engine.driver, a.device, own.glue.attn, s, a.rows, own.engine.heads) catch |err| {
++                std.log.warn("flashnext kv tier auto: no spill tier ({s}); admission counts device caches", .{@errorName(err)});
++                return bytes;
++            };
++            own.parts.on = false; // a tiered stream maps its own rings
++            const tiered = bytes - a.device_bytes + own.tier.?.seqBytes(a.window);
++            std.log.info("flashnext kv tier auto: {d} streams of {d:.2} GiB overflow {d:.2} GiB; spilling to {t}, {d:.2} GiB a stream", .{ wanted, f(bytes, gib), f(room, gib), s.mode, f(tiered, gib) });
++            return tiered;
++        }
++
++        fn f(v: u64, comptime unit: u64) f64 {
++            return @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(unit));
++        }
++    };
++}
+diff --git a/zig/src/families/flashnext/cuda_kv_tier.zig b/zig/src/families/flashnext/cuda_kv_tier.zig
+index e15e5ea82..fb624a209 100644
+--- a/zig/src/families/flashnext/cuda_kv_tier.zig
++++ b/zig/src/families/flashnext/cuda_kv_tier.zig
+@@ -12,9 +12,11 @@ const Prop = cuda.arena.Vmm.Prop;
+ const AccessDesc = extern struct { loc_type: c_int = 1, loc_id: c_int, flags: c_int = 3 }; // CUmemAccessDesc, read-write
+ const HostFn = *const fn (?*anyopaque) callconv(.c) void;
+ 
+-/// The tier's switches, read once at load (unset: the device tier, today's caches and launches).
++/// The tier's switches, read once at load (unset: auto, the device's caches unless the streams overflow the room).
+ pub const Settings = struct {
+     mode: Mode = .device,
++    /// auto: a spill tier only when admission finds the streams asked for overflow the room (mode stays device).
++    auto: bool = true,
+     /// Recent positions every layer keeps in its ring past an eviction (at least the dense window).
+     window: usize = 4096,
+     /// The NVMe tier's host LRU in MiB (0: 256).
+@@ -32,7 +34,10 @@ pub const Settings = struct {
+ 
+     pub fn parse(mode: ?[]const u8, window: ?[]const u8, host_mib: ?[]const u8, dir: ?[]const u8) !Settings {
+         var s: Settings = .{};
+-        if (mode) |m| s.mode = std.meta.stringToEnum(Mode, m) orelse return error.BadFlashNextKvTier;
++        if (mode) |m| {
++            s.auto = std.mem.eql(u8, m, "auto");
++            if (!s.auto) s.mode = if (std.mem.eql(u8, m, "off")) .device else std.meta.stringToEnum(Mode, m) orelse return error.BadFlashNextKvTier;
++        }
+         if (window) |w| s.window = std.fmt.parseInt(usize, w, 10) catch return error.BadFlashNextKvTier;
+         if (s.window % wt.index_ratio != 0 or s.window <= wt.dense_keys or s.window > wt.window) return error.BadFlashNextKvTier;
+         if (host_mib) |h| s.host_mib = std.fmt.parseInt(usize, h, 10) catch return error.BadFlashNextKvTier;
+@@ -250,9 +255,13 @@ pub const Tier = struct {
+     }
+ };
+ 
+-test "settings: unset is the device tier; modes, window and budget parse; a short window or unknown mode refuses" {
++test "settings: unset is auto on the device; modes, window and budget parse; a short window or unknown mode refuses" {
+     const t = std.testing;
+-    try t.expectEqual(Mode.device, (try Settings.parse(null, null, null, null)).mode);
++    const unset = try Settings.parse(null, null, null, null);
++    try t.expect(unset.mode == .device and unset.auto);
++    const off = try Settings.parse("off", null, null, null);
++    try t.expect(off.mode == .device and !off.auto);
++    try t.expect((try Settings.parse("auto", null, null, null)).auto);
+     const s = try Settings.parse("nvme", "8192", "64", "/scratch");
+     try t.expect(s.mode == .nvme and s.window == 8192 and s.host_mib == 64 and std.mem.eql(u8, s.dir, "/scratch"));
+     try t.expectError(error.BadFlashNextKvTier, Settings.parse("tape", null, null, null));
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index adafbda9e..3a4132180 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -177,6 +177,8 @@ pub fn Namespace(comptime Tri: type) type {
+             kv: kvl.State = .{},
+             /// TF_FLASHNEXT_KV_TIER: each stream's caches as rings over a host or NVMe block tier (null: whole caches).
+             tier: ?*@import("cuda_kv_tier.zig").Shared = null,
++            /// TF_FLASHNEXT_KV_TIER=auto: what admission's pressure hook needs to make a spill tier (null: decided).
++            auto: ?@import("cuda_kv_auto.zig").Auto = null,
+ 
+             pub fn tri(self: *Cuda) Tri {
+                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
+@@ -348,6 +350,7 @@ pub fn Namespace(comptime Tri: type) type {
+                 return last;
+             }
+         };
++        pub const kvPressure = @import("cuda_kv_auto.zig").Hook(Cuda).pressure;
+         pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, captured: ?[]const u8, o: Options) !Loaded {
+             return @import("cuda_lanes_load.zig").open(@This(), gpa, io, ctx, dir, captured, o);
+         }
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 24df3f77b..0668b33e4 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -138,6 +138,9 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+         stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads);
+     } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
+     if (o.vision) |v| stream_bytes += @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
++    // TF_FLASHNEXT_KV_TIER=auto: admission's hook (cuda_kv_auto.zig) makes a spill tier only if the streams overflow
++    const auto_ok = tier_set.auto and o.tp == 1 and !o.slide and captured == null and page_tokens == 0 and try @import("cuda_pages.zig").pageTest() == 0;
++    if (auto_ok) own.auto = .{ .settings = tier_set, .device = ctx.device, .rows = @max(@max(e.chunk, e.busy_chunk), e.admittedRows()), .window = window, .device_bytes = own_seq_bytes };
+     if (page_tokens > 0) {
+         // the lane's head runs at the engine's chunk: its cache on the stream's pages, its buffers in the run
+         own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = own.engine.chunk } else null;
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index e301f779a..e7b909877 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -362,7 +362,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+         low = try std.fmt.allocPrint(a, " on rank {d}, the smallest room of the ranks", .{pr.rank});
+     };
+     const free = loaded.free_streams;
+-    var counted = try @import("cuda_streams.zig").count(F, a, loaded, o, .{ .room = room, .model = model, .reserve = after.reserve, .low = low, .window = window, .stream_bytes = served.stream_bytes, .host_cache = host_cache, .host_budget = staging_budget, .share = share }, problem) orelse return null;
++    var counted = try @import("cuda_streams.zig").count(F, a, loaded, o, .{ .room = room, .model = model, .reserve = after.reserve, .low = low, .window = window, .stream_bytes = served.stream_bytes, .host_cache = host_cache, .host_budget = staging_budget, .share = share, .served_bytes = &served.stream_bytes }, problem) orelse return null;
+     const streams = counted.streams;
+     const held = served.stream_bytes * (streams -| free);
+     const cache_room = @import("cuda_streams.zig").cacheRoom(room, served.stream_bytes, free, counted);
+diff --git a/zig/src/native/cuda_streams.zig b/zig/src/native/cuda_streams.zig
+index ef733adfa..023d8de41 100644
+--- a/zig/src/native/cuda_streams.zig
++++ b/zig/src/native/cuda_streams.zig
+@@ -26,6 +26,7 @@ pub const Budget = struct {
+     host_cache: bool,
+     host_budget: u64, // a host prompt cache's bytes (0: none)
+     share: bool, // TF_KV_SHARE: the prompt cache's kept states are pool pages
++    served_bytes: ?*usize = null, // a family's kvPressure hook may change a stream's bytes once the room is known
+ };
+ 
+ /// The streams served, the page plan and layout or the KV ledger plan, and TF_KV_SHARE's count when states take slots.
+@@ -59,7 +60,12 @@ pub fn shareSlots(share: bool, snap_bytes: u64, host_cache: bool) !?usize {
+ }
+ 
+ /// The family's streams in `b.room`; null with `problem` set when none fit or --parallel asks for more than fit.
+-pub fn count(comptime F: type, a: Allocator, loaded: anytype, o: api.Open, b: Budget, problem: *[]const u8) !?Count {
++pub fn count(comptime F: type, a: Allocator, loaded: anytype, o: api.Open, asked: Budget, problem: *[]const u8) !?Count {
++    var b = asked;
++    if (comptime @hasDecl(F, "kvPressure")) if (b.served_bytes) |sb| {
++        sb.* = try F.kvPressure(loaded.ctx, b.room, o.lanes, sb.*);
++        b.stream_bytes = sb.*;
++    };
+     const free = loaded.free_streams;
+     const grow = budget.growRoom(b.room, !@hasField(F.Options, "lanes"));
+     const wrapped = kv_pages.wrapped(F, loaded, free, b.stream_bytes, b.room);

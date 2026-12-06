@@ -1,0 +1,460 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:32:31 +0700
+Subject: [PATCH 29/33] docs: Flash Next DFlash2 receipt: taps, depth, shared
+ rounds and the per-round drafter choice
+
+The tap rule and depth fix, draft-chance pricing, shared-round pricing at four
+streams, the router fix and KV tier presets, and the per-round choice between
+DFlash2 and the MTP head, each with its speed tables and greedy hashes.
+---
+ .../receipts/flashnext-dflash2-taps/README.md | 440 ++++++++++++++++++
+ 1 file changed, 440 insertions(+)
+ create mode 100644 docs/receipts/flashnext-dflash2-taps/README.md
+
+diff --git a/docs/receipts/flashnext-dflash2-taps/README.md b/docs/receipts/flashnext-dflash2-taps/README.md
+new file mode 100644
+index 000000000..999733073
+--- /dev/null
++++ b/docs/receipts/flashnext-dflash2-taps/README.md
+@@ -0,0 +1,440 @@
++# Flash Next DFlash2: which target rows the drafter reads, and the depth it drafts
++
++DFlash2 (`--drafter Qwen4-35B-A3B-Dflash2 --drafter-bits 0`) reads five tapped target layers, `[19, 23, 27, 31, 35]`.
++A tap row can be taken from two places, both after layer L's MoE write-back and before layer L+1 runs:
++
++- **mix**: layer L+1's attention input, the four hyper-connection streams mixed by L+1's read-out. This is the shipped
++  default (`cuda_taps.zig`, `shipped = .mixed`).
++- **mean**: the fp32 mean of the four streams, `(((s0 + s1) + s2) + s3) / 4`. This is the rule another Qwen4 port uses.
++
++`Source` in `cuda_taps.zig` selects between them at build time. There is no environment switch. The GPU test
++`tf-cuda-test flashnext-taps-kernel` checks both rules bit for bit.
++
++## Setup
++
++- One NVIDIA GB10 (sm_121), Zig 0.17.0, CUDA 13.3. Build with `zig build -Dgpu=spark -Dflashnext-shape=a3b`.
++- Each run is one served stream (`--parallel 1`, x1) with `--no-thinking`, 400 max tokens, temperature 0, and streamed
++  chat completions.
++- Each request uses a fresh stream. A stream's depth estimates start from the drafter's prior.
++- Four prompts:
++  - **code**: "Write a Python function `merge_sorted(a, b)` that merges two sorted lists into one sorted list without
++    using sort(). Include a docstring and three doctest examples."
++  - **code2**: an `is_palindrome` stub with a docstring and doctest, followed by "Complete this function and then
++    write a quicksort implementation in Python."
++  - **chat**: "Explain in a few paragraphs why the sky is blue and why sunsets are red."
++  - **chat2**: "Give me a short travel itinerary for three days in Kyoto, with one paragraph per day."
++- The tables report tok/s (the server's decode tok/s), tok/round (tokens / rounds), and kept (accepted drafts /
++  proposed drafts).
++- Server command: `tensorfold serve MODEL --context N --parallel 1 --no-thinking`, plus `--drafter DIR --drafter-bits 0`
++  for DFlash2 or `--no-drafts` for no drafts. MTP is the default when no `--drafter` is given.
++
++Greedy replies match `--no-drafts` byte for byte in every arm on both models. Before the router fix (section 6), the
++token SHA-256 prefixes were:
++
++- BF16 `Qwen4-35B-A3B`: code `8a7d15d2bb2d`, code2 `d5fe236e9dbe`, chat `6c1be76d4453`, chat2 `c91a4e188812`.
++- `Qwen4-35B-A3B-NVFP4-MXFP8D`: code `8a17ca0b0341`, code2 `14c5c81d8bfc`, chat `82926694149e`, chat2 `3c2b47e4c0a7`.
++
++## 1. Tap rule, before the depth fix (BF16 target, context 4096)
++
++The depth rule drafted at most 3 tokens a round in these runs (section 2 explains why).
++
++| arm | code | code2 | chat | chat2 |
++|---|---|---|---|---|
++| DFlash2, mix | 52.1 tok/s, 3.10, 271/347 | 52.3, 3.08, 269/380 | 33.9, 1.74, 169/270 | 30.9, 1.57, 112/212 |
++| DFlash2, mean | 45.0, 2.53, 241/359 | 41.3, 2.26, 222/384 | 31.0, 1.53, 138/260 | 29.2, 1.44, 94/219 |
++| MTP | 55.2, 3.13, 271/375 | 54.7, 2.94, 263/394 | 43.9, 2.07, 204/304 | 40.4, 1.87, 145/235 |
++
++An earlier run at context 8192, with a non-causal drafter, gave the same order:
++
++| tap | code | code2 | chat | chat2 |
++|---|---|---|---|---|
++| mix | 55.3 tok/s | 51.4 | 35.1 | 31.6 |
++| mean | 43.2 | 40.8 | 30.5 | 28.3 |
++| stream 0 | 33.0 | 34.4 | 29.3 | 25.4 |
++
++## 2. The depth cap and its fix (BF16 target, mix tap, context 4096)
++
++**The cause.** Flash Next's facts carry no window costs, and the DFlash2 drafter did not supply any either. With an
++empty cost table, `lanes.depth.Rule.depth` falls back to a heuristic that drafts 1 token when `p[0] < 0.8`, 2 when
++`p[0] < 0.9`, and never more than 3. A per-round trace (`TF_INK2_ROUND_TRACE=1`) over the four replies counted the
++offered drafts:
++
++| drafts offered in a round | 1 | 2 | 3 | 4 or more |
++|---|---|---|---|---|
++| rounds | 429 | 101 | 147 | 0 |
++
++**The fix.**
++
++- At load, the drafter times the target's pass over 1 to 8 rows (`cuda_dflash_price.zig`) and publishes the timings
++  as its window costs.
++- The depth rule then prices each depth by expected tokens per ms, and each stream's measured round times replace the
++  load-time model as they arrive.
++- The prior is now each draft's conditional chance, a chain that keeps the published AL of 4.64.
++
++After the fix, code rounds draft 6 or 7 tokens. Chat rounds learn their low second-draft acceptance and settle at 2 or 3.
++
++| BF16, mix | code | code2 | chat | chat2 |
++|---|---|---|---|---|
++| before | 52.1 tok/s, 3.10, 271/347 | 52.3, 3.08, 269/380 | 33.9, 1.74, 169/270 | 30.9, 1.57, 112/212 |
++| after | 70.8, 5.26, 323/507 | 68.5, 4.88, 317/524 | 36.1, 2.20, 215/673 | 32.4, 1.85, 144/478 |
++| after, with hold graphs | 70.3, 5.41, 325/525 | 63.8, 4.88, 317/637 | 34.9, 2.11, 207/617 | 31.9, 1.84, 142/478 |
++
++The load log line reads `a hold 7.06 ms; the target's window 35.20 ms at 1 row, 61.02 at 8`.
++
++## 3. The speed target: Qwen4-35B-A3B-NVFP4-MXFP8D, context 8192
++
++This model has NVFP4 experts and MXFP8 dense layers. All arms ran the same build, with the depth fix and the hold
++graphs.
++
++| arm | code | code2 | chat | chat2 |
++|---|---|---|---|---|
++| no drafts | 31.9 tok/s | 35.6 | 36.9 | 37.2 |
++| MTP | 87.6, 3.01, 266/379 | 93.8, 3.23, 275/443 | 65.8, 2.04, 160/237 | 63.9, 1.94, 194/288 |
++| DFlash2, mix | 122.9, 5.41, 325/517 | 135.5, 5.97, 332/544 | 60.2, 2.51, 189/818 | 49.1, 1.94, 194/1072 |
++| DFlash2, mean | 98.9, 4.21, 304/677 | 83.9, 3.54, 286/822 | 49.3, 1.88, 147/667 | 41.4, 1.12, 42/291 |
++
++- The load log line reads `a hold 7.09 ms; the target's window 25.03 ms at 1 row, 31.01 at 8`.
++- The mix tap beats the mean on every prompt, on both targets.
++- On code, DFlash2 with the mix tap clears 100 tok/s at x1. On chat it is still below MTP: it keeps about one draft
++  per round, and each hold costs about 7 ms.
++
++### With the one-GPU decode graph (`TF_FLASHNEXT_DECODE_GRAPH=1`)
++
++These runs are a second set on the same model and context, with the decode-graph commit on top of the stack. The
++decode graph replays plain decode rounds. Drafted rounds, including DFlash2's, run through the window graphs, which
++are on by default.
++
++| arm | code | code2 | chat | chat2 |
++|---|---|---|---|---|
++| no drafts, graph off | 37.7 tok/s | 37.6 | 37.1 | 37.4 |
++| no drafts, graph on | 44.2 | 44.0 | 44.1 | 44.1 |
++| MTP, graph off | 86.4, 3.01, 266/379 | 93.5, 3.23, 275/443 | 65.7, 2.04, 160/237 | 63.0, 1.94, 194/288 |
++| MTP, graph on | 90.0, 3.01, 266/379 | 97.7, 3.23, 275/443 | 69.4, 2.04, 160/237 | 67.0, 1.94, 194/288 |
++| DFlash2 mix, graph on | 126.7, 5.41, 325/517 | 138.8, 5.97, 332/544 | 61.1, 2.51, 190/775 | 49.6, 1.93, 193/1049 |
++| DFlash2 mean, graph on | 98.7, 4.21, 304/677 | 84.0, 3.54, 286/811 | 49.2, 1.91, 151/749 | 40.4, 1.51, 135/898 |
++
++Every arm's shas match `--no-drafts`.
++
++## 4. Chat: windows priced by the drafter's own chances
++
++What changed:
++
++- Each held draft keeps the selector's log-chance for the token it drew (`draft_tree.chainChances`).
++- Verified windows calibrate those chances (`draft_tree.Landing`), and the drafter reports cumulative landing chances.
++  The depth rule then trims each window by expected tokens per ms.
++- Holds are timed at load for 1, 2, 4 and 8 streams and published as hold costs. A grant holds the whole block.
++- The absorb pass replays as a CUDA graph. New `fn_d2_*` kernels read its first position from device memory. The
++  `qwen35_draft` kernels and their callers are unchanged.
++
++### The lone hold charge, tried and dropped
++
++One more change was tried: a lone stream's drafted round also paid the hold against a plain round in the window trim.
++It double-charges, because the depth rule already pays holds when it grants. The A/B ran in one hold, on the same
++host:
++
++| arm | code | code2 | chat | chat2 |
++|---|---|---|---|---|
++| MXFP8D, MTP | 84.3, 3.01, 266/379 | 91.5, 3.23, 275/443 | 64.2, 2.04, 160/237 | 62.0, 1.94, 194/288 |
++| MXFP8D, DFlash2 mix, charged | 129.2, 5.33, 324/462 | 139.6, 5.88, 331/517 | 66.8, 2.51, 190/484 | 52.6, 1.77, 174/536 |
++| **MXFP8D, DFlash2 mix, shipped** | 129.5, 5.33, 324/476 | 143.6, 5.97, 332/519 | 65.2, 2.49, 189/507 | 53.0, 1.82, 180/526 |
++| BF16, DFlash2 mix, charged | 69.6, 4.49, 310/397 | 66.2, 4.21, 304/445 | 32.9, 1.52, 136/271 | 30.1, 1.22, 56/99 |
++| **BF16, DFlash2 mix, shipped** | 77.7, 5.19, 322/410 | 72.2, 4.88, 317/495 | 38.6, 2.22, 218/518 | 33.9, 1.65, 124/289 |
++
++On BF16 the charge starved chat of drafts, so the shipped build has no charge.
++
++### Results
++
++This first set ran on a busier host than section 3's: no drafts measured 39 to 41 tok/s here, against 44 there.
++Compare arms within a table. Its DFlash2 rows are from the charged build (above).
++
++| MXFP8D, ctx 8192, decode graph on | code | code2 | chat | chat2 |
++|---|---|---|---|---|
++| no drafts | 39.6 tok/s | 41.1 | 38.8 | 39.1 |
++| MTP | 86.4, 3.01, 266/379 | 94.0, 3.23, 275/443 | 66.0, 2.04, 160/237 | 63.5, 1.94, 194/288 |
++| DFlash2 mix | 126.2, 5.33, 324/482 | 139.1, 5.97, 332/526 | 65.6, 2.51, 190/521 | 52.2, 1.78, 175/534 |
++| DFlash2 mean | 98.0, 3.96, 298/554 | 86.3, 3.45, 283/639 | 51.4, 1.71, 131/377 | 43.4, 1.19, 62/214 |
++
++| BF16, ctx 4096, charged build | code | code2 | chat | chat2 |
++|---|---|---|---|---|
++| DFlash2 mix | 70.2, 4.49, 310/396 | 65.0, 3.85, 295/416 | 32.8, 1.47, 127/237 | 28.9, 1.14, 36/60 |
++| DFlash2 mean | 57.0, 3.67, 291/492 | 51.0, 2.92, 262/455 | 32.4, 1.39, 111/253 | 30.1, 1.17, 45/109 |
++
++- Code is unchanged on MXFP8D. The shipped build reaches 129.5 and 143.6 tok/s.
++- BF16 code and chat are up on section 2: 77.7 against 70.3, and 38.6 against 34.9.
++- On chat, DFlash2 keeps 34 to 37% of the drafts it offers, up from 18 to 25%.
++- On chat, DFlash2 is now level with MTP or ahead of it: 65.2 against 64.2 in the same hold.
++- On chat2, DFlash2 still trails MTP: 53.0 against 62.0. Its chat2 drafts land less often than MTP's, so pricing
++  alone cannot close this gap.
++
++At four streams (one concurrent run of all four prompts, charged build), aggregate tok/s is all tokens over the
++slowest request's elapsed time. The charge applies only to lone rounds.
++
++| MXFP8D, x4 | aggregate | code | code2 | chat | chat2 |
++|---|---|---|---|---|---|
++| MTP | 156 tok/s | 3.01 tok/round | 3.20 | 2.04 | 1.94 |
++| DFlash2 mix | 110 tok/s | 1.89 | 1.72 | 1.13 | 1.14 |
++
++In shared rounds, DFlash2 offers about one draft per stream. Its budgets come from `shared_drafts.budgets`, which
++allocates by the target's shared costs and row cap and then pays the hold. MTP's budgets come from the depth rule. This
++difference is the likely cause; it is not confirmed.
++
++Every arm's shas match `--no-drafts`: MXFP8D 8a17ca0b0341, 14c5c81d8bfc, 82926694149e, 3c2b47e4c0a7, and BF16
++8a7d15d2bb2d, d5fe236e9dbe, 6c1be76d4453, c91a4e188812.
++
++## 5. Shared rounds at four streams
++
++A logged four-stream run (a temporary build, not committed) found two causes for DFlash2 offering about one draft per
++stream:
++
++- **Zero grants stuck.** `shared_drafts.budgets` bounded each stream by its last grant plus slack. A stream granted
++  none stayed plain until a probe, and under `plain_guard` the probes come rarely.
++- **Wide windows priced far too high.** The drafter timed the target only to 8 rows. `extendCosts` scaled wider
++  widths in proportion, so 64 rows cost 240 ms in the table. The pass measures 63.6 ms.
++
++The fixes:
++
++- Under `plain_guard`, a shared round now allocates every stream's whole chain by its chances against a plain round.
++  It prices the hold at the rows reserved now.
++- The load also times the target at 12, 16, 24, 32, 48 and 64 rows. The log line now reads `the target's window
++  22.14 ms at 1 row, 30.30 at 8, 63.56 at 64`.
++
++MTP stays the default. DFlash2 is still opt-in with `--drafter`.
++
++All arms below ran in one hold on the shipped build, with the decode graph on.
++
++| MXFP8D, ctx 8192, x1 | code | code2 | chat | chat2 |
++|---|---|---|---|---|
++| no drafts | 44.1 tok/s | 44.2 | 44.3 | 44.3 |
++| MTP | 88.6, 3.01, 266/379 | 95.1, 3.23, 275/443 | 67.3, 2.04, 160/237 | 64.6, 1.94, 194/288 |
++| DFlash2 mix | 126.7, 5.33, 324/476 | 140.5, 5.97, 332/517 | 65.2, 2.49, 189/484 | 53.1, 1.82, 180/524 |
++| DFlash2 mean | 101.1, 4.21, 304/558 | 87.8, 3.54, 286/613 | 53.2, 1.94, 153/439 | 44.9, 1.53, 138/488 |
++
++The x4 aggregate is the client's total tokens over the wall time, from the first send to the last token.
++
++| MXFP8D, x4 | aggregate | code | code2 | chat | chat2 |
++|---|---|---|---|---|---|
++| MTP | 153.3 tok/s (1514 tok, 9.87 s) | 3.01 tok/round | 3.20 | 2.04 | 1.94 |
++| DFlash2 mix | 124.4 tok/s (1514 tok, 12.17 s) | 4.71 | 4.82 | 1.51 | 1.38 |
++| DFlash2 mix, shared pricing fix only | 115.0 tok/s | | | | |
++| DFlash2 mix, section 4 | 110 tok/s | 1.89 | 1.72 | 1.13 | 1.14 |
++
++- At x4, DFlash2 now beats MTP on both code streams: 79.0 and 75.5 tok/s against 59.2 and 55.5.
++- It still trails on chat: 34.3 and 33.6 against 38.8 and 41.4.
++- The aggregate ends when chat2 does, so it misses the target: 124.4 against 153.3.
++- chat2 at x1 is 53.1 against MTP's 64.6. That gap is the drafts' quality, not their pricing.
++
++BF16, ctx 4096, same build:
++
++| arm | code | code2 | chat | chat2 |
++|---|---|---|---|---|
++| DFlash2 mix | 74.2, 5.33, 324/439 | 68.5, 4.76, 315/509 | 37.3, 2.18, 214/509 | 32.9, 1.72, 131/307 |
++| DFlash2 mean | 57.5, 3.85, 296/511 | 52.7, 2.96, 264/440 | 32.7, 1.40, 113/265 | 30.5, 1.17, 45/104 |
++| DFlash2 mix, x4 | 66.6 tok/s aggregate | | | |
++
++Every arm's shas match `--no-drafts`, at x1 and x4.
++
++## 6. The router fix and KV tiers, and a drafter chosen each round
++
++### The router fix and KV tiers
++
++Four earlier commits in this series add the router's bf16-rounded logits, the KV tiers, `TF_FLASHNEXT_KV_TIER=auto`,
++and auto keeping the n-gram table resident. PLE auto uses the existing direct reader
++(`cuda_ple_direct.bind`), so there is one reader.
++
++The router fix changes greedy replies on both models. A build of that commit alone gives the stack's BF16 shas, so
++the change comes from that commit. The shas from here on are:
++
++- BF16 `Qwen4-35B-A3B`: code `d26a1a194328`, code2 `bbea1a92ec78`, chat `9391b8e8511c`, chat2 `3732456a1fd5`.
++- `Qwen4-35B-A3B-NVFP4-MXFP8D`: code `b69c407e2552`, code2 `d3c0ba45b487`, chat `ff0346ebbc41`, chat2 `7cacab8e2fad`.
++
++The preset check ran the four prompts on the stack and on the build before it:
++
++| preset | before: streams, shas | stack: streams, shas | stack's auto log |
++|---|---|---|---|
++| BF16, 65,536 x 16 | 16, `8a7d15d2bb2d`... | 16, `d26a1a194328`... | table read direct (37.15 GiB freed), KV on the device |
++| BF16, 262,144 x 4 | 4, `8a7d15d2bb2d`... | 4, `d26a1a194328`... | table read direct (37.15 GiB freed), KV on the device |
++| BF16, 460,800 x 6 | 3 (of 34.9 GiB, 11.42 a stream) | 6, `d26a1a194328`... | table read direct, KV spilled to NVMe, 2.03 GiB a stream |
++| NVFP4, 460,800 x 6 | 6, `e72152d3b8f7`... | 6, `e40dc091fd97`... | table read direct (18.07 GiB freed), KV on the device |
++
++- Each build's shas are the same across its presets. The stack differs from the build before it by the router fix.
++- In no preset did auto spill the KV of a preset that fit. But it kept the n-gram table resident in none of them: the
++  BF16 model (68 GiB), the table (38 GiB) and 16 streams' KV (29 GiB) are more than 128 GB.
++- BF16 at 460,800 tokens with PLE auto serves 6 streams, against 3 before. The 3 more come from NVMe spill.
++
++### One drafter a round
++
++With `--drafter DIR`, both MTP and DFlash2 load. Every round feeds both of them the kept rows. Each stream then drafts
++with one of them, chosen once a round (`drafted_pair.zig`, after qwengine):
++
++- For each source it keeps decayed landings by chain position (decay 0.9, prior 0.6).
++- It prices each source as tokens a ms at its best depth: the pending token and the drafts expected to land, over the
++  target's timed pass and the drafting. DFlash2 drafting costs its hold. MTP drafting costs k times one draft's ms,
++  timed at load.
++- It tries each source once, then takes the better one. It probes the other at a doubling interval, 16 to 256
++  rounds.
++- A stream on the MTP head holds no DFlash2 block, and the shared rounds' hold pricing leaves it out. A paired build
++  has no plain rounds.
++
++DFlash2's hold now scores the MTP head's 79,591 proposal rows (qwengine's pruned head), not all 248,320, and maps the
++top-k back to vocabulary ids. The supplement ring for tokens outside those rows is not implemented. The hold split,
++from a temporary timed build (MXFP8D, one stream):
++
++| hold part | full head | pruned head |
++|---|---|---|
++| hold, whole | 6.94 ms | 3.04 to 3.09 ms |
++| head and top-k | 4.33 ms | 0.50 ms |
++| the 5 layers, mask rows and norms (the rest of the GPU wait) | about 2.5 ms | about 2.5 ms |
++| selector projection | 0.01 ms | 0.01 ms |
++| host chain after the sync (remap and `chainChances`) | | 0.09 ms |
++
++Two ideas from rad (MIT) were weighed against this split and not built:
++
++- **A 2-bit screened head.** rad's whole-vocab screen reads about 160 MB, more than the pruned Q4 head's 0.50 ms pass.
++  A screen inside the pruned rows could save at most about 0.3 ms of the hold, about 1% of a round.
++- **Chain selection and depth on the GPU.** The host part is 0.09 ms. The sync stays, because the window needs the
++  drafts on the host.
++
++Defaults are unchanged. With no `--drafter`, MTP drafts alone. `--drafter DIR` now means auto (at `--parallel 1`
++only, since section 7). `--drafter DIR` with `TF_FLASHNEXT_DRAFTS=0` forces DFlash2 alone, and `--no-drafts` turns
++drafting off.
++
++Memory, MXFP8D at context 8192, from the load banner:
++
++| arm | model, x1 | a stream, x1 | model, x4 | a stream, x4 |
++|---|---|---|---|---|
++| MTP | 25.89 GiB | 0.52 GiB | 23.95 GiB | 0.44 GiB |
++| DFlash2 alone | 24.75 GiB | 0.66 GiB | 22.80 GiB | 0.49 GiB |
++| auto, both loaded | 26.45 GiB | 0.94 GiB | 24.50 GiB | 0.68 GiB |
++
++Over MTP alone, auto costs 0.56 GiB of model and 0.24 to 0.42 GiB a stream.
++
++MXFP8D, context 8192, decode graph on. The x1 cells are tok/s, and the x4 cell is the aggregate. Each hold's rows ran
++together.
++
++| hold | arm | code | code2 | chat | chat2 | x4 |
++|---|---|---|---|---|---|---|
++| A | no drafts | 43.6 | 43.9 | 43.6 | 43.6 | |
++| B | MTP | 90.4 | 86.9 | 65.2 | 62.5 | 148.4 |
++| B | DFlash2 mix, alone | 132.7 | 116.6 | 57.3 | 44.9 | 119.9 |
++| B | auto, an earlier pricing with plain rounds | 129.8 | 116.4 | 64.0 | 57.2 | 117.1 |
++| C | MTP | 92.9 | 89.6 | 67.2 | 62.9 | 147.5 |
++| C | auto, before a lazy facts read (same choice) | 139.2 | 127.8 | 67.1 | 63.7 | 124.9 |
++| D | MTP | 93.4 | 90.3 | 68.3 | 64.0 | 139.8 |
++| D | auto, as committed | 135.2 | 121.4 | 66.4 | 62.0 | 110.3 |
++| | rad, reference (another format) | 201.2 | | | | |
++
++The rad row is rad's own figure. Its model is UD-Q4_K_M, with attention, hyper-connections and dense weights at about
++4.5 bits a weight and a Q6 head; its no-drafts speed is 80.0 tok/s. Most of the gap is bytes a token, not the drafter.
++Dense weights below 8 bits already miss the KL bar (MXFP8D was 0.0301), so that format is not pursued here.
++
++Per-stream picks, as rounds on DFlash2 / rounds on MTP:
++
++| | code | code2 | chat | chat2 |
++|---|---|---|---|---|
++| C, x1 | 58 / 20 | 73 / 15 | 114 / 26 | 54 / 161 |
++| C, x4 | 71 / 5 | 71 / 4 | 23 / 83 | 55 / 72 |
++| D, x1 | 58 / 20 | 73 / 16 | 53 / 96 | 44 / 171 |
++| D, x4 | 7 / 117 | 73 / 3 | 43 / 57 | 6 / 115 |
++
++- At x1, code runs at DFlash2's speed or above. Chat is within 3% of MTP: level in hold C, 2 to 3% behind in hold D.
++- At x4, it misses: 124.9 against MTP's 147.5 in hold C, and 110.3 against 139.8 in hold D. In hold D the code
++  stream settled on MTP after its first rounds. The chat streams take 200 and 293 rounds against MTP's 155 and 219.
++  About half their rounds carry no drafts, so the shared-round pricing still starves them. The choice also prices
++  each source on one stream's window costs, not on the shared round's.
++- Both drafters absorb every round. In hold B, chat2 on mostly MTP rounds took 32.3 ms a round against MTP's 29.1.
++
++Every arm's shas match `--no-drafts`: MXFP8D at x1 and x4 in all holds, and BF16 at x1 and x4 (auto) in its own
++hold.
++
++## 7. The choice at the shared round's price, and two kernel opt-ins
++
++### Shared-round pricing
++
++Section 6's choice priced each source as if its stream ran alone. Now:
++
++- Each source is priced at a stream's share of the shared round. That share is the target's pass over every
++  drafting stream's rows at that depth, plus the source's one batch: a DFlash2 hold over all blocks (the timed hold
++  table) or the MTP head's steps. Both are divided by the round's drafting streams.
++- Paired builds keep `plain_guard`, so the shared rounds use the learned shared price again.
++- A paired stream's drafting is priced by the choice, so the hold rule no longer zeroes it.
++- A stream that drafted nothing in a round has its next price read from the better source's chances, not from the
++  last source's.
++- The other source is probed at most every 64 rounds, down from 256.
++- The drafter must beat the MTP head by 5% to take a round, since its pass and absorbs cost more than the timed
++  hold shows. This margin came after the hold below.
++
++MXFP8D, context 8192, decode graph on, one hold (the two opt-ins below built in and left off).
++Cells are tok/s; the x4 cell is the aggregate.
++
++| arm | code | code2 | chat | chat2 | x4 |
++|---|---|---|---|---|---|
++| no drafts | 44.1 | 44.2 | 44.5 | 44.4 | |
++| MTP | 92.4 | 90.3 | 68.6 | 63.9 | 141.1 |
++| DFlash2 alone | 135.8 | 113.0 | 58.4 | 47.7 | 119.3 |
++| auto, shared-priced | 135.8 | 120.6 | 65.1 | 62.0 | 127.7 |
++
++Picks, as rounds on DFlash2 / rounds on MTP:
++
++| | code | code2 | chat | chat2 |
++|---|---|---|---|---|
++| x1 | 58 / 20 | 73 / 16 | 59 / 91 | 42 / 173 |
++| x4 | 69 / 4 | 57 / 39 | 63 / 89 | 80 / 135 |
++
++- The x4 code stream now stays on DFlash2 (69 / 4, against 7 / 117 in hold D). Its x4 speed is 77.0 tok/s against
++  MTP's 55.9.
++- The chat streams take 157 and 227 rounds against MTP's 155 and 219, no longer about half again as many.
++- The aggregate still loses, 127.7 against 141.1. The aggregate ends with chat2. The code streams' deep windows
++  and the two drafting passes slow every shared round, and chat2 loses more time to that than the code streams save.
++- At x1, code is at DFlash2's speed or above, and chat is 3 to 5% behind MTP.
++
++So `--drafter` now pairs the two drafters only at `--parallel 1`. Above one stream it keeps the MTP head alone and
++logs `--drafter at more than one stream: the MTP head drafts alone`. `TF_FLASHNEXT_DRAFTS=0` still forces DFlash2
++alone at any stream count. The final build's hold:
++
++The drafter commits' final build, in one hold:
++
++| arm | code | code2 | chat | chat2 | x4 |
++|---|---|---|---|---|---|
++| no drafts | 41.1 | 41.5 | 40.5 | 40.3 | |
++| MTP | 89.9 | 86.9 | 64.8 | 60.8 | 145.7 |
++| DFlash2 alone | 133.7 | 114.6 | 58.4 | 48.0 | 114.8 |
++| auto (`--drafter`) | 134.1 | 120.5 | 65.3 | 62.7 | 146.1 (MTP alone) |
++
++- Picks at x1: 72 / 4, 84 / 3, 50 / 100, 5 / 211.
++- At x1, auto is at or above both drafters on every prompt: code and code2 match or beat DFlash2 alone, and chat
++  and chat2 beat MTP.
++- At four streams, `--drafter` serves `drafts: MTP + copies`, with exactly MTP's rounds and kept drafts.
++- Every arm's shas match `--no-drafts`. On MXFP8D they are `b69c407e2552` / `d3c0ba45b487` / `ff0346ebbc41` /
++  `7cacab8e2fad`.
++- On BF16 they are `d26a1a194328` / `bbea1a92ec78` / `9391b8e8511c` / `3732456a1fd5`: x4 `--drafter` on this
++  build, and x1 auto on the build before the 5% margin.
++
++### Two kernel opt-ins
++
++`TF_FLASHNEXT_HEAD_SCREEN=1` (a screened output head, here its first 4-bit form) and `TF_FLASHNEXT_HC_WEIGHTS=mxfp8`
++come in later commits of this series. They were measured in the same hold as the shared-pricing table above, with
++both switches on:
++
++| arm | code | code2 | chat | chat2 | x4 |
++|---|---|---|---|---|---|
++| no drafts | 54.2 | 53.8 | 50.2 | 50.7 | |
++| MTP | 99.7 | 102.6 | 79.2 | 70.3 | 167.2 (1568 tok, 9.38 s) |
++| auto | 162.7 | 133.3 | 80.7 | 73.5 | 157.8 (1568 tok, 9.94 s) |
++
++- Picks with both switches on: x1 67 / 3, 73 / 17, 28 / 159, 27 / 163; x4 71 / 7, 16 / 111, 117 / 58, 24 / 173.
++- With both on, every arm's shas match `--no-drafts` under the same switches: code `23b45af32d6f`, code2
++  `681ff72f80b9`, chat `cefecc67eeff`, chat2 `28484e875394`.
++- These differ from the switches-off shas, so the opt-ins change greedy replies here. chat runs to 400 tokens and
++  chat2 to 368. The x4 aggregates therefore cover 1568 tokens, not 1508.
++- No drafts gain 22%, and auto beats MTP at x1 on all four prompts. At x4, auto passes 156 but trails MTP.
++
++## Known limit: the drafter's context after a prompt-cache hit
++
++When a prompt is restored from the prompt cache, the drafter opens fresh. It absorbs rows only from the first uncached
++position (`s.cached`). Its ring holds nothing for the restored prefix, so drafts right after a hit see a shorter
++context than the target. This is not fixed.
++
++## To repeat
++
++Build twice, once with `shipped = .mixed` and once with `shipped = .mean` in `zig/src/families/flashnext/cuda_taps.zig`.
++Run each target with no drafts, MTP and DFlash2, using the four prompts above, and compare the shas with `--no-drafts`.

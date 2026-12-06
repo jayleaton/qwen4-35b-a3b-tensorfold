@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:32:13 +0700
+Subject: [PATCH 26/33] lanes: the per-round drafter choice priced at the
+ shared round's share
+
+---
+ zig/src/core/lanes/depth.zig        |  4 +--
+ zig/src/core/lanes/drafted.zig      | 19 ++++++++++----
+ zig/src/core/lanes/drafted_pair.zig | 39 +++++++++++++++++++++++------
+ zig/src/core/lanes/stream.zig       |  2 +-
+ 4 files changed, 49 insertions(+), 15 deletions(-)
+
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index b62f100de..8380532c3 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -41,7 +41,7 @@ pub const Who = struct {
+     gain: ?f64 = null, // the drafts its last grant expected to keep (null: none priced)
+     stream: ?*anyopaque = null,
+     sampled: bool = false, // keyed draws: host work a row that a greedy round does not have
+-    own: bool = false, // drafts with the target's own head beside a drafter: no hold to pay, its depth stands
++    own: bool = false, // a drafter beside the own head: the round's choice prices its drafting, not the hold rule
+ };
+ 
+ /// Whether a copied continuation is ahead of a stream (the round loop proposes; Python `_copy_proposal`).
+@@ -301,7 +301,7 @@ pub const Rule = struct {
+         var probes: usize = 0; // a probe after a grant of none keeps its hold: it measures the stream again
+         var deepest: i64 = 0;
+         for (whos, out, 0..) |w, d, i| {
+-            if (d <= 0 or w.own) continue; // a stream on the target's own head holds nothing here: its drafts stand
++            if (d <= 0 or w.own) continue; // its source is chosen at the draft, priced at the shared round
+             if (w.granted == @as(?u32, 0)) {
+                 probes += 1;
+                 deepest = @max(deepest, d);
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index 9e699d4a1..02a256fc6 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -50,7 +50,7 @@ pub const Drafted = struct {
+     fn pairOf(target: be.Backend, d: dr.Facts) ?pair.Costs {
+         if (d.own_head_ms <= 0 or target.vtable.tree == null or target.vtable.probabilities == null) return null;
+         const hold = if (d.hold_costs.len > 0) d.hold_costs[0].ms else d.step_ms * @as(f64, @floatFromInt(d.depth));
+-        return .{ .window = d.window_costs, .hold_ms = hold, .own_step_ms = d.own_head_ms };
++        return .{ .window = d.window_costs, .holds = d.hold_costs, .hold_ms = hold, .own_step_ms = d.own_head_ms };
+     }
+ 
+     /// A stream's rounds so far by source (drafter, own head): what the choice picked.
+@@ -124,7 +124,7 @@ pub const Drafted = struct {
+         m.mtp_step_ms = d.step_ms;
+         m.fixed_draft_block = d.fixed_block;
+         m.draft_prior = d.prior;
+-        m.plain_guard = d.plain_guard and pairOf(x.target, d) == null; // beside the own head, no plain rounds
++        m.plain_guard = d.plain_guard;
+         m.draft_streams = d.batched;
+         m.draft_probabilities = false;
+         m.head_trees = d.trees;
+@@ -385,19 +385,28 @@ pub const Drafted = struct {
+     }
+ 
+     /// The head's requests first (its rows kept every round, its drafts where a stream picked it), each pick noted.
+-    fn ownDrafts(x: *Drafted, requests: []const be.DraftRequest, costs: pair.Costs) !void {
++    fn ownDrafts(x: *Drafted, requests: []const be.DraftRequest, round: pair.Costs) !void {
+         try x.own.resize(x.gpa, requests.len);
++        var costs = round;
++        costs.streams = 0;
++        for (requests) |r| costs.streams += @intFromBool(r.depth > 0);
+         for (requests, x.own.items) |r, *o| {
+             const lane = x.lanes.getPtr(r.stream) orelse return error.NotDrafting;
+             const c = &lane.choice;
+             if (r.rows) |rows| pair.observe(c, rows.len - 1) else c.offered = 0;
+             c.used = null;
+             o.* = r;
+-            if (r.depth == 0) continue;
++            r.stream.own_drafts = true; // the choice prices each source's batch: the rule's holds leave the stream be
++            if (r.depth == 0) {
++                // plain this round: the next round's price reads the better source's chances, not the last one's
++                const s = r.stream;
++                pair.chances(c, costs, s.draft_chances.items);
++                s.draft_chances_cut = null;
++                continue;
++            }
+             // a stream the drafter cannot draft for yet (no row absorbed) drafts with the head
+             const src = if (!lane.rows and r.rows == null) pair.Source.own else pair.choose(c, costs);
+             c.used = src;
+-            r.stream.own_drafts = src == .own; // the next round's holds are priced by this pick
+             if (src != .own) o.depth = 0;
+         }
+         try x.target.draft(x.own.items);
+diff --git a/zig/src/core/lanes/drafted_pair.zig b/zig/src/core/lanes/drafted_pair.zig
+index 20d06a536..b204a1296 100644
+--- a/zig/src/core/lanes/drafted_pair.zig
++++ b/zig/src/core/lanes/drafted_pair.zig
+@@ -1,6 +1,8 @@
+ //! After qwengine (Apache-2.0): a drafter beside the target's own head; each round a stream drafts with the faster one.
+ const std = @import("std");
+ const Cost = @import("config.zig").Cost;
++const HoldCost = @import("hold_price.zig").HoldCost;
++const holdMs = @import("hold_price.zig").holdMs;
+ 
+ pub const Source = enum(u1) { drafter, own };
+ 
+@@ -32,14 +34,26 @@ pub const State = struct {
+     picks: [2]u64 = .{ 0, 0 },
+ };
+ 
+-/// The prices a choice compares: the target's window by rows, a drafter hold's ms and one own-head draft's.
+-pub const Costs = struct { window: []const Cost, hold_ms: f64, own_step_ms: f64 };
++/// The prices a choice compares: the target's pass by rows, the drafter's holds by blocks, one own-head step's ms.
++pub const Costs = struct {
++    window: []const Cost,
++    holds: []const HoldCost = &.{},
++    hold_ms: f64, // a lone hold, when no holds were timed
++    own_step_ms: f64,
++    streams: usize = 1, // the round's drafting streams: one pass verifies them all and one batch drafts each source
++
++    /// The drafter's hold pass over `blocks` streams' blocks.
++    fn hold(c: Costs, blocks: usize) f64 {
++        if (c.holds.len == 0) return c.hold_ms * @as(f64, @floatFromInt(blocks));
++        return holdMs(c.holds, blocks, @intCast(depth));
++    }
++};
+ 
+ const decay = 0.9;
+ const prior = 0.6;
+ const prior_weight = 2;
+ const probe_every = 16;
+-const probe_most = 256;
++const probe_most = 64;
+ 
+ /// The verified window kept `accepted` drafts: evidence for the source that offered them, if one did.
+ pub fn observe(st: *State, accepted: usize) void {
+@@ -77,8 +91,9 @@ pub fn verifyMs(window: []const Cost, rows: f64) f64 {
+     return below.ms;
+ }
+ 
+-/// Tokens a ms by `src` at its best depth: the pending token and the drafts expected to land, over pass and drafting.
++/// Tokens a ms by `src` at its best depth, at a stream's share of the round: one pass over all rows, one source batch.
+ pub fn value(c: Costs, s: Seen, src: Source) f64 {
++    const n: f64 = @floatFromInt(@max(1, c.streams));
+     var best: f64 = 0;
+     var reach: f64 = 1;
+     var tokens: f64 = 1;
+@@ -86,15 +101,25 @@ pub fn value(c: Costs, s: Seen, src: Source) f64 {
+         reach *= s.rate(i);
+         tokens += reach;
+         const k: f64 = @floatFromInt(i + 1);
+-        const extra = switch (src) {
+-            .drafter => c.hold_ms,
++        const batch = switch (src) {
++            .drafter => c.hold(c.streams),
+             .own => k * c.own_step_ms,
+         };
+-        best = @max(best, tokens / (verifyMs(c.window, 1 + k) + extra));
++        best = @max(best, tokens / ((verifyMs(c.window, n * (1 + k)) + batch) / n));
+     }
+     return best;
+ }
+ 
++/// The better source's chain chances (each draft's chance of landing), for a stream that drafted nothing this round.
++pub fn chances(st: *const State, c: Costs, out: []f64) void {
++    const src: Source = if (value(c, st.seen[1], .own) > value(c, st.seen[0], .drafter)) .own else .drafter;
++    var reach: f64 = 1;
++    for (out, 0..) |*o, i| {
++        reach *= st.seen[@backingInt(src)].rate(@min(i, depth - 1));
++        o.* = reach;
++    }
++}
++
+ /// This round's source: each tried once, then the better by value, the other probed at a doubling interval.
+ pub fn choose(st: *State, c: Costs) Source {
+     const src = pick(st, c);
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 06cc373c1..1158423b4 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -255,7 +255,7 @@ pub const Stream = struct {
+     granted: ?u32 = null,
+     grant_short: bool = false, // the last grant verified fewer drafts than the stream held
+     grant_gain: ?f64 = null, // the drafts its last grant expected to keep (the chances it was priced by)
+-    own_drafts: bool = false, // a drafter beside the target's own head: this stream last drafted with the head
++    own_drafts: bool = false, // a drafter beside the target's own head: each round's choice prices its drafting
+     draft_chances: std.ArrayList(f64) = .empty, // last full head prices, retained through zero-row rounds
+     draft_chances_cut: ?usize = null, // first chance a cut left unknown (null: measured); a chances hook marks it
+     copy_width: ?u32 = null,

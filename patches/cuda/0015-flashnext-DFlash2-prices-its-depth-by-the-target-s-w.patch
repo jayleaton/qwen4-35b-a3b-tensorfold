@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 03:40:10 +0700
+Subject: [PATCH 15/33] flashnext: DFlash2 prices its depth by the target's
+ windows, timed at load
+
+---
+ zig/src/families/flashnext/cuda_dflash.zig    | 31 +++++++++++--
+ .../families/flashnext/cuda_dflash_open.zig   |  8 +++-
+ .../families/flashnext/cuda_dflash_price.zig  | 43 +++++++++++++++++++
+ zig/src/families/flashnext/cuda_launch.zig    |  1 +
+ 4 files changed, 79 insertions(+), 4 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_dflash_price.zig
+
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index 88461dd17..9a6e5772d 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -12,8 +12,8 @@ const dr = lanes.drafter;
+ const Stream = lanes.Stream;
+ pub const Ctx = frame.Ctx;
+ 
+-/// Acceptance by depth before a stream has its own, read off the published pooled greedy AL of 4.66.
+-pub const prior = [_]f64{ 0.86, 0.73, 0.62, 0.53, 0.45, 0.38, 0.32 };
++/// Each draft's chance once those before it held, until a stream has its own: 7 drafts keep 4.64, the AL published.
++pub const prior = [_]f64{ 0.86, 0.84, 0.83, 0.82, 0.81, 0.80, 0.79 };
+ 
+ /// The scratch's buffers: an absorb pass's rows, then a frame's (max_streams blocks).
+ pub const Bufs = struct {
+@@ -99,12 +99,18 @@ pub const Draft = struct {
+     pool: std.ArrayList(*Ctx) = .empty,
+     /// One draft's share of a hold (timed at load over the block's 7 drafts).
+     step_ms: f64 = 1.0,
++    /// The target's verify window by rows (cuda_dflash_price.zig): what the depth rule prices a round by.
++    costs: [8]lanes.config.Cost = undefined,
++    n_costs: usize = 0,
+ 
+-    pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *prompt.Engine, glue: *const Glue, c: Config, dir: []const u8, tap_rows: usize) !*Draft {
++    pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *prompt.Engine, glue: *const Glue, c: Config, dir: []const u8, tap_rows: usize, costs: []const lanes.config.Cost) !*Draft {
+         const d = try gpa.create(Draft);
+         errdefer gpa.destroy(d);
+         const drv = e.driver;
+         d.* = .{ .gpa = gpa, .io = io, .e = e, .glue = glue, .c = c, .w = undefined, .mod = undefined, .fns = undefined, .acts = undefined, .sample_mod = undefined, .sample = undefined, .scratch = undefined, .staged = undefined, .tap_rows = tap_rows };
++        if (costs.len > d.costs.len) return error.BadDraftConfig;
++        @memcpy(d.costs[0..costs.len], costs);
++        d.n_costs = costs.len;
+         d.mod = try cuda.Module.load(drv, cuda.kernels.qwen35_draft);
+         errdefer d.mod.unload();
+         inline for (@typeInfo(frame.Fns).@"struct".field_names) |name| @field(d.fns, name) = try d.mod.function("tf_q35d_" ++ name);
+@@ -230,6 +236,7 @@ pub const Draft = struct {
+             .batched = true,
+             .draft_kv = .{ .bytes = c.ringBytes(), .dtype = .bf16 },
+             .stream_bytes = c.ringBytes(),
++            .window_costs = d.costs[0..d.n_costs],
+         };
+     }
+ 
+@@ -300,3 +307,21 @@ test "a frame's scratch lays out every buffer once, 256-byte aligned, the native
+     try std.testing.expect(b.logits - b.act >= frame.max_streams * 8 * 6144 * 2);
+     try std.testing.expectEqual(layout(c, 4096, 0, null), total);
+ }
++
++test "the facts price a round by the timed windows, and the prior's chain keeps the published AL" {
++    var d: Draft = undefined;
++    d.c = .{ .hidden = 2048, .intermediate = 6144, .layers = 5, .vocab = 248320, .heads = 16, .kv_heads = 2, .head_dim = 128, .block = 8, .mask = 248077, .window = 2048, .group = 16, .rank = 256, .topk = 16, .eps = 1e-6, .theta = 1e7, .taps = @splat(0), .n_taps = 5 };
++    d.step_ms = 0.5;
++    for (d.costs[0..8], 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 30 + @as(f64, @floatFromInt(w)) };
++    d.n_costs = 8;
++    const f = d.facts();
++    try std.testing.expectEqual(@as(usize, 8), f.window_costs.len);
++    try std.testing.expectEqual(@as(u32, 7), f.depth);
++    var al: f64 = 1;
++    var run: f64 = 1;
++    for (f.prior) |p| {
++        run *= p;
++        al += run;
++    }
++    try std.testing.expectApproxEqAbs(@as(f64, 4.64), al, 0.02);
++}
+diff --git a/zig/src/families/flashnext/cuda_dflash_open.zig b/zig/src/families/flashnext/cuda_dflash_open.zig
+index 2c6df49f7..f98d0b9f4 100644
+--- a/zig/src/families/flashnext/cuda_dflash_open.zig
++++ b/zig/src/families/flashnext/cuda_dflash_open.zig
+@@ -63,7 +63,13 @@ pub fn Open(comptime Cuda: type) type {
+             if (own.lanes.count() != 0) return error.TapsAfterStreams;
+             const c = try Config.read(gpa, io, dir, config.target);
+             if (!std.mem.eql(u32, c.tapList(), t.list())) return error.TapsMismatch;
+-            const d = try Draft.init(gpa, io, own.engine, &own.glue, c, dir, t.rows);
++            // the target's verify widths timed before any stream: without them the depth rule chains 3 at most
++            var costs: [8]lanes.config.Cost = undefined;
++            const widths = costs[0..@min(costs.len, c.block)];
++            try @import("cuda_dflash_price.zig").windows(own.engine, @TypeOf(own.tri()), own.tri(), io, widths);
++            const d = try Draft.init(gpa, io, own.engine, &own.glue, c, dir, t.rows, widths);
++            const hold = d.step_ms * @as(f64, @floatFromInt(c.block - 1));
++            std.log.info("flashnext: DFlash2 drafter: a hold {d:.2} ms; the target's window {d:.2} ms at 1 row, {d:.2} at {d}", .{ hold, widths[0].ms, widths[widths.len - 1].ms, widths.len });
+             return .{ .drafter = d.drafter(), .ctx = d, .close = close, .reserve = reserve };
+         }
+     };
+diff --git a/zig/src/families/flashnext/cuda_dflash_price.zig b/zig/src/families/flashnext/cuda_dflash_price.zig
+new file mode 100644
+index 000000000..76c6d0eb1
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_dflash_price.zig
+@@ -0,0 +1,43 @@
++//! A DFlash2 drafter's window prices: the target's pass over each verify width, timed once at load for the depth rule.
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const prompt = @import("cuda_prompt.zig");
++const Cost = lanes.config.Cost;
++
++/// The prompt the timed windows follow, and the passes a width (the quickest stands: the first pay the stalls).
++const lead = 64;
++const runs = 3;
++
++/// A sequence that holds the prompt and every timed window after it.
++pub fn seqRows(widths: usize) usize {
++    return std.mem.alignForward(usize, lead + runs * widths * (widths + 1) / 2, 64);
++}
++
++/// out[w - 1]: the target's pass over w rows, every row's scores kept as a verify keeps them, w = 1 .. out.len.
++pub fn windows(e: *prompt.Engine, comptime Tri: type, tri: Tri, io: std.Io, out: []Cost) !void {
++    var seq = try e.newSeq(seqRows(out.len));
++    defer seq.deinit(e.gpa);
++    var ids: [lead]u32 = undefined;
++    for (&ids, 0..) |*x, i| x.* = @intCast(1000 + 7919 * i % 100_000);
++    try e.forward(Tri, tri, &seq, &ids, .{ .prompt = true });
++    var scores = try cuda.DeviceBuffer.alloc(e.driver, out.len * prompt.vocabulary * 2);
++    defer scores.free();
++    for (out, 1..) |*c, w| {
++        var quickest = std.math.inf(f64);
++        for (0..runs) |_| {
++            try e.stream.synchronize();
++            const t0 = std.Io.Clock.awake.now(io);
++            try e.forward(Tri, tri, &seq, ids[0..w], .{ .logits = .all, .logits_out = scores.ptr, .host_logits = false });
++            try e.stream.synchronize();
++            quickest = @min(quickest, @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6);
++        }
++        c.* = .{ .width = @intCast(w), .ms = quickest };
++    }
++}
++
++test "the timed sequence holds the prompt and every width's passes" {
++    try std.testing.expectEqual(@as(usize, 192), seqRows(8));
++    try std.testing.expect(seqRows(8) >= lead + runs * 36);
++    try std.testing.expectEqual(@as(usize, 0), seqRows(1) % 64);
++}
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index e569f35a5..34b529690 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -462,6 +462,7 @@ test {
+     _ = @import("cuda_dflash_open.zig");
+     _ = @import("cuda_dflash.zig");
+     _ = @import("cuda_dflash_frame.zig");
++    _ = @import("cuda_dflash_price.zig");
+     _ = @import("cuda_lanes_taps.zig");
+     _ = embed;
+     _ = hc;

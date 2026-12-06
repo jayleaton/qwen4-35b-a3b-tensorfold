@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 03:40:10 +0700
+Subject: [PATCH 16/33] flashnext: DFlash2 hold frames replay as CUDA graphs
+
+---
+ zig/src/families/flashnext/cuda_dflash.zig       |  6 ++++++
+ zig/src/families/flashnext/cuda_dflash_frame.zig | 13 ++++++++++++-
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index 9a6e5772d..ac9bdd0c8 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -102,6 +102,9 @@ pub const Draft = struct {
+     /// The target's verify window by rows (cuda_dflash_price.zig): what the depth rule prices a round by.
+     costs: [8]lanes.config.Cost = undefined,
+     n_costs: usize = 0,
++    /// Hold frames replayed as CUDA graphs (TF_FLASHNEXT_WINDOW_GRAPH, as the target's windows).
++    graphs: frame.Graphs = .{},
++    graphed: bool = false,
+ 
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *prompt.Engine, glue: *const Glue, c: Config, dir: []const u8, tap_rows: usize, costs: []const lanes.config.Cost) !*Draft {
+         const d = try gpa.create(Draft);
+@@ -111,6 +114,7 @@ pub const Draft = struct {
+         if (costs.len > d.costs.len) return error.BadDraftConfig;
+         @memcpy(d.costs[0..costs.len], costs);
+         d.n_costs = costs.len;
++        d.graphed = @import("cuda_window_graph.zig").enabled();
+         d.mod = try cuda.Module.load(drv, cuda.kernels.qwen35_draft);
+         errdefer d.mod.unload();
+         inline for (@typeInfo(frame.Fns).@"struct".field_names) |name| @field(d.fns, name) = try d.mod.function("tf_q35d_" ++ name);
+@@ -128,6 +132,7 @@ pub const Draft = struct {
+         _ = layout(c, d.partBytes(), d.scratch.ptr, &d.b);
+         d.staged = try cuda.HostBuffer.alloc(drv, frame.stagedBytes(c.rank));
+         errdefer d.staged.free();
++        errdefer d.graphs.clear(gpa);
+         // the first context, and a hold timed on it (the quickest of several: the first ones pay the driver's stalls)
+         const ctx = try d.create();
+         errdefer d.drop(ctx);
+@@ -166,6 +171,7 @@ pub const Draft = struct {
+         d.streams.deinit(d.gpa);
+         for (d.pool.items) |ctx| d.drop(ctx);
+         d.pool.deinit(d.gpa);
++        d.graphs.clear(d.gpa);
+         d.staged.free();
+         d.scratch.free();
+         d.w.deinit(d.gpa);
+diff --git a/zig/src/families/flashnext/cuda_dflash_frame.zig b/zig/src/families/flashnext/cuda_dflash_frame.zig
+index 3f41b3ecf..af0ca566c 100644
+--- a/zig/src/families/flashnext/cuda_dflash_frame.zig
++++ b/zig/src/families/flashnext/cuda_dflash_frame.zig
+@@ -19,6 +19,10 @@ pub const Segment = extern struct { ring: u64, begin: i64, position: i64 };
+ /// The qwen35_draft kernels (tf_q35d_*) the passes launch.
+ pub const Fns = struct { gather_taps: cuda.Function, dyn_conv_batch: cuda.Function, norm_rope: cuda.Function, norm_rope_batch: cuda.Function, ring_put: cuda.Function, attn_partial: cuda.Function, attn_merge: cuda.Function, mask_rows: cuda.Function };
+ 
++/// A frame's kernels as a CUDA graph by its streams: every other value they take sits in the scratch (staged by hold).
++pub const Key = struct { n: u32, moving: u64 = 0 };
++pub const Graphs = cuda.keyed_graph.Cache(Key, max_streams);
++
+ /// A stream's draft context: its KV ring over positions [begin, end), and the drafts its last hold left.
+ pub const Ctx = struct {
+     ring: cuda.DeviceBuffer,
+@@ -145,7 +149,14 @@ pub fn hold(d: anytype, items: []const dr.Hold, contexts: []const *Ctx) !void {
+     errdefer cuda.completion.drain(s.d, s, "a failed DFlash2 frame did not drain before its pinned staging was reused");
+     try s.d.check(s.d.api.cuMemcpyHtoDAsync_v2(d.b.ids, st.ptr, n * c.block * 4, s.handle), "cuMemcpyHtoDAsync");
+     try s.d.check(s.d.api.cuMemcpyHtoDAsync_v2(d.b.segments, st.ptr + segments_at, n * @sizeOf(Segment), s.handle), "cuMemcpyHtoDAsync");
+-    try frameKernels(d, n);
++    const Frame = struct {
++        d: @TypeOf(d),
++        n: usize,
++        pub fn run(f: @This()) !void {
++            return frameKernels(f.d, f.n);
++        }
++    };
++    if (d.graphed) try d.graphs.run(d.gpa, s, .{ .n = @intCast(n) }, Frame{ .d = d, .n = n }) else try frameKernels(d, n);
+     const rows = n * (c.block - 1);
+     try s.d.check(s.d.api.cuMemcpyDtoHAsync_v2(st.ptr + words_at, d.b.words, rows * lp_words * 4, s.handle), "cuMemcpyDtoHAsync");
+     try s.d.check(s.d.api.cuMemcpyDtoHAsync_v2(st.ptr + hp_at, d.b.hp, rows * c.rank * 2, s.handle), "cuMemcpyDtoHAsync");

@@ -1,13 +1,30 @@
 # Qwen4 35B-A3B on one DGX Spark
 
 TensorFold serving `Qwen/Qwen4-35B-A3B` on one DGX Spark (GB10, 128 GB unified memory): the BF16 checkpoint as
-released, exact against Hugging Face transformers, through Flash Next's CUDA family built for the A3B shape. Work in
-progress: lossy formats (NVFP4, FP8), the MTP and DFlash2 drafters and the n-gram store come next, each as a recipe
-option with its own receipts.
+released, exact against Hugging Face transformers, through Flash Next's CUDA family built for the A3B shape. The
+default profile turns on every exact speed switch (greedy hashes equal with each on and off) and serves the MTP head
+the checkpoint carries; a DFlash2 drafter is an option at one stream; NVFP4 and MXFP8 hyper-connections are lossy
+options, each with its receipts.
+
+## Release build (series 0001-0033)
+
+One GB10, BF16 as released, the default profile (16 streams at 65,536, the exact switches on), speed runs from
+`receipts/release-bf16/` (tok/s; x1 one request at a time, x4 and x16 aggregate). Every row's greedy replies equal
+`--no-drafts`; the gate's 12 token hashes are the ones in `gates/hashes.json`. A pass's roof at x1 is 34.9 tok/s
+(BF16 reads 6.77 GB a token at 236 GB/s, `receipts/roof/`).
+
+| Machine / SKU | Target | code x1 | code2 x1 | chat x1 | chat2 x1 | x4 | x16 | % of roof (x1 code, chat) | Receipt |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1x NVIDIA GB10 | `default` (MTP) | 57.9 | 60.9 | 46.4 | 43.4 | 93.9 | 284.5 | 166%, 133% (MTP accepts several a pass) | [README](receipts/release-bf16/README.md) |
+| 1x NVIDIA GB10 | `default --no-drafts` | 30.3 | 31.3 | 29.9 | 29.9 | - | 199.0 | 87%, 86% | [README](receipts/release-bf16/README.md) |
+| 1x NVIDIA GB10 | `default --parallel 1 --drafter` | 57.3 | 83.7 | 46.9 | 42.4 | - | - | 164%, 134% | [README](receipts/release-bf16/README.md) |
+
+The NVFP4 and MXFP8 numbers below and the receipts-generated tables were measured on the series 0001-0007 build.
 
 ## Results
 
-Generated strictly from verified receipts (`recipe results receipts/gate-bf16/receipt.json receipts/bench-bf16 --write README.md`; `--check` verifies):
+The series 0001-0007 build, before 0008's router change. Generated strictly from verified receipts
+(`recipe results receipts/gate-bf16/receipt.json receipts/bench-bf16 --write README.md`; `--check` verifies):
 
 <!-- recipe:results:start -->
 ### Benchmarks
@@ -80,11 +97,32 @@ kernel time, not the roof.
 
 ```sh
 recipe prepare --recipe . ENGINE_DIR                  # TensorFold at [engine.cuda] rev + patches/cuda, -Dflashnext-shape=a3b
-recipe serve default ENGINE_DIR MODEL_DIR             # 16 streams at a 65,536-token window
+recipe serve default ENGINE_DIR MODEL_DIR             # 16 streams at a 65,536-token window, the exact switches on
 recipe serve long ENGINE_DIR MODEL_DIR                # 4 streams at a 262,144-token window
-recipe gate --tree ENGINE_DIR
+recipe gate --quick --tree ENGINE_DIR                 # greedy and sampled token hashes against gates/hashes.json
 recipe bench default default ENGINE_DIR MODEL_DIR --no-control
 ```
+
+One stream with the DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-DFlash2` `cb9d9b21`, BF16) beside the MTP head: run
+the default profile's serve line with `--parallel 1 --drafter DRAFTER_DIR`; each round goes to whichever drafter
+expects more tokens a millisecond from that stream's recent acceptance. Above one stream
+`--drafter` keeps the MTP head alone.
+
+## Speed switches
+
+| Switch | Default | What | Exact | No-drafts x1 code, alone (8K window) |
+| --- | --- | --- | --- | ---: |
+| (none) | | | | 25.5 tok/s |
+| `TF_FLASHNEXT_DECODE_GRAPH=1` | on | one-GPU decode rounds replay as a CUDA graph | yes | 27.1 |
+| `TF_FLASHNEXT_PDL=1` | on | decode glue and native GEMVs as dependent launches | yes | 26.7 |
+| `TF_FLASHNEXT_HEAD_SCREEN=1` | on | output head: a 2-bit screen picks candidates, rescored exactly | yes | 28.4 |
+| `TF_QMMF_FOLD=1` | on | MXFP8 decode clusters as 2 blocks of 4 K slices (MXFP8 projections only) | yes | 25.8 |
+| `TF_FLASHNEXT_KV_TIER=device` | on | attention caches whole on the device (the default profile fits) | yes | - |
+| `TF_FLASHNEXT_HC_WEIGHTS=mxfp8` | off, arm `hc-mxfp8` | hyper-connection weights as MXFP8 at load | no: KL 0.0084, top-1 98.2% against BF16 | - |
+
+`TF_FLASHNEXT_KV_TIER=auto` (the engine's default) spills attention caches to NVMe when the streams outgrow memory.
+Forced `nvme` is exact at x1 and x16 with ample host memory, but one run under host memory pressure gave a different
+greedy reply, not yet reproduced or explained, so the recipe pins `device`.
 
 ## The patch series
 
@@ -97,8 +135,29 @@ recipe bench default default ENGINE_DIR MODEL_DIR --no-control
 | 0005 | the served window is the shape's `max_position_embeddings` (1,048,576 for A3B) | yes: with 0002 |
 | 0006 | `TF_FLASHNEXT_PLE_IO=direct`: n-gram rows read past the page cache through a block cache (`core.block_cache`) | after its measurements |
 | 0007 | `flashnext-rows`: a checkpoint's teacher-forced rows as raw bf16 scores, for KL between formats | yes: a tool |
+| 0008 | route on bf16-rounded expert logits, as the checkpoint's linear yields (changes greedy replies; new hashes) | yes |
+| 0009-0011 | `TF_FLASHNEXT_KV_TIER`: attention caches in device rings over a host or NVMe tier; `auto` spills only when the streams overflow; the n-gram table stays resident unless the streams need its RAM | after its measurements |
+| 0012-0023 | DFlash2: taps, `--drafter`, depth priced by the target's timed verify windows, CUDA-graph hold and absorb passes, shared-round pricing (`plain_guard`) | after review; 0022 touches shared lane code |
+| 0024-0028 | the per-round choice between the MTP head and DFlash2 (`drafted_pair.zig`), at one stream | after review |
+| 0029 | docs: the DFlash2 receipt (taps, depth, shared rounds, the per-round choice) | with 0012-0028 |
+| 0030 | `TF_FLASHNEXT_PDL`: decode glue and native GEMVs as dependent launches | yes |
+| 0031 | `TF_FLASHNEXT_HC_WEIGHTS=mxfp8`: hyper-connection weights as MXFP8 at load | as an option |
+| 0032 | `TF_FLASHNEXT_HEAD_SCREEN`: a 2-bit screened output head with an exact rescore | yes |
+| 0033 | `TF_QMMF_FOLD`: MXFP8 decode clusters as 2 blocks of 4 K slices | yes |
 
-None is proposed upstream from here; the maintainer decides.
+None is proposed upstream from here; the maintainer decides. Patch 0022 changes shared lane code another family's
+drafter uses; that family's check runs before it goes upstream.
+
+## Credits and licenses
+
+- Model: `Qwen/Qwen4-35B-A3B` (Apache-2.0), weights rev in `recipe.toml`. NVFP4: `RadixArk/Qwen4-35B-A3B-NVFP4`
+  `7d83fac3` (Apache-2.0).
+- DFlash2 drafter: `RadixArk/Qwen4-35B-A3B-DFlash2` `cb9d9b21`; its card states no license, and this recipe does
+  not ship its weights.
+- Engine: TensorFold, upstream `c05d9ff3b` plus `patches/cuda`.
+- Ideas adapted with credit in the patched files: the per-round drafter choice and the pruned draft head after
+  qwengine (Apache-2.0); DFlash2's tap rule was compared against Basalt's (MIT); rad's (MIT) screened head and
+  on-GPU selection were weighed in the DFlash2 receipt and not built.
 
 ## Receipts
 

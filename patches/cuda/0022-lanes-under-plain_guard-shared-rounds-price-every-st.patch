@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:08:20 +0700
+Subject: [PATCH 22/33] lanes: under plain_guard, shared rounds price every
+ stream's whole chain
+
+A granted-depth drafter's shared round used to bound each stream by its last
+grant plus slack, so a zero grant kept a stream plain until a rare probe. Under
+plain_guard the reservation now allocates each stream's full chain by its
+chances against a plain round, and the hold is priced at the rows reserved.
+---
+ .../core/lanes/granted_reservation_test.zig   | 22 ++++++++++---------
+ zig/src/core/lanes/shared_drafts.zig          | 13 +++++++----
+ 2 files changed, 21 insertions(+), 14 deletions(-)
+
+diff --git a/zig/src/core/lanes/granted_reservation_test.zig b/zig/src/core/lanes/granted_reservation_test.zig
+index de68e64cb..fe9a495c8 100644
+--- a/zig/src/core/lanes/granted_reservation_test.zig
++++ b/zig/src/core/lanes/granted_reservation_test.zig
+@@ -148,16 +148,18 @@ test "a probe after a grant of none keeps its hold only while its reservation is
+     }
+ }
+ 
+-test "a historical zero grant consumes one probe tick per round at the configured interval" {
+-    var s: Setup = .{};
+-    try s.init(.{ .plain_guard = true, .hold_ms = 1000 }, 1);
+-    defer s.deinit();
+-    s.e.rule.k.depth_probe_every = 5;
+-    s.history(0, 0, false, null);
+-    try s.chain(0, &.{}, 0.9);
+-    for (1..13) |round| {
+-        const probe: i64 = if (round == 5) 2 else 0;
+-        try t.expectEqualSlices(i64, &.{probe}, try s.budgets());
++test "under plain_guard a zero grant is priced every round: a dear hold keeps none, a free one its chain" {
++    for ([_]?f64{ 1000, null }) |hold_ms| {
++        var s: Setup = .{};
++        try s.init(.{ .plain_guard = true, .hold_ms = hold_ms }, 1);
++        defer s.deinit();
++        s.e.rule.k.depth_probe_every = 5;
++        s.history(0, 0, false, null);
++        try s.chain(0, &.{}, 0.9);
++        for (1..13) |_| {
++            const got = (try s.budgets())[0];
++            if (hold_ms != null) try t.expectEqual(@as(i64, 0), got) else try t.expect(got > 2); // past the old probe's two
++        }
+     }
+ }
+ 
+diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_drafts.zig
+index 2582513ac..e029b29bd 100644
+--- a/zig/src/core/lanes/shared_drafts.zig
++++ b/zig/src/core/lanes/shared_drafts.zig
+@@ -86,7 +86,10 @@ fn costLimits(e: *Engine, plans: []const win.Plan, heads: []const usize, sampled
+     const who = try a.alloc(depth.Who, heads.len);
+     for (heads, who) |i, *w| w.* = win.who(plans[i].stream);
+     const probe: depth.Probe = .{ .ptr = e, .copy = noCopy };
+-    if (e.cfg.granted_depth) {
++    if (e.cfg.granted_depth and e.cfg.plain_guard) {
++        // plain rounds compete: every stream's whole chain is priced against them, a zero grant included
++        for (who, out) |*w, *d| d.* = try e.rule.headDepth(w, @min(@as(i64, e.cfg.most_drafts), @max(0, w.draft_room - 1)), probe);
++    } else if (e.cfg.granted_depth) {
+         for (who, out) |*w, *d| d.* = try e.rule.headDepth(w, null, probe); // each stream's grant plus slack, once
+     } else if (e.cfg.plain_guard) {
+         try e.rule.budgetsFor(who, probe, sampled, out, plans.len);
+@@ -102,9 +105,11 @@ fn payReserved(e: *Engine, who: []depth.Who, probs: []const []const f64, heads:
+     depth.Rule.capPass(out, e.rule.batch_rows);
+     if (e.rule.k.hold_costs.len == 0) return;
+     for (who, heads, out) |*w, i, d| {
+-        const last = w.granted orelse continue;
+-        if (last == 0 or d <= 0) continue;
+-        const kept: u32 = @intCast(@min(@as(i64, last), d)); // a grant prices no row that was not reserved
++        if (d <= 0) continue;
++        // a grant prices no row that was not reserved; under plain_guard, every row reserved now
++        const last = if (e.cfg.plain_guard) @as(u32, @intCast(d)) else w.granted orelse continue;
++        if (last == 0) continue;
++        const kept: u32 = @intCast(@min(@as(i64, last), d));
+         w.granted = kept;
+         var gain: f64 = 0;
+         for (probs[i][0..@min(kept, probs[i].len)]) |chance| gain += chance;

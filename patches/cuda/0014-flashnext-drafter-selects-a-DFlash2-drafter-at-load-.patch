@@ -1,0 +1,1707 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:19:21 +0700
+Subject: [PATCH 14/33] flashnext: --drafter selects a DFlash2 drafter at load
+ beside the MTP head
+
+---
+ zig/src/families/flashnext/cuda_cap_test.zig  |   1 +
+ zig/src/families/flashnext/cuda_dflash.zig    | 302 ++++++++++++++++++
+ .../families/flashnext/cuda_dflash_config.zig | 206 ++++++++++++
+ .../flashnext/cuda_dflash_config_test.zig     |  95 ++++++
+ .../families/flashnext/cuda_dflash_frame.zig  | 234 ++++++++++++++
+ .../families/flashnext/cuda_dflash_open.zig   | 120 +++++++
+ .../flashnext/cuda_dflash_weights.zig         | 158 +++++++++
+ .../families/flashnext/cuda_images_test.zig   |   4 +
+ zig/src/families/flashnext/cuda_lanes.zig     |  62 ++--
+ .../families/flashnext/cuda_lanes_drawn.zig   |  33 ++
+ .../families/flashnext/cuda_lanes_explain.zig |   2 +
+ .../families/flashnext/cuda_lanes_load.zig    |   9 +-
+ .../flashnext/cuda_lanes_restore_test.zig     |   2 +
+ .../families/flashnext/cuda_lanes_snap.zig    |  20 +-
+ .../families/flashnext/cuda_lanes_taps.zig    |  70 ++++
+ zig/src/families/flashnext/cuda_launch.zig    |   5 +
+ zig/src/native/cuda_disk_policy_test.zig      |   2 +
+ zig/src/native/cuda_kept_test.zig             |   1 +
+ zig/src/native/draft_sources_cuda_test.zig    |   1 +
+ zig/src/native/hip_drafter.zig                |   5 +-
+ 20 files changed, 1289 insertions(+), 43 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_dflash.zig
+ create mode 100644 zig/src/families/flashnext/cuda_dflash_config.zig
+ create mode 100644 zig/src/families/flashnext/cuda_dflash_config_test.zig
+ create mode 100644 zig/src/families/flashnext/cuda_dflash_frame.zig
+ create mode 100644 zig/src/families/flashnext/cuda_dflash_open.zig
+ create mode 100644 zig/src/families/flashnext/cuda_dflash_weights.zig
+ create mode 100644 zig/src/families/flashnext/cuda_lanes_drawn.zig
+ create mode 100644 zig/src/families/flashnext/cuda_lanes_taps.zig
+
+diff --git a/zig/src/families/flashnext/cuda_cap_test.zig b/zig/src/families/flashnext/cuda_cap_test.zig
+index a2c4405cd..8243ee3aa 100644
+--- a/zig/src/families/flashnext/cuda_cap_test.zig
++++ b/zig/src/families/flashnext/cuda_cap_test.zig
+@@ -5,6 +5,7 @@ const Cuda = @import("cuda_launch.zig").native.Cuda;
+ test "Flash Next CUDA: no chunk_invariant, so the flag's cap stays off (lane_host_decode_share_test.zig)" {
+     var c: Cuda = undefined; // backend() reads only its head and ranks: no device
+     c.head = null;
++    c.taps = null;
+     c.ranks = null;
+     try std.testing.expect(!c.backend().chunk_invariant); // declare it only after a device token-hash qualification
+ }
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+new file mode 100644
+index 000000000..88461dd17
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -0,0 +1,302 @@
++//! The DFlash2 drafter on Flash Next's CUDA engine behind core/lanes/drafter.zig: a KV ring a stream, chains of 7.
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const prompt = @import("cuda_prompt.zig");
++const Glue = @import("cuda_glue.zig").Glue;
++const Config = @import("cuda_dflash_config.zig").Config;
++const weights = @import("cuda_dflash_weights.zig");
++const frame = @import("cuda_dflash_frame.zig");
++const Projection = @import("cuda_projection.zig").Projection;
++const dr = lanes.drafter;
++const Stream = lanes.Stream;
++pub const Ctx = frame.Ctx;
++
++/// Acceptance by depth before a stream has its own, read off the published pooled greedy AL of 4.66.
++pub const prior = [_]f64{ 0.86, 0.73, 0.62, 0.53, 0.45, 0.38, 0.32 };
++
++/// The scratch's buffers: an absorb pass's rows, then a frame's (max_streams blocks).
++pub const Bufs = struct {
++    taps_in: u64 = 0,
++    th: u64 = 0,
++    thn: u64 = 0,
++    kabs: u64 = 0,
++    kn: u64 = 0,
++    vabs: u64 = 0,
++    xs: u64 = 0, // 32-group sums of a norm's rows (f32)
++    h: u64 = 0,
++    h2: u64 = 0,
++    x: u64 = 0,
++    xin: u64 = 0,
++    dyn: u64 = 0,
++    qraw: u64 = 0,
++    q: u64 = 0,
++    kraw: u64 = 0,
++    kb: u64 = 0,
++    vb: u64 = 0,
++    att: u64 = 0,
++    o: u64 = 0,
++    gate: u64 = 0,
++    up: u64 = 0,
++    act: u64 = 0,
++    logits: u64 = 0,
++    words: u64 = 0,
++    parts: u64 = 0,
++    hp: u64 = 0,
++    ids: u64 = 0,
++    segments: u64 = 0,
++    pm: u64 = 0,
++    pl: u64 = 0,
++    po: u64 = 0,
++    part: u64 = 0, // the native lane's slices at its widest call
++};
++
++/// Each buffer's bytes for config `c` and the native lane's `part` bytes; their sum once laid out from `base`.
++pub fn layout(c: Config, part: usize, base: u64, out: ?*Bufs) usize {
++    const A = frame.absorb_rows;
++    const B = frame.max_streams * c.block;
++    const R = @max(A, B);
++    const q = c.qWidth();
++    const kv = c.kvWidth();
++    const sizes = .{
++        .{ "taps_in", A * c.n_taps * c.hidden * 2 },                        .{ "th", A * c.hidden * 2 },             .{ "thn", A * c.hidden * 2 },                         .{ "kabs", A * kv * 2 },
++        .{ "kn", A * kv * 2 },                                              .{ "vabs", A * kv * 2 },                 .{ "xs", R * (c.hidden / 32) * 4 },                   .{ "h", B * c.hidden * 2 },
++        .{ "h2", B * c.hidden * 2 },                                        .{ "x", B * c.hidden * 2 },              .{ "xin", B * c.hidden * 2 },                         .{ "dyn", B * c.dynamic() * 2 },
++        .{ "qraw", B * q * 2 },                                             .{ "q", B * q * 2 },                     .{ "kraw", B * kv * 2 },                              .{ "kb", B * kv * 2 },
++        .{ "vb", B * kv * 2 },                                              .{ "att", B * q * 2 },                   .{ "o", B * c.hidden * 2 },                           .{ "gate", B * c.intermediate * 2 },
++        .{ "up", B * c.intermediate * 2 },                                  .{ "act", B * c.intermediate * 2 },      .{ "logits", B * c.vocab * 2 },                       .{ "words", B * frame.lp_words * 4 },
++        .{ "parts", cuda.sample.Draws.topkPartsBytes(c.vocab, c.topk, B) }, .{ "hp", B * c.rank * 2 },               .{ "ids", B * 4 },                                    .{ "segments", frame.max_streams * @sizeOf(frame.Segment) },
++        .{ "pm", B * c.heads * c.chunks() * 4 },                            .{ "pl", B * c.heads * c.chunks() * 4 }, .{ "po", B * c.heads * c.chunks() * c.head_dim * 4 }, .{ "part", part },
++    };
++    var total: usize = 0;
++    inline for (sizes) |s| {
++        const at = std.mem.alignForward(usize, total, 256);
++        total = at + s[1];
++        if (out) |b| @field(b, s[0]) = base + at;
++    }
++    return total;
++}
++
++pub const Draft = struct {
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    e: *prompt.Engine,
++    glue: *const Glue,
++    c: Config,
++    w: weights.Weights,
++    mod: cuda.Module,
++    fns: frame.Fns,
++    acts: cuda.act_rows.ActRows,
++    sample_mod: cuda.Module,
++    sample: cuda.sample.Draws,
++    scratch: cuda.DeviceBuffer,
++    b: Bufs = .{},
++    staged: cuda.HostBuffer,
++    /// The target's tap ring rows (cuda_taps.zig): a row at position p in slot p % tap_rows.
++    tap_rows: usize,
++    streams: std.AutoHashMapUnmanaged(*Stream, *Ctx) = .empty,
++    /// Contexts between streams, their rings allocated once (reserve).
++    pool: std.ArrayList(*Ctx) = .empty,
++    /// One draft's share of a hold (timed at load over the block's 7 drafts).
++    step_ms: f64 = 1.0,
++
++    pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *prompt.Engine, glue: *const Glue, c: Config, dir: []const u8, tap_rows: usize) !*Draft {
++        const d = try gpa.create(Draft);
++        errdefer gpa.destroy(d);
++        const drv = e.driver;
++        d.* = .{ .gpa = gpa, .io = io, .e = e, .glue = glue, .c = c, .w = undefined, .mod = undefined, .fns = undefined, .acts = undefined, .sample_mod = undefined, .sample = undefined, .scratch = undefined, .staged = undefined, .tap_rows = tap_rows };
++        d.mod = try cuda.Module.load(drv, cuda.kernels.qwen35_draft);
++        errdefer d.mod.unload();
++        inline for (@typeInfo(frame.Fns).@"struct".field_names) |name| @field(d.fns, name) = try d.mod.function("tf_q35d_" ++ name);
++        d.acts = try cuda.act_rows.ActRows.load(drv);
++        errdefer d.acts.unload();
++        d.sample_mod = try cuda.Module.load(drv, cuda.kernels.sample);
++        errdefer d.sample_mod.unload();
++        d.sample = try cuda.sample.Draws.resolve(d.sample_mod);
++        d.w = try weights.load(gpa, io, drv, dir, c);
++        errdefer d.w.deinit(gpa);
++        const bytes = layout(c, d.partBytes(), 0, null);
++        d.scratch = try cuda.DeviceBuffer.alloc(drv, bytes);
++        errdefer d.scratch.free();
++        try d.scratch.fill8(0, null);
++        _ = layout(c, d.partBytes(), d.scratch.ptr, &d.b);
++        d.staged = try cuda.HostBuffer.alloc(drv, frame.stagedBytes(c.rank));
++        errdefer d.staged.free();
++        // the first context, and a hold timed on it (the quickest of several: the first ones pay the driver's stalls)
++        const ctx = try d.create();
++        errdefer d.drop(ctx);
++        var quickest: f64 = std.math.inf(f64);
++        for (0..8) |_| {
++            ctx.end = 1;
++            ctx.begin = 0;
++            const t0 = std.Io.Clock.awake.now(io);
++            try frame.hold(d, &.{.{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(c.block - 1) }}, &.{ctx});
++            quickest = @min(quickest, @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6);
++        }
++        d.step_ms = quickest / @as(f64, @floatFromInt(c.block - 1));
++        ctx.* = .{ .ring = ctx.ring };
++        try d.pool.append(gpa, ctx);
++        return d;
++    }
++
++    /// The native lane's slices at the widest call any projection or the target's head makes here.
++    fn partBytes(d: *Draft) usize {
++        var all: [2 + 9 * 8]Projection = undefined;
++        const lane = &d.e.batch_k.native_lane;
++        var most: usize = 0;
++        for (d.w.each(&all)) |p| for (1..frame.absorb_rows + 1) |m| {
++            most = @max(most, lane.partBytes(m, p.native.?));
++        };
++        if (d.e.head_q.native) |h| for (1..frame.max_streams * (d.c.block - 1) + 1) |m| {
++            most = @max(most, lane.partBytes(m, h));
++        };
++        return most;
++    }
++
++    pub fn deinit(d: *Draft) void {
++        cuda.completion.drain(d.e.driver, d.stream(), "the DFlash2 drafter's work did not drain before release");
++        var it = d.streams.valueIterator();
++        while (it.next()) |ctx| d.drop(ctx.*);
++        d.streams.deinit(d.gpa);
++        for (d.pool.items) |ctx| d.drop(ctx);
++        d.pool.deinit(d.gpa);
++        d.staged.free();
++        d.scratch.free();
++        d.w.deinit(d.gpa);
++        d.sample_mod.unload();
++        d.acts.unload();
++        d.mod.unload();
++        d.gpa.destroy(d);
++    }
++
++    pub fn stream(d: *const Draft) cuda.Stream {
++        return d.e.stream.*;
++    }
++
++    fn drop(d: *Draft, ctx: *Ctx) void {
++        ctx.ring.free();
++        d.gpa.destroy(ctx);
++    }
++
++    /// A new context, its ring zeroed and touched once by an absorb so no request pays the driver's first stall.
++    fn create(d: *Draft) !*Ctx {
++        const ctx = try d.gpa.create(Ctx);
++        errdefer d.gpa.destroy(ctx);
++        ctx.* = .{ .ring = try cuda.DeviceBuffer.alloc(d.e.driver, d.c.ringBytes()) };
++        errdefer ctx.ring.free();
++        try ctx.ring.fill8(0, d.stream().handle);
++        // any tap rows do: the zeroed staging read as a ring of one row
++        try frame.absorb(d, ctx, d.b.taps_in, 0, 1);
++        ctx.* = .{ .ring = ctx.ring };
++        return ctx;
++    }
++
++    /// `n` contexts ready in the pool, for the streams the server admits.
++    pub fn reserve(d: *Draft, n: usize) !void {
++        try d.pool.ensureTotalCapacity(d.gpa, n);
++        while (d.pool.items.len + d.streams.count() < n) d.pool.appendAssumeCapacity(try d.create());
++    }
++
++    pub fn ringK(d: *const Draft, ctx: *const Ctx, layer: usize) u64 {
++        return ctx.ring.ptr + layer * 2 * d.c.ringRows() * d.c.kvWidth() * 2;
++    }
++
++    pub fn ringV(d: *const Draft, ctx: *const Ctx, layer: usize) u64 {
++        return d.ringK(ctx, layer) + d.c.ringRows() * d.c.kvWidth() * 2;
++    }
++
++    // the Drafter contract
++    const drafter_vtable: dr.Drafter.VTable = .{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn };
++    pub fn drafter(d: *Draft) dr.Drafter {
++        return .{ .kind = "DFlash2", .ptr = d, .vtable = &drafter_vtable };
++    }
++
++    fn cast(p: *anyopaque) *Draft {
++        return @ptrCast(@alignCast(p));
++    }
++
++    fn tapsFn(p: *anyopaque) []const u32 {
++        return cast(p).c.tapList();
++    }
++
++    pub fn facts(d: *const Draft) dr.Facts {
++        const c = d.c;
++        return .{
++            .fixed_block = true,
++            .depth = @intCast(c.block - 1),
++            .step_ms = d.step_ms,
++            .prior = &prior,
++            .plain_guard = true,
++            .batched = true,
++            .draft_kv = .{ .bytes = c.ringBytes(), .dtype = .bf16 },
++            .stream_bytes = c.ringBytes(),
++        };
++    }
++
++    fn factsFn(p: *anyopaque) dr.Facts {
++        return cast(p).facts();
++    }
++
++    fn openFn(p: *anyopaque, s: *Stream) anyerror!void {
++        const d = cast(p);
++        if (d.streams.contains(s)) return error.StreamOpen;
++        try d.streams.ensureUnusedCapacity(d.gpa, 1);
++        const ctx = d.pool.pop() orelse try d.create();
++        ctx.* = .{ .ring = ctx.ring };
++        d.streams.putAssumeCapacity(s, ctx);
++    }
++
++    /// Each stream's kept rows from the target's tap ring (Features.offset: the first row's position).
++    fn absorbFn(p: *anyopaque, items: []const dr.Absorb) anyerror!void {
++        const d = cast(p);
++        for (items) |it| {
++            const ctx = d.streams.get(it.stream) orelse return error.UnknownStream;
++            const f = it.features;
++            if (f.space != .device or f.dtype != .bf16 or f.offset != it.start) return error.UnsupportedFeatures;
++            if (it.rows != null) return error.TreesNotBuilt; // chains only: the kept rows are a window's first ones
++            if (f.rows == 0) continue;
++            try frame.absorb(d, ctx, f.buffer, it.start, f.rows);
++        }
++    }
++
++    /// A shared round's holds in frames of up to max_streams streams; a failed frame leaves no stream drafts.
++    fn holdFn(p: *anyopaque, items: []const dr.Hold) anyerror!void {
++        const d = cast(p);
++        var contexts: [frame.max_streams]*Ctx = undefined;
++        var at: usize = 0;
++        errdefer for (items) |it| if (d.streams.get(it.stream)) |ctx| {
++            ctx.held_n = 0;
++        };
++        while (at < items.len) {
++            const n = @min(frame.max_streams, items.len - at);
++            for (items[at..][0..n], contexts[0..n]) |it, *ctx| ctx.* = d.streams.get(it.stream) orelse return error.UnknownStream;
++            try frame.hold(d, items[at..][0..n], contexts[0..n]);
++            at += n;
++        }
++    }
++
++    fn heldFn(p: *anyopaque, streams: []const *Stream, out: []const []u32) anyerror!void {
++        const d = cast(p);
++        for (streams, out) |s, o| {
++            const ctx = d.streams.get(s) orelse return error.UnknownStream;
++            if (o.len > ctx.held_n) return error.TooFewDrafts;
++            @memcpy(o, ctx.held[0..o.len]);
++        }
++    }
++
++    fn releaseFn(p: *anyopaque, s: *Stream) void {
++        const d = cast(p);
++        if (d.streams.fetchRemove(s)) |kv| d.pool.append(d.gpa, kv.value) catch d.drop(kv.value);
++    }
++};
++
++test "a frame's scratch lays out every buffer once, 256-byte aligned, the native lane's slices last" {
++    const c: Config = .{ .hidden = 2048, .intermediate = 6144, .layers = 5, .vocab = 248320, .heads = 16, .kv_heads = 2, .head_dim = 128, .block = 8, .mask = 248077, .window = 2048, .group = 16, .rank = 256, .topk = 16, .eps = 1e-6, .theta = 1e7, .taps = @splat(0), .n_taps = 5 };
++    var b: Bufs = .{};
++    const total = layout(c, 4096, 1 << 20, &b);
++    try std.testing.expectEqual(@as(u64, 1 << 20), b.taps_in);
++    try std.testing.expect(b.part + 4096 == (1 << 20) + total);
++    inline for (@typeInfo(Bufs).@"struct".field_names) |name| try std.testing.expect(@field(b, name) % 256 == 0);
++    try std.testing.expect(b.logits - b.act >= frame.max_streams * 8 * 6144 * 2);
++    try std.testing.expectEqual(layout(c, 4096, 0, null), total);
++}
+diff --git a/zig/src/families/flashnext/cuda_dflash_config.zig b/zig/src/families/flashnext/cuda_dflash_config.zig
+new file mode 100644
+index 000000000..af32fe310
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_dflash_config.zig
+@@ -0,0 +1,206 @@
++//! A DFlash2 drafter's config.json for Flash Next: the widths its kernels take, everything else refused by name.
++const std = @import("std");
++const wt = @import("cuda_prompt_wt.zig");
++
++/// The target's widths a drafter must match: its hidden size, layers (taps below them) and vocabulary.
++pub const Target = struct { hidden: usize, layers: usize, vocab: usize };
++
++/// The loaded shape's widths.
++pub const target: Target = .{ .hidden = wt.dims, .layers = wt.layers_n, .vocab = wt.vocab };
++
++/// The selector's top-k at most: a row's logprob words hold this many candidates (core draft_tree.lp_top).
++const lp_top = 20;
++
++pub const Config = struct {
++    hidden: usize,
++    intermediate: usize,
++    layers: usize,
++    vocab: usize,
++    heads: usize,
++    kv_heads: usize,
++    head_dim: usize,
++    block: usize,
++    mask: u32,
++    window: usize,
++    group: usize,
++    rank: usize,
++    topk: usize,
++    eps: f32,
++    theta: f32,
++    taps: [8]u32,
++    n_taps: usize,
++    /// The block's rows attend to those up to their own (is_causal), else the whole block.
++    causal: bool = false,
++
++    pub fn qWidth(c: Config) usize {
++        return c.heads * c.head_dim;
++    }
++    pub fn kvWidth(c: Config) usize {
++        return c.kv_heads * c.head_dim;
++    }
++    /// The dynamic convolutions' coefficients a row: two branches, two lags, a coefficient a channel group.
++    pub fn dynamic(c: Config) usize {
++        return 4 * (c.hidden / c.group);
++    }
++    /// The draft KV ring's rows: the window and a block more.
++    pub fn ringRows(c: Config) usize {
++        return c.window + 16;
++    }
++    /// A stream's draft KV ring: every layer's keys and values, BF16.
++    pub fn ringBytes(c: Config) usize {
++        return c.layers * 2 * c.ringRows() * c.kvWidth() * 2;
++    }
++    /// Attention's 256-key chunks a row spans: its window and the block.
++    pub fn chunks(c: Config) usize {
++        return (c.ringRows() + 255) / 256;
++    }
++    pub fn tapList(c: *const Config) []const u32 {
++        return c.taps[0..c.n_taps];
++    }
++
++    pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, t: Target) !Config {
++        const bytes = try readBytes(gpa, io, dir);
++        defer gpa.free(bytes);
++        return parse(gpa, bytes, t);
++    }
++
++    pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, t: Target) !Config {
++        const doc = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return error.BadDraftConfig;
++        defer doc.deinit();
++        if (doc.value != .object) return error.BadDraftConfig;
++        const o = doc.value.object;
++        const d = o.get("dflash_config") orelse return error.NotDFlash2Drafter;
++        if (d != .object) return error.BadDraftConfig;
++        var c: Config = .{
++            .hidden = try int(o, "hidden_size"),
++            .intermediate = try int(o, "intermediate_size"),
++            .layers = try int(o, "num_hidden_layers"),
++            .vocab = try int(o, "vocab_size"),
++            .heads = try int(o, "num_attention_heads"),
++            .kv_heads = try int(o, "num_key_value_heads"),
++            .head_dim = try int(o, "head_dim"),
++            .block = try int(d.object, "block_size"),
++            .mask = @intCast(try whole(d.object, "mask_token_id")),
++            .window = try int(o, "sliding_window"),
++            .group = try int(d.object, "conv_group_size"),
++            .rank = try int(d.object, "selector_rank"),
++            .topk = try int(d.object, "selector_top_k"),
++            .eps = @floatCast(try num(o, "rms_norm_eps")),
++            .theta = @floatCast(try plainRope(o)),
++            .taps = @splat(0),
++            .n_taps = 0,
++        };
++        if (o.get("is_causal")) |v| c.causal = if (v == .bool) v.bool else return error.BadDraftConfig;
++        try slidingLayers(o, c.layers);
++        try plainHead(o, d.object);
++        const taps = d.object.get("target_layer_ids") orelse return error.BadDraftConfig;
++        if (taps != .array or taps.array.items.len == 0 or taps.array.items.len > c.taps.len) return error.BadDraftConfig;
++        for (taps.array.items, 0..) |v, i| {
++            if (v != .integer or v.integer < 0) return error.BadDraftConfig;
++            if (v.integer >= t.layers) return error.UnsupportedDraftConfig;
++            c.taps[i] = @intCast(v.integer);
++            // ascending, each once: a pass taps its layers in order, one ring slot a layer
++            if (i > 0 and c.taps[i] <= c.taps[i - 1]) return error.UnsupportedDraftConfig;
++        }
++        c.n_taps = taps.array.items.len;
++        // what the kernels fix: the head width, two-lag convolutions, the block of 8, the selector within a row's words
++        if (c.head_dim != 128 or try int(d.object, "conv_kernel_size") != 2 or c.block != 8 or c.topk > lp_top or c.mask >= c.vocab) return error.UnsupportedDraftConfig;
++        if (c.hidden != t.hidden or c.vocab != t.vocab or c.hidden % 256 != 0 or c.hidden % c.group != 0 or c.heads % c.kv_heads != 0 or c.layers > 8) return error.UnsupportedDraftConfig;
++        if (c.intermediate % 64 != 0 or c.rank % 64 != 0 or c.dynamic() % 64 != 0) return error.UnsupportedDraftConfig;
++        if (c.window < 16 or c.window > 1 << 16) return error.UnsupportedDraftConfig;
++        return c;
++    }
++};
++
++fn readBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![]u8 {
++    const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
++    defer gpa.free(path);
++    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
++}
++
++/// Whether `dir`'s config.json declares a DFlash2 drafter (a top-level dflash_config); unreadable: not one.
++pub fn declared(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
++    const bytes = readBytes(gpa, io, dir) catch return false;
++    defer gpa.free(bytes);
++    const doc = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return false;
++    defer doc.deinit();
++    return doc.value == .object and doc.value.object.get("dflash_config") != null;
++}
++
++/// Every layer runs over the sliding ring; no declaration may select full attention.
++fn slidingLayers(o: std.json.ObjectMap, layers: usize) !void {
++    const enabled = o.get("use_sliding_window") orelse return error.BadDraftConfig;
++    if (enabled != .bool) return error.BadDraftConfig;
++    if (!enabled.bool) return error.UnsupportedDraftConfig;
++    const types = o.get("layer_types") orelse return error.BadDraftConfig;
++    if (types != .array or types.array.items.len != layers) return error.BadDraftConfig;
++    for (types.array.items) |kind| {
++        if (kind != .string) return error.BadDraftConfig;
++        if (!std.mem.eql(u8, kind.string, "sliding_attention")) return error.UnsupportedDraftConfig;
++    }
++}
++
++/// rope_parameters' theta when it and any rope_scaling object are plain: default type, no FoPE, the whole head rotated.
++fn plainRope(o: std.json.ObjectMap) !f64 {
++    const rope = o.get("rope_parameters") orelse return error.BadDraftConfig;
++    if (rope != .object) return error.BadDraftConfig;
++    const theta = try plainRopeObject(rope.object);
++    if (o.get("rope_scaling")) |v| switch (v) {
++        .null => {},
++        .object => |s| if (try plainRopeObject(s) != theta) return error.UnsupportedDraftConfig,
++        else => return error.UnsupportedDraftConfig,
++    };
++    if (o.get("partial_rotary_factor")) |v| if (try factor(v) != 1) return error.UnsupportedDraftConfig;
++    return theta;
++}
++
++fn plainRopeObject(r: std.json.ObjectMap) !f64 {
++    for ([_][]const u8{ "rope_type", "type" }) |key| if (r.get(key)) |v| {
++        if (v != .string or !std.mem.eql(u8, v.string, "default")) return error.UnsupportedDraftConfig;
++    };
++    if (r.get("use_fope")) |v| if (v != .bool or v.bool) return error.UnsupportedDraftConfig;
++    if (r.get("partial_rotary_factor")) |v| if (try factor(v) != 1) return error.UnsupportedDraftConfig;
++    return num(r, "rope_theta");
++}
++
++fn factor(v: std.json.Value) !f64 {
++    return switch (v) {
++        .integer => |i| @floatFromInt(i),
++        .float => |f| f,
++        else => error.BadDraftConfig,
++    };
++}
++
++/// The drafter reads the target's embedding and head as they are: no own embedding, projector, softcap or scales.
++fn plainHead(o: std.json.ObjectMap, d: std.json.ObjectMap) !void {
++    if (o.get("has_embed_tokens")) |v| if (v != .bool or v.bool) return error.UnsupportedDraftConfig;
++    if (o.get("use_gemma_norm")) |v| if (v != .bool or v.bool) return error.UnsupportedDraftConfig;
++    const mode = d.get("attention_mode") orelse return error.BadDraftConfig;
++    if (mode != .string or !std.mem.eql(u8, mode.string, "gqa")) return error.UnsupportedDraftConfig;
++    for ([_][]const u8{ "projector_type", "final_logit_softcapping", "attention_value_scale" }) |key| if (d.get(key)) |v| {
++        if (v != .null) return error.UnsupportedDraftConfig;
++    };
++    for ([_]std.json.ObjectMap{ o, d }) |m| if (m.get("attention_sink_bias")) |v| if (v != .bool or v.bool) return error.UnsupportedDraftConfig;
++    if (d.get("output_multiplier")) |v| if (try factor(v) != 1) return error.UnsupportedDraftConfig;
++}
++
++/// A size, count or divisor: positive, so a zero reaches no remainder or empty allocation.
++fn int(o: std.json.ObjectMap, key: []const u8) !usize {
++    const v = try whole(o, key);
++    if (v == 0) return error.BadDraftConfig;
++    return v;
++}
++
++fn whole(o: std.json.ObjectMap, key: []const u8) !usize {
++    const v = o.get(key) orelse return error.BadDraftConfig;
++    if (v != .integer or v.integer < 0) return error.BadDraftConfig;
++    return @intCast(v.integer);
++}
++
++fn num(o: std.json.ObjectMap, key: []const u8) !f64 {
++    return factor(o.get(key) orelse return error.BadDraftConfig) catch error.BadDraftConfig;
++}
++
++test {
++    _ = @import("cuda_dflash_config_test.zig");
++}
+diff --git a/zig/src/families/flashnext/cuda_dflash_config_test.zig b/zig/src/families/flashnext/cuda_dflash_config_test.zig
+new file mode 100644
+index 000000000..16a91c28e
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_dflash_config_test.zig
+@@ -0,0 +1,95 @@
++//! The published Qwen4-35B-A3B DFlash2 config read as the drafter's widths, and each declaration it must refuse.
++const std = @import("std");
++const config = @import("cuda_dflash_config.zig");
++const Config = config.Config;
++
++const a3b: config.Target = .{ .hidden = 2048, .layers = 40, .vocab = 248320 };
++
++/// RadixArk/Qwen4-35B-A3B-Dflash2's config.json (cb9d9b21) as published.
++pub const published =
++    \\{"hidden_size": 2048, "vocab_size": 248320, "draft_vocab_size": 248320, "max_position_embeddings": 1048576,
++    \\ "initializer_range": 0.02, "num_hidden_layers": 5, "model_type": "qwen3", "tie_word_embeddings": false,
++    \\ "intermediate_size": 6144, "hidden_act": "silu", "rms_norm_eps": 1e-06, "use_gemma_norm": false,
++    \\ "num_attention_heads": 16, "attention_bias": false, "attention_dropout": 0.0, "is_causal": true,
++    \\ "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"],
++    \\ "sliding_window": 2048, "use_sliding_window": true, "max_window_layers": 5, "rope_theta": 10000000,
++    \\ "partial_rotary_factor": 1.0,
++    \\ "rope_scaling": {"rope_theta": 10000000, "partial_rotary_factor": 1.0, "rope_type": "default", "use_fope": false},
++    \\ "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 1.0, "rope_type": "default", "use_fope": false},
++    \\ "rope_is_neox_style": true, "is_neox_style": true, "attention_sink_bias": false, "pad_token_id": null,
++    \\ "bos_token_id": null, "eos_token_id": null, "num_key_value_heads": 2, "head_dim": 128, "block_size": 8,
++    \\ "num_target_layers": null, "has_embed_tokens": false,
++    \\ "dflash_config": {"block_size": 8, "target_layer_ids": [19, 23, 27, 31, 35], "num_target_layers": null,
++    \\  "mask_token_id": 248077, "mask_token": "<|MASK|>", "attention_mode": "gqa", "conv_kernel_size": 2,
++    \\  "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16, "output_multiplier": 1.0,
++    \\  "final_logit_softcapping": null, "projector_type": null, "attention_sink_bias": false, "attention_value_scale": null},
++    \\ "architectures": ["DFlash2DraftModel"], "torch_dtype": "bfloat16", "dtype": "bfloat16"}
++;
++
++test "the published Qwen4-35B-A3B DFlash2 config: 5 sliding layers, block 8, taps 19..35, a 10 MiB BF16 ring" {
++    const c = try Config.parse(std.testing.allocator, published, a3b);
++    try std.testing.expectEqual(@as(usize, 2048), c.hidden);
++    try std.testing.expectEqual(@as(usize, 6144), c.intermediate);
++    try std.testing.expectEqual(@as(usize, 5), c.layers);
++    try std.testing.expectEqual(@as(usize, 16), c.heads);
++    try std.testing.expectEqual(@as(usize, 2), c.kv_heads);
++    try std.testing.expectEqual(@as(usize, 8), c.block);
++    try std.testing.expectEqual(@as(u32, 248077), c.mask);
++    try std.testing.expectEqual(@as(usize, 2048), c.window);
++    try std.testing.expectEqual(@as(usize, 256), c.rank);
++    try std.testing.expectEqual(@as(usize, 16), c.topk);
++    try std.testing.expectEqual(@as(usize, 512), c.dynamic());
++    try std.testing.expectEqual(@as(f32, 1e7), c.theta);
++    try std.testing.expect(c.causal);
++    try std.testing.expectEqualSlices(u32, &.{ 19, 23, 27, 31, 35 }, c.tapList());
++    try std.testing.expectEqual(@as(usize, 5 * 2 * 2064 * 256 * 2), c.ringBytes());
++}
++
++fn refused(want: anyerror, from: []const u8, to: []const u8) !void {
++    const gpa = std.testing.allocator;
++    const bad = try std.mem.replaceOwned(u8, gpa, published, from, to);
++    defer gpa.free(bad);
++    try std.testing.expect(!std.mem.eql(u8, bad, published));
++    try std.testing.expectError(want, Config.parse(gpa, bad, a3b));
++}
++
++test "a DFlash2 config the Flash Next kernels cannot run is refused before any weight loads" {
++    const no = error.UnsupportedDraftConfig;
++    try refused(no, "\"rope_type\": \"default\", \"use_fope\": false},\n \"rope_parameters\"", "\"rope_type\": \"yarn\", \"use_fope\": false},\n \"rope_parameters\"");
++    try refused(no, "\"use_fope\": false},\n \"rope_is", "\"use_fope\": true},\n \"rope_is");
++    try refused(no, "\"rope_scaling\": {\"rope_theta\": 10000000", "\"rope_scaling\": {\"rope_theta\": 1000000");
++    try refused(no, "\"partial_rotary_factor\": 1.0,\n \"rope_scaling\"", "\"partial_rotary_factor\": 0.5,\n \"rope_scaling\"");
++    try refused(no, "\"has_embed_tokens\": false", "\"has_embed_tokens\": true");
++    try refused(no, "\"attention_mode\": \"gqa\"", "\"attention_mode\": \"mla\"");
++    try refused(no, "\"projector_type\": null", "\"projector_type\": \"mlp\"");
++    try refused(no, "\"final_logit_softcapping\": null", "\"final_logit_softcapping\": 30.0");
++    try refused(no, "\"output_multiplier\": 1.0", "\"output_multiplier\": 2.0");
++    try refused(no, "[19, 23, 27, 31, 35]", "[19, 23, 27, 31, 40]");
++    try refused(no, "[19, 23, 27, 31, 35]", "[19, 27, 23, 31, 35]");
++    try refused(no, "\"block_size\": 8, \"target", "\"block_size\": 16, \"target");
++    try refused(no, "\"head_dim\": 128", "\"head_dim\": 64");
++    try refused(no, "\"conv_kernel_size\": 2", "\"conv_kernel_size\": 3");
++    try refused(no, "\"selector_top_k\": 16", "\"selector_top_k\": 32");
++    try refused(no, "\"hidden_size\": 2048", "\"hidden_size\": 2560");
++    try refused(no, "\"use_sliding_window\": true", "\"use_sliding_window\": false");
++    try refused(no, "\"sliding_attention\"]", "\"full_attention\"]");
++    try refused(error.BadDraftConfig, "\"conv_group_size\": 16", "\"conv_group_size\": 0");
++    try refused(error.BadDraftConfig, "\"num_key_value_heads\": 2", "\"num_key_value_heads\": -2");
++    try refused(error.NotDFlash2Drafter, "\"dflash_config\"", "\"other_config\"");
++}
++
++test "a drafter directory is DFlash2's by its config's dflash_config; the target's own config or none is not" {
++    const a = std.testing.allocator;
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    try std.testing.expect(!config.declared(a, io, root));
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen4_moe\",\"text_config\":{}}" });
++    try std.testing.expect(!config.declared(a, io, root));
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = published });
++    try std.testing.expect(config.declared(a, io, root));
++    const c = try Config.read(a, io, root, a3b);
++    try std.testing.expectEqual(@as(usize, 5), c.n_taps);
++}
+diff --git a/zig/src/families/flashnext/cuda_dflash_frame.zig b/zig/src/families/flashnext/cuda_dflash_frame.zig
+new file mode 100644
+index 000000000..3f41b3ecf
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_dflash_frame.zig
+@@ -0,0 +1,234 @@
++//! DFlash2's passes on Flash Next: tapped rows absorbed into a stream's draft KV ring, a hold's block of 8 a stream.
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const tiles = @import("cuda_tiles.zig");
++const Projection = @import("cuda_projection.zig").Projection;
++const dr = lanes.drafter;
++
++/// Streams one hold frame takes (a shared round's more run in turns).
++pub const max_streams = 8;
++/// Tapped rows one absorb pass takes.
++pub const absorb_rows = 256;
++/// A row's top-k words as cuda.sample's topkRows writes them (core draft_tree's layout).
++pub const lp_words = 43;
++
++/// qwen35_draft_frame.cuh's DraftSegment: a stream's draft KV ring, its context's first position and its block's.
++pub const Segment = extern struct { ring: u64, begin: i64, position: i64 };
++
++/// The qwen35_draft kernels (tf_q35d_*) the passes launch.
++pub const Fns = struct { gather_taps: cuda.Function, dyn_conv_batch: cuda.Function, norm_rope: cuda.Function, norm_rope_batch: cuda.Function, ring_put: cuda.Function, attn_partial: cuda.Function, attn_merge: cuda.Function, mask_rows: cuda.Function };
++
++/// A stream's draft context: its KV ring over positions [begin, end), and the drafts its last hold left.
++pub const Ctx = struct {
++    ring: cuda.DeviceBuffer,
++    begin: u64 = 0,
++    end: u64 = 0,
++    held: [8]u32 = @splat(0),
++    held_n: usize = 0,
++};
++
++/// The pinned staging: a frame's ids and segments up, its words and selector rows down.
++pub const segments_at = max_streams * 8 * 4;
++pub const words_at = segments_at + max_streams * @sizeOf(Segment);
++pub const hp_at = words_at + max_streams * 7 * lp_words * 4;
++pub fn stagedBytes(rank: usize) usize {
++    return hp_at + max_streams * 7 * rank * 2;
++}
++
++fn cint(v: usize) c_int {
++    return @intCast(v);
++}
++
++fn run(d: anytype, f: cuda.Function, grid: [3]usize, block: usize, args: anytype) !void {
++    var a: cuda.Args = .{};
++    inline for (args) |v| a.add(v);
++    const g: cuda.launch.Dim3 = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) };
++    try cuda.launch.launch(f, .{ .grid = g, .block = .{ .x = @intCast(block) } }, d.stream(), &a);
++}
++
++/// y [rows, n] = x [rows, k] through a BF16 projection on the target's native lane, fp32 sums.
++pub fn proj(d: anytype, w: Projection, x: u64, y: u64, rows: usize) !void {
++    try d.e.batch_k.nativeMatmul(d.stream(), x, w.k, rows, w.native.?, y, d.b.part, .bf16);
++}
++
++/// out = bf16(rms(x) * w) over the hidden width, and xs its 32-group sums (an affine head reads them).
++pub fn norm(d: anytype, x: u64, w: u64, out: u64, rows: usize) !void {
++    try d.glue.norms.rmsSums(d.stream(), x, d.c.hidden, w, out, d.b.xs, rows, d.c.hidden, 32, d.c.eps);
++}
++
++fn conv(d: anytype, x: u64, base: u64, res: u64, out: u64, rows: usize, branch: usize) !void {
++    const c = d.c;
++    try run(d, d.fns.dyn_conv_batch, .{ rows, (c.hidden + 255) / 256, 1 }, 256, .{ x, d.b.dyn, base, res, out, cint(c.hidden), cint(c.group), cint(branch), cint(c.block) });
++}
++
++fn rope(d: anytype, x: u64, w: u64, out: u64, rows: usize, heads: usize) !void {
++    try run(d, d.fns.norm_rope_batch, .{ rows * heads, 1, 1 }, 32, .{ x, w, out, cint(heads), cint(heads * d.c.head_dim), d.b.segments, cint(d.c.block), d.c.eps, d.c.theta });
++}
++
++/// The block's rows over their streams' rings and the block: rows up to their own when the drafter is causal.
++fn attention(d: anytype, rows: usize, layer: usize) !void {
++    const c = d.c;
++    const b = d.b;
++    try run(d, d.fns.attn_partial, .{ rows, c.heads, c.chunks() }, 128, .{ b.q, b.kb, b.vb, b.segments, cint(c.block), cint(c.heads), cint(c.kv_heads), cint(c.ringRows()), cint(c.window), cint(layer), cint(c.chunks()), cint(@intFromBool(c.causal)), b.pm, b.pl, b.po });
++    try run(d, d.fns.attn_merge, .{ rows, c.heads, 1 }, 32, .{ b.pm, b.pl, b.po, cint(c.heads), cint(c.chunks()), b.att });
++}
++
++/// Rows [start, start + n) the context takes from an absorb: its window's newest at most, a gap starting it over.
++pub fn open(c: anytype, tap_rows: usize, ctx: *Ctx, start_: u64, n_: usize) struct { start: u64, n: usize } {
++    var start = start_;
++    var n = n_;
++    if (start < ctx.end) ctx.end = start;
++    if (start > ctx.end) ctx.begin = start; // a gap (a prompt restored from a cache): the context starts here
++    const keep = @min(c.window, tap_rows - @import("cuda_mtp.zig").max_rows);
++    if (n > keep) {
++        start += n - keep;
++        n = keep;
++        ctx.begin = start;
++    }
++    ctx.end = start;
++    return .{ .start = start, .n = n };
++}
++
++/// The context's window after its rows landed.
++pub fn close(c: anytype, ctx: *Ctx) void {
++    if (ctx.end > c.window and ctx.begin < ctx.end - c.window) ctx.begin = ctx.end - c.window;
++}
++
++/// Tapped rows [start, start + n) of `ring` (slot position % the ring's rows) into the context's keys and values.
++pub fn absorb(d: anytype, ctx: *Ctx, ring: u64, start_: u64, n_: usize) !void {
++    const span = open(d.c, d.tap_rows, ctx, start_, n_);
++    var start = span.start;
++    var n = span.n;
++    while (n > 0) {
++        const rows = @min(n, absorb_rows);
++        try absorbPass(d, ctx, ring, start, rows);
++        start += rows;
++        n -= rows;
++        ctx.end = start;
++    }
++    close(d.c, ctx);
++}
++
++fn absorbPass(d: anytype, ctx: *Ctx, ring: u64, start: u64, rows: usize) !void {
++    const c = d.c;
++    const b = d.b;
++    const pos: c_longlong = @intCast(start);
++    try run(d, d.fns.gather_taps, .{ rows, 1, 1 }, 256, .{ ring, cint(d.tap_rows), pos, cint(c.n_taps * c.hidden), b.taps_in });
++    try proj(d, d.w.fc, b.taps_in, b.th, rows);
++    try norm(d, b.th, d.w.hidden_norm, b.thn, rows);
++    for (d.w.layers, 0..) |l, i| {
++        try proj(d, l.k, b.thn, b.kabs, rows);
++        try run(d, d.fns.norm_rope, .{ rows * c.kv_heads, 1, 1 }, 32, .{ b.kabs, l.k_norm, b.kn, cint(c.kv_heads), cint(c.kvWidth()), pos, c.eps, c.theta });
++        try proj(d, l.v, b.thn, b.vabs, rows);
++        try run(d, d.fns.ring_put, .{ rows, 1, 1 }, 256, .{ b.kn, b.vabs, d.ringK(ctx, i), d.ringV(ctx, i), cint(c.kvWidth()), pos, cint(c.ringRows()) });
++    }
++}
++
++/// Each item's block (pending, then masks at the next positions) through the layers; its chain of drafts selected.
++pub fn hold(d: anytype, items: []const dr.Hold, contexts: []const *Ctx) !void {
++    const c = d.c;
++    const n = items.len;
++    if (n == 0 or n > max_streams or contexts.len != n) return error.BadDraftFrame;
++    const st = d.staged.bytes;
++    const ids = std.mem.bytesAsSlice(u32, st[0 .. n * c.block * 4]);
++    const segs: []Segment = @alignCast(std.mem.bytesAsSlice(Segment, st[segments_at..][0 .. n * @sizeOf(Segment)]));
++    for (items, contexts, 0..) |it, ctx, i| {
++        if (it.position == 0 or ctx.end != it.position - 1 or ctx.begin > ctx.end) return error.DraftContextBehind;
++        if (it.pending >= c.vocab or it.lanes != null) return error.BadDraftFrame;
++        ids[i * c.block] = it.pending;
++        @memset(ids[i * c.block + 1 ..][0 .. c.block - 1], c.mask);
++        segs[i] = .{ .ring = ctx.ring.ptr, .begin = @intCast(ctx.begin), .position = @intCast(ctx.end) };
++        ctx.held_n = 0;
++    }
++    const s = d.stream();
++    errdefer cuda.completion.drain(s.d, s, "a failed DFlash2 frame did not drain before its pinned staging was reused");
++    try s.d.check(s.d.api.cuMemcpyHtoDAsync_v2(d.b.ids, st.ptr, n * c.block * 4, s.handle), "cuMemcpyHtoDAsync");
++    try s.d.check(s.d.api.cuMemcpyHtoDAsync_v2(d.b.segments, st.ptr + segments_at, n * @sizeOf(Segment), s.handle), "cuMemcpyHtoDAsync");
++    try frameKernels(d, n);
++    const rows = n * (c.block - 1);
++    try s.d.check(s.d.api.cuMemcpyDtoHAsync_v2(st.ptr + words_at, d.b.words, rows * lp_words * 4, s.handle), "cuMemcpyDtoHAsync");
++    try s.d.check(s.d.api.cuMemcpyDtoHAsync_v2(st.ptr + hp_at, d.b.hp, rows * c.rank * 2, s.handle), "cuMemcpyDtoHAsync");
++    try s.synchronize();
++    const per = c.block - 1;
++    for (items, contexts, 0..) |it, ctx, i| {
++        const cand: lanes.draft_tree.Candidates = .{
++            .words = st[words_at + i * per * lp_words * 4 ..][0 .. per * lp_words * 4],
++            .projected = st[hp_at + i * per * c.rank * 2 ..][0 .. per * c.rank * 2],
++            .topk = c.topk,
++            .rank = c.rank,
++            .predecessor = d.w.predecessor,
++            .successor = d.w.successor,
++            .sampling = it.sampling,
++            .position = it.position,
++        };
++        lanes.draft_tree.chain(cand, it.pending, ctx.held[0..per]);
++        ctx.held_n = @min(it.depth, per);
++    }
++}
++
++/// The frame's kernels over `n` streams' blocks: the target's embedding, the layers, its head, the top-k and selector.
++fn frameKernels(d: anytype, n: usize) !void {
++    const c = d.c;
++    const b = d.b;
++    const e = d.e;
++    const rows = n * c.block;
++    const s = d.stream();
++    if (e.table.dense) {
++        try d.glue.embedDense(s, b.ids, e.table.w.ptr, b.h, c.hidden, 1, rows);
++    } else try d.glue.embed(s, b.ids, e.table.w.ptr, e.table.s.ptr, e.table.b.ptr, b.h, c.hidden, 1, rows);
++    for (d.w.layers, 0..) |l, i| {
++        try norm(d, b.h, l.input_norm, b.x, rows);
++        try proj(d, l.attn_conv, b.x, b.dyn, rows);
++        try conv(d, b.x, l.attn_base, 0, b.xin, rows, 0);
++        try proj(d, l.q, b.xin, b.qraw, rows);
++        try proj(d, l.k, b.xin, b.kraw, rows);
++        try proj(d, l.v, b.xin, b.vb, rows);
++        try rope(d, b.qraw, l.q_norm, b.q, rows, c.heads);
++        try rope(d, b.kraw, l.k_norm, b.kb, rows, c.kv_heads);
++        try attention(d, rows, i);
++        try proj(d, l.o, b.att, b.o, rows);
++        try conv(d, b.o, l.attn_base, b.h, b.h2, rows, 1);
++        try norm(d, b.h2, l.post_norm, b.x, rows);
++        try proj(d, l.mlp_conv, b.x, b.dyn, rows);
++        try conv(d, b.x, l.mlp_base, 0, b.xin, rows, 0);
++        try proj(d, l.gate, b.xin, b.gate, rows);
++        try proj(d, l.up, b.xin, b.up, rows);
++        try d.acts.swiglu(s, b.gate, c.intermediate, b.up, c.intermediate, b.act, null, rows, c.intermediate);
++        try proj(d, l.down, b.act, b.o, rows);
++        try conv(d, b.o, l.mlp_base, b.h2, b.h, rows, 1);
++    }
++    // the drafts' rows: each block but its pending row, normed, through the target's head
++    const drafts = n * (c.block - 1);
++    try run(d, d.fns.mask_rows, .{ drafts, 1, 1 }, 256, .{ b.h, b.h2, cint(c.hidden), cint(c.block) });
++    try norm(d, b.h2, d.w.final_norm, b.x, drafts);
++    _ = try tiles.matmul(&e.batch_k, s, b.x, b.xs, e.head_q, b.logits, b.part, b.part, drafts, 1);
++    try d.sample.topkRows(s, b.logits, c.vocab, @intCast(c.topk), b.parts, b.words, drafts);
++    try proj(d, d.w.selector, b.x, b.hp, drafts);
++}
++
++test "the staging holds a full frame's ids, segments, words and selector rows, each aligned for its reads" {
++    try std.testing.expectEqual(@as(usize, 24), @sizeOf(Segment));
++    try std.testing.expect(segments_at % 8 == 0 and words_at % 4 == 0 and hp_at % 2 == 0);
++    try std.testing.expectEqual(hp_at + max_streams * 7 * 256 * 2, stagedBytes(256));
++}
++
++test "an absorb keeps the window's newest rows, and a gap or a rewind restarts the context where it lands" {
++    const C = struct { window: usize };
++    const c: C = .{ .window = 2048 };
++    const tap_rows = 3072 + @import("cuda_mtp.zig").max_rows;
++    var ctx: Ctx = .{ .ring = undefined };
++    const a = open(c, tap_rows, &ctx, 0, 5000);
++    try std.testing.expectEqual(@as(u64, 5000 - 2048), a.start);
++    try std.testing.expectEqual(@as(usize, 2048), a.n);
++    try std.testing.expectEqual(a.start, ctx.begin);
++    ctx.end = 5000;
++    close(c, &ctx);
++    try std.testing.expectEqual(@as(u64, 5000 - 2048), ctx.begin);
++    const r = open(c, tap_rows, &ctx, 4990, 3);
++    try std.testing.expectEqual(@as(u64, 4990), r.start);
++    try std.testing.expectEqual(@as(u64, 4990), ctx.end);
++    ctx.end = 4993;
++    _ = open(c, tap_rows, &ctx, 6000, 1);
++    try std.testing.expectEqual(@as(u64, 6000), ctx.begin);
++}
+diff --git a/zig/src/families/flashnext/cuda_dflash_open.zig b/zig/src/families/flashnext/cuda_dflash_open.zig
+new file mode 100644
+index 000000000..2c6df49f7
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_dflash_open.zig
+@@ -0,0 +1,120 @@
++//! --drafter on Flash Next: a DFlash2 drafter chosen at load in place of the MTP head, its taps and draws attached.
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const mtp = @import("cuda_mtp.zig");
++const config = @import("cuda_dflash_config.zig");
++const lanes_taps = @import("cuda_lanes_taps.zig");
++const Taps = @import("cuda_taps.zig").Taps;
++const Draft = @import("cuda_dflash.zig").Draft;
++const Config = config.Config;
++
++/// The DFlash2 drafter `o.drafter` names, its config read and checked; null: none asked (MTP, or --no-drafts).
++pub fn select(gpa: std.mem.Allocator, io: std.Io, o: anytype, pages: usize) !?Config {
++    const dir = o.drafter orelse return null;
++    if (!o.drafts) return null;
++    if (!config.declared(gpa, io, dir)) return error.NotDFlash2Drafter;
++    if (o.drafter_bits != 0) return error.DrafterBitsUnsupported;
++    if (o.tp != 1) return error.DFlash2RanksUnsupported;
++    if (pages > 0) return error.DFlash2PagesUnsupported;
++    if (o.slide) return error.DFlash2SlideUnsupported;
++    return try Config.read(gpa, io, dir, config.target);
++}
++
++/// The window draws and the engine's taps for config `c`: every pass taps from here on.
++pub fn attach(own: anytype, gpa: std.mem.Allocator, driver: *cuda.Driver, c: Config) !void {
++    const w = try gpa.create(mtp.Draws);
++    errdefer gpa.destroy(w);
++    w.* = try mtp.Draws.init(gpa, driver, try @import("cuda_draw_batch.zig").enabled(), 1);
++    own.draws = w;
++    own.taps = try Taps.init(gpa, driver, c.tapList(), lanes_taps.ringRows(own.engine.chunk, c.window));
++    own.engine.taps = own.taps;
++}
++
++/// attach undone (a load failing after it).
++pub fn detach(own: anytype, gpa: std.mem.Allocator) void {
++    own.engine.taps = null;
++    if (own.taps) |t| t.deinit(gpa);
++    if (own.draws) |w| dropDraws(gpa, w);
++    own.taps = null;
++    own.draws = null;
++}
++
++pub fn dropDraws(gpa: std.mem.Allocator, w: *mtp.Draws) void {
++    w.deinit(gpa);
++    gpa.destroy(w);
++}
++
++/// A drafter opened over the lanes: its ring a stream, reserved once the server knows its streams.
++pub const Opened = struct {
++    drafter: lanes.drafter.Drafter,
++    ctx: *anyopaque,
++    close: *const fn (*anyopaque) void,
++    reserve: *const fn (*anyopaque, u32) anyerror!void,
++};
++
++pub fn Open(comptime Cuda: type) type {
++    return struct {
++        /// The DFlash2 drafter in `dir` over the lanes `p`, whose load tapped its layers (select and attach).
++        pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, bits: u8) !Opened {
++            const own: *Cuda = @ptrCast(@alignCast(p));
++            if (bits != 0) return error.DrafterBitsUnsupported;
++            const t = own.taps orelse return error.NotDFlash2Drafter;
++            if (own.lanes.count() != 0) return error.TapsAfterStreams;
++            const c = try Config.read(gpa, io, dir, config.target);
++            if (!std.mem.eql(u32, c.tapList(), t.list())) return error.TapsMismatch;
++            const d = try Draft.init(gpa, io, own.engine, &own.glue, c, dir, t.rows);
++            return .{ .drafter = d.drafter(), .ctx = d, .close = close, .reserve = reserve };
++        }
++    };
++}
++
++fn close(p: *anyopaque) void {
++    const d: *Draft = @ptrCast(@alignCast(p));
++    d.deinit();
++}
++
++fn reserve(p: *anyopaque, streams: u32) anyerror!void {
++    const d: *Draft = @ptrCast(@alignCast(p));
++    try d.reserve(streams);
++}
++
++/// The drafter's refusals in words.
++pub fn words(err: anyerror) ?[]const u8 {
++    return switch (err) {
++        error.NotDFlash2Drafter => "--drafter on Flash Next takes a DFlash2 drafter (a config.json with dflash_config); without it the MTP head drafts",
++        error.DrafterBitsUnsupported => "--drafter-bits: Flash Next runs its DFlash2 drafter in BF16 as published: pass --drafter-bits 0",
++        error.DFlash2RanksUnsupported => "--drafter runs Flash Next's DFlash2 drafter on one GPU: serve without --tp",
++        error.DFlash2PagesUnsupported => "--drafter keeps a tap ring a stream beside its own caches: unset TF_FLASHNEXT_KV_PAGES",
++        error.DFlash2SlideUnsupported => "--drafter and --slide do not serve together on Flash Next: serve without one of them",
++        error.UnsupportedDraftConfig, error.BadDraftConfig => "the drafter's config.json declares a shape Flash Next's DFlash2 kernels do not run",
++        error.TapsAfterStreams, error.TapsMismatch, error.NoTaps => "the DFlash2 drafter must attach at load, over the layers the load tapped",
++        else => null,
++    };
++}
++
++test "--drafter selects DFlash2 by its config at load; bits 4, --tp 2, pages, --slide and another checkpoint refuse" {
++    const a = std.testing.allocator;
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    const O = struct { drafter: ?[]const u8 = null, drafter_bits: u8 = 0, drafts: bool = true, tp: usize = 1, slide: bool = false };
++    try std.testing.expect(try select(a, io, O{}, 0) == null);
++    try std.testing.expect(try select(a, io, O{ .drafter = root, .drafts = false }, 0) == null);
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen4_moe\",\"text_config\":{}}" });
++    try std.testing.expectError(error.NotDFlash2Drafter, select(a, io, O{ .drafter = root }, 0));
++    const published = @import("cuda_dflash_config_test.zig").published;
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = published });
++    try std.testing.expectError(error.DrafterBitsUnsupported, select(a, io, O{ .drafter = root, .drafter_bits = 4 }, 0));
++    try std.testing.expectError(error.DFlash2RanksUnsupported, select(a, io, O{ .drafter = root, .tp = 2 }, 0));
++    try std.testing.expectError(error.DFlash2PagesUnsupported, select(a, io, O{ .drafter = root }, 256));
++    try std.testing.expectError(error.DFlash2SlideUnsupported, select(a, io, O{ .drafter = root, .slide = true }, 0));
++    if (config.target.hidden == 2048 and config.target.layers > 35) {
++        const c = (try select(a, io, O{ .drafter = root }, 0)).?;
++        try std.testing.expectEqualSlices(u32, &.{ 19, 23, 27, 31, 35 }, c.tapList());
++    }
++    for ([_]anyerror{ error.NotDFlash2Drafter, error.DrafterBitsUnsupported, error.DFlash2RanksUnsupported, error.DFlash2PagesUnsupported, error.DFlash2SlideUnsupported }) |e|
++        try std.testing.expect(words(e) != null);
++}
+diff --git a/zig/src/families/flashnext/cuda_dflash_weights.zig b/zig/src/families/flashnext/cuda_dflash_weights.zig
+new file mode 100644
+index 000000000..bb8773fbd
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_dflash_weights.zig
+@@ -0,0 +1,158 @@
++//! A DFlash2 drafter's BF16 weights on the device: projections on the native lane as published, codebooks on the host.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const Config = @import("cuda_dflash_config.zig").Config;
++const Projection = @import("cuda_projection.zig").Projection;
++
++pub const Layer = struct {
++    input_norm: u64, // fp32, as core norms take them
++    post_norm: u64,
++    q: Projection,
++    k: Projection,
++    v: Projection,
++    o: Projection,
++    q_norm: u64, // bf16 (head_dim), as tf_q35d_norm_rope takes them
++    k_norm: u64,
++    gate: Projection,
++    up: Projection,
++    down: Projection,
++    attn_conv: Projection, // kernel_projection: hidden -> the dynamic coefficients
++    attn_base: u64, // base_kernel (2 branches, 2 lags, hidden) bf16
++    mlp_conv: Projection,
++    mlp_base: u64,
++
++    fn projections(l: *Layer) [9]*Projection {
++        return .{ &l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down, &l.attn_conv, &l.mlp_conv };
++    }
++};
++
++pub const Weights = struct {
++    fc: Projection, // the taps' concatenation -> hidden
++    hidden_norm: u64,
++    final_norm: u64,
++    selector: Projection, // hidden_projection: hidden -> rank
++    predecessor: []u16 = &.{}, // codebooks (vocab, rank) bf16, on the host
++    successor: []u16 = &.{},
++    layers: []Layer = &.{},
++    /// The norms, rope norms and base kernels, back to back.
++    small: cuda.DeviceBuffer,
++
++    pub fn deinit(w: *Weights, gpa: std.mem.Allocator) void {
++        for (w.layers) |*l| for (l.projections()) |p| p.free();
++        w.fc.free();
++        w.selector.free();
++        w.small.free();
++        gpa.free(w.predecessor);
++        gpa.free(w.successor);
++        gpa.free(w.layers);
++    }
++
++    /// Every projection, for the native lane's scratch at its widest.
++    pub fn each(w: *Weights, out: []Projection) []Projection {
++        var n: usize = 0;
++        out[n] = w.fc;
++        out[n + 1] = w.selector;
++        n += 2;
++        for (w.layers) |*l| for (l.projections()) |p| {
++            out[n] = p.*;
++            n += 1;
++        };
++        return out[0..n];
++    }
++};
++
++/// The vectors' device bytes: per layer two norms (fp32), two rope norms and two base kernels (bf16); two norms more.
++pub fn smallBytes(c: Config) usize {
++    return 2 * c.hidden * 4 + c.layers * (2 * c.hidden * 4 + 2 * c.head_dim * 2 + 2 * 4 * c.hidden * 2);
++}
++
++/// Every tensor BF16 as published: a quantized or other-typed drafter is refused by name.
++pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, c: Config) !Weights {
++    var ck = try core.Checkpoint.openModel(gpa, io, dir);
++    defer core.checkpoint.cache.close(&ck);
++    const host = try gpa.alloc(u8, smallBytes(c));
++    defer gpa.free(host);
++    var at: usize = 0;
++    var w: Weights = .{ .fc = Projection.empty(d), .hidden_norm = 0, .final_norm = 0, .selector = Projection.empty(d), .small = undefined };
++    var offsets: std.ArrayList(struct { field: *u64, at: usize }) = .empty;
++    defer offsets.deinit(gpa);
++    errdefer w.fc.free();
++    errdefer w.selector.free();
++    w.fc = try dense(gpa, d, &ck, "fc.weight", c.hidden, c.n_taps * c.hidden);
++    w.selector = try dense(gpa, d, &ck, "candidate_selector.hidden_projection.weight", c.rank, c.hidden);
++    w.predecessor = try codebook(gpa, &ck, "candidate_selector.predecessor_codebook", c);
++    errdefer gpa.free(w.predecessor);
++    w.successor = try codebook(gpa, &ck, "candidate_selector.successor_codebook", c);
++    errdefer gpa.free(w.successor);
++    try offsets.append(gpa, .{ .field = &w.hidden_norm, .at = try norm(&ck, "hidden_norm.weight", c.hidden, host, &at) });
++    try offsets.append(gpa, .{ .field = &w.final_norm, .at = try norm(&ck, "norm.weight", c.hidden, host, &at) });
++    w.layers = try gpa.alloc(Layer, c.layers);
++    errdefer gpa.free(w.layers);
++    var made: usize = 0;
++    errdefer for (w.layers[0..made]) |*l| for (l.projections()) |p| p.free();
++    for (w.layers, 0..) |*l, i| {
++        var buf: [96]u8 = undefined;
++        const name = struct {
++            fn of(b: *[96]u8, layer: usize, suffix: []const u8) ![]const u8 {
++                return std.fmt.bufPrint(b, "layers.{d}.{s}", .{ layer, suffix });
++            }
++        }.of;
++        for (l.projections()) |p| p.* = Projection.empty(d);
++        errdefer for (l.projections()) |p| p.free();
++        const h = c.hidden;
++        l.q = try dense(gpa, d, &ck, try name(&buf, i, "self_attn.q_proj.weight"), c.qWidth(), h);
++        l.k = try dense(gpa, d, &ck, try name(&buf, i, "self_attn.k_proj.weight"), c.kvWidth(), h);
++        l.v = try dense(gpa, d, &ck, try name(&buf, i, "self_attn.v_proj.weight"), c.kvWidth(), h);
++        l.o = try dense(gpa, d, &ck, try name(&buf, i, "self_attn.o_proj.weight"), h, c.qWidth());
++        l.gate = try dense(gpa, d, &ck, try name(&buf, i, "mlp.gate_proj.weight"), c.intermediate, h);
++        l.up = try dense(gpa, d, &ck, try name(&buf, i, "mlp.up_proj.weight"), c.intermediate, h);
++        l.down = try dense(gpa, d, &ck, try name(&buf, i, "mlp.down_proj.weight"), h, c.intermediate);
++        l.attn_conv = try dense(gpa, d, &ck, try name(&buf, i, "attention_conv.kernel_projection.weight"), c.dynamic(), h);
++        l.mlp_conv = try dense(gpa, d, &ck, try name(&buf, i, "mlp_conv.kernel_projection.weight"), c.dynamic(), h);
++        try offsets.append(gpa, .{ .field = &l.input_norm, .at = try norm(&ck, try name(&buf, i, "input_layernorm.weight"), h, host, &at) });
++        try offsets.append(gpa, .{ .field = &l.post_norm, .at = try norm(&ck, try name(&buf, i, "post_attention_layernorm.weight"), h, host, &at) });
++        try offsets.append(gpa, .{ .field = &l.q_norm, .at = try raw(&ck, try name(&buf, i, "self_attn.q_norm.weight"), &.{c.head_dim}, host, &at) });
++        try offsets.append(gpa, .{ .field = &l.k_norm, .at = try raw(&ck, try name(&buf, i, "self_attn.k_norm.weight"), &.{c.head_dim}, host, &at) });
++        try offsets.append(gpa, .{ .field = &l.attn_base, .at = try raw(&ck, try name(&buf, i, "attention_conv.base_kernel"), &.{ 2, 2, h }, host, &at) });
++        try offsets.append(gpa, .{ .field = &l.mlp_base, .at = try raw(&ck, try name(&buf, i, "mlp_conv.base_kernel"), &.{ 2, 2, h }, host, &at) });
++        made += 1;
++    }
++    std.debug.assert(at == host.len);
++    w.small = try cuda.DeviceBuffer.fromHost(d, host);
++    for (offsets.items) |o| o.field.* = w.small.ptr + o.at;
++    return w;
++}
++
++fn dense(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint, name: []const u8, n: usize, k: usize) !Projection {
++    return @import("cuda_projection.zig").dense(gpa, d, try ck.expect(name, .bf16, &.{ n, k }));
++}
++
++/// A codebook's (vocab, rank) bf16 rows, copied to the host for the chain's selection.
++fn codebook(gpa: std.mem.Allocator, ck: *core.Checkpoint, name: []const u8, c: Config) ![]u16 {
++    const t = try ck.expect(name, .bf16, &.{ c.vocab, c.rank });
++    const out = try gpa.alloc(u16, t.bytes.len / 2);
++    @memcpy(std.mem.sliceAsBytes(out), t.bytes);
++    return out;
++}
++
++/// A bf16 norm weight widened to fp32 into `host` at `at`: where it lands.
++fn norm(ck: *core.Checkpoint, name: []const u8, n: usize, host: []u8, at: *usize) !usize {
++    const t = try ck.expect(name, .bf16, &.{n});
++    const start = at.*;
++    for (0..n) |i| {
++        const bits: u32 = @as(u32, std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little)) << 16;
++        std.mem.writeInt(u32, host[start + 4 * i ..][0..4], bits, .little);
++    }
++    at.* += n * 4;
++    return start;
++}
++
++/// A bf16 tensor's bytes as they are into `host` at `at`: where they land.
++fn raw(ck: *core.Checkpoint, name: []const u8, shape: []const usize, host: []u8, at: *usize) !usize {
++    const t = try ck.expect(name, .bf16, shape);
++    const start = at.*;
++    @memcpy(host[start..][0..t.bytes.len], t.bytes);
++    at.* += t.bytes.len;
++    return start;
++}
+diff --git a/zig/src/families/flashnext/cuda_images_test.zig b/zig/src/families/flashnext/cuda_images_test.zig
+index 575a413b9..30aaca9b3 100644
+--- a/zig/src/families/flashnext/cuda_images_test.zig
++++ b/zig/src/families/flashnext/cuda_images_test.zig
+@@ -62,6 +62,8 @@ fn run(comptime Cuda: type, comptime open: anytype, comptime drop: anytype, draf
+     self.ranks = null;
+     self.tier = null;
+     self.head = if (drafting) &head else null;
++    self.taps = null;
++    self.draws = null;
+     self.vision = &v;
+     self.lanes = .empty;
+     self.parts = .{};
+@@ -153,6 +155,8 @@ fn release(comptime Cuda: type, comptime open: anytype) !void {
+     self.ranks = null;
+     self.tier = null;
+     self.head = null;
++    self.taps = null;
++    self.draws = null;
+     self.vision = null;
+     self.lanes = .empty;
+     self.parts = .{};
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index e134bd403..2865dca81 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -15,8 +15,9 @@ const slide_mod = @import("cuda_slide.zig");
+ const train = @import("cuda_train.zig");
+ const bytes = @import("cuda_lanes_bytes.zig");
+ const kvl = @import("cuda_kv_lanes.zig");
++const lanes_taps = @import("cuda_lanes_taps.zig");
+ const be = lanes.backend;
+-const ring = 1024;
++const ring = @import("cuda_lanes_drawn.zig").ring;
+ const round_streams = 32; // Streams a round takes at most (a round with more live streams takes them in turns).
+ /// The Triton entry points the pass launches and the head's two more: a captured set replaces our glue with all.
+ pub const captured_entries = [_][]const u8{ "_embed", "_hc_writeback", "_qmm_hcdown", "_hc_reduce_act", "_qmm_upmix", "_ple_gate", "_ple_conv", "_attn_prep", "_attn_gate", "_pool", "_scores", "_chunks", "_merge", "_router", "_topk_rows" };
+@@ -60,7 +61,11 @@ pub fn Namespace(comptime Tri: type) type {
+             pub const min_prompt: u32 = 512;
+         };
+         pub const warm_quiet: u64 = 150 * std.time.ns_per_ms; // warm turns: a reply's background pass waits for quiet
+-        pub const Options = struct { vision: ?@import("cuda_images.zig").Limits = null, context: usize, drafts: bool, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false };
++        pub const Options = struct { vision: ?@import("cuda_images.zig").Limits = null, context: usize, drafts: bool, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false, drafter: ?[]const u8 = null, drafter_bits: u8 = 4 };
++        /// --drafter DIR --drafter-bits 0: a DFlash2 drafter in place of the MTP head (cuda_dflash_open.zig).
++        pub const takes_drafter = true;
++        pub const drafter_cuda_only = true; // HIP keeps refusing it (native/hip_drafter.zig)
++        pub const openDrafter = @import("cuda_dflash_open.zig").Open(Cuda).openDrafter;
+         /// Living Weights' learner (--slide): lessons put neurons in each layer's pocket beside its shared expert.
+         pub const slide = slide_mod.Slide(Tri);
+         /// The first file a lesson would rewrite through a link, or null: a teaching copy may hard-link the others.
+@@ -141,6 +146,8 @@ pub fn Namespace(comptime Tri: type) type {
+             /// Its sequence's and draft's fixed-size buffers' blocks (Parts), given back when it drops.
+             part_seq: ?cuda.DeviceBuffer = null,
+             part_draft: ?cuda.DeviceBuffer = null,
++            /// A DFlash2 stream's tap ring (cuda_lanes_taps.zig); null: none.
++            ring: ?cuda.DeviceBuffer = null,
+             /// Kept states its current prompt chunk fills on the way, until the cache takes them
+             prepared: [prompt.batch.max_marks]?*snap.Snap = .{ null, null },
+         };
+@@ -159,6 +166,9 @@ pub fn Namespace(comptime Tri: type) type {
+             vision: ?*@import("cuda_images.zig").Vision = null,
+             ranks: ?*ranks.Session = null,
+             head: ?*mtp.Head = null,
++            /// A DFlash2 drafter's tapped layers and the draw kernels its windows take in place of the head's.
++            taps: ?*@import("cuda_taps.zig").Taps = null,
++            draws: ?*mtp.Draws = null,
+             depth: usize = mtp.default_depth,
+             depth_greedy: usize = mtp.default_depth_greedy,
+             confidence: f64 = mtp.default_confidence,
+@@ -186,7 +196,7 @@ pub fn Namespace(comptime Tri: type) type {
+             }
+ 
+             pub fn ops(self: *Cuda) Ops {
+-                return .{ .e = self.engine, .tri = self.tri(), .h = self.head.?, .main = if (self.ranks != null) .{
++                return .{ .e = self.engine, .tri = self.tri(), .h = self.head orelse undefined, .w = self.draws, .main = if (self.ranks != null) .{
+                     .ptr = self,
+                     .forward = mainForward,
+                     .verify = mainVerify,
+@@ -225,6 +235,8 @@ pub fn Namespace(comptime Tri: type) type {
+                     .probabilities = probabilitiesFn,
+                     .score = @import("cuda_score.zig").Hook(Cuda, Tri).call,
+                     .first_masked = firstMaskedFn,
++                    .prepare_features = lanes_taps.Features(Cuda).prepare,
++                    .features = lanes_taps.Features(Cuda).features,
+                 };
+                 const ranked_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
+                 return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = if (self.ranks == null) &scoring_table else &ranked_table };
+@@ -232,7 +244,7 @@ pub fn Namespace(comptime Tri: type) type {
+ 
+             /// With the head: chains of up to 16 rows cut by its confidence, copies of up to the served window.
+             pub fn facts(self: *const Cuda) lanes.Model {
+-                const drafting = self.head != null;
++                const drafting = self.head != null or self.taps != null;
+                 return .{
+                     .exact_width = if (drafting) @intCast(mtp.window()) else 2,
+                     .first_copy_rows = if (drafting) mtp.max_chain + 1 else 0,
+@@ -251,29 +263,9 @@ pub fn Namespace(comptime Tri: type) type {
+                 };
+             }
+ 
+-            fn take(self: *Cuda, token: u32) u64 {
+-                const h = self.next;
+-                self.drawn[h % ring] = token;
+-                self.next += 1;
+-                return h;
+-            }
+-
+-            pub fn value(self: *const Cuda, feed: be.Feed) u32 {
+-                return switch (feed) {
+-                    .handle => |h| self.drawn[h % ring],
+-                    .value => |v| v,
+-                };
+-            }
+-
+-            /// The token after seq.logits' row at `position`, within `mask` if any: the draw serial decoding makes.
+-            fn tokenAt(self: *Cuda, seq: *prompt.Seq, s: *lanes.Stream, position: u64, mask: []const u32) !u32 {
+-                if (s.sampling == null and mask.len == 0) return prompt.argmax(seq.logits);
+-                const row = try self.gpa.alloc(u16, prompt.vocabulary);
+-                defer self.gpa.free(row);
+-                for (row, 0..) |*v, i| v.* = std.mem.readInt(u16, seq.logits[2 * i ..][0..2], .little);
+-                if (mask.len > 0) mtp.maskRow(row, mask);
+-                return mtp.drawRow(self.gpa, row, null, position, s.sampling);
+-            }
++            const take = @import("cuda_lanes_drawn.zig").take;
++            pub const value = @import("cuda_lanes_drawn.zig").value;
++            const tokenAt = @import("cuda_lanes_drawn.zig").tokenAt;
+ 
+             pub fn lane(self: *Cuda, s: *lanes.Stream) !*Lane {
+                 return self.lanes.getPtr(s) orelse return error.UnknownStream;
+@@ -285,7 +277,7 @@ pub fn Namespace(comptime Tri: type) type {
+                 if (ids.len == 0 or ids.len + s.max_new > self.context) return error.PromptTooLong;
+                 const gop = try self.lanes.getOrPut(self.gpa, s);
+                 if (gop.found_existing) dropLane(self, gop.value_ptr);
+-                const drafting = self.head != null and s.drafts;
++                const drafting = (self.head != null or self.taps != null) and s.drafts;
+                 // without the head's drafts, one row a stream a round: only a drafted window can rewind its states
+                 if (!drafting) {
+                     s.drafts = false;
+@@ -309,7 +301,9 @@ pub fn Namespace(comptime Tri: type) type {
+                     dropLane(self, l);
+                     self.lanes.removeByPtr(gop.key_ptr);
+                 }
+-                if (drafting and from != .pool and l.part_seq != null) {
++                if (drafting and self.head == null) {
++                    try lanes_taps.open(self, l);
++                } else if (drafting and from != .pool and l.part_seq != null) {
+                     l.part_draft = try Parts.take(&self.parts.drafts, self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, self.engine.chunk, self.engine.heads));
+                     l.draft = try mtp.Draft.initParts(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, l.part_draft.?);
+                 } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.init(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
+@@ -340,11 +334,11 @@ pub fn Namespace(comptime Tri: type) type {
+                 const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
+                 const last = cut.stop == ids.len;
+                 self.engine.ngram.warmAhead(ids, cut.stop, @min(ids.len, cut.stop + rows));
+-                if (l.draft) |*d| {
+-                    try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
++                if (l.draft != null and self.head != null) {
++                    try self.ops().prefillChunk(&l.seq, &l.draft.?, ids, at, cut.stop, marks);
+                 } else if (self.ranks) |r| {
+                     try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true });
+-                } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks });
++                } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks, .taps = lanes_taps.hook(self, l) });
+                 l.filled = if (last) null else cut.stop;
+                 if (cut.kept > 0) try snaps.handOver(self, s, l, marks[0..cut.kept]);
+                 if (!last and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(cut.stop)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(cut.stop));
+@@ -376,6 +370,8 @@ pub fn Namespace(comptime Tri: type) type {
+             own.engine.round_graph.clear();
+             own.logits.free();
+             if (own.head) |h| h.deinit();
++            if (own.draws) |w| @import("cuda_dflash_open.zig").dropDraws(own.gpa, w);
++            if (own.taps) |t| t.deinit(own.gpa);
+             if (own.vision) |v| v.deinit();
+             if (own.ranks) |r| r.deinit();
+             if (own.kv.pool) |kp| kp.deinit();
+@@ -391,6 +387,8 @@ pub fn Namespace(comptime Tri: type) type {
+             cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
+             snaps.dropPrepared(self, l);
+             if (l.draft) |*d| d.deinit();
++            if (l.ring) |*b| b.free();
++            l.ring = null;
+             if (self.ranks) |r| r.drop(&l.seq) else if (!self.kv.close(l.from, &l.seq)) l.seq.deinit(self.gpa);
+             // the blocks after both: a state / spare swap may have left views of each in the other
+             if (l.part_draft) |b| Parts.give(&self.parts.drafts, self.gpa, b);
+diff --git a/zig/src/families/flashnext/cuda_lanes_drawn.zig b/zig/src/families/flashnext/cuda_lanes_drawn.zig
+new file mode 100644
+index 000000000..89eb96107
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_lanes_drawn.zig
+@@ -0,0 +1,33 @@
++//! The lanes' drawn tokens: a ring of handles the round loop reads back, and a prompt's next token drawn on the host.
++const std = @import("std");
++const lanes = @import("lanes");
++const prompt = @import("cuda_prompt.zig");
++const mtp = @import("cuda_mtp.zig");
++const be = lanes.backend;
++
++/// Tokens the ring keeps (a handle reads back while it is among the newest this many).
++pub const ring = 1024;
++
++pub fn take(self: anytype, token: u32) u64 {
++    const h = self.next;
++    self.drawn[h % ring] = token;
++    self.next += 1;
++    return h;
++}
++
++pub fn value(self: anytype, feed: be.Feed) u32 {
++    return switch (feed) {
++        .handle => |h| self.drawn[h % ring],
++        .value => |v| v,
++    };
++}
++
++/// The token after seq.logits' row at `position`, within `mask` if any: the draw serial decoding makes.
++pub fn tokenAt(self: anytype, seq: *prompt.Seq, s: *lanes.Stream, position: u64, mask: []const u32) !u32 {
++    if (s.sampling == null and mask.len == 0) return prompt.argmax(seq.logits);
++    const row = try self.gpa.alloc(u16, prompt.vocabulary);
++    defer self.gpa.free(row);
++    for (row, 0..) |*v, i| v.* = std.mem.readInt(u16, seq.logits[2 * i ..][0..2], .little);
++    if (mask.len > 0) mtp.maskRow(row, mask);
++    return mtp.drawRow(self.gpa, row, null, position, s.sampling);
++}
+diff --git a/zig/src/families/flashnext/cuda_lanes_explain.zig b/zig/src/families/flashnext/cuda_lanes_explain.zig
+index fe6365c5d..2f17f14f1 100644
+--- a/zig/src/families/flashnext/cuda_lanes_explain.zig
++++ b/zig/src/families/flashnext/cuda_lanes_explain.zig
+@@ -8,6 +8,7 @@ pub fn open(err: anyerror) ?[]const u8 {
+         error.FlashNextRanksOnCapturedGlue => "--tp 2 runs Flash Next's own glue, not a captured set: set TENSORFOLD_CUDA_KERNELS=native, or serve on one GPU",
+         error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.UnsupportedCheckpoint => explain(err),
+         error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue => explain(err),
++        error.NotDFlash2Drafter, error.DrafterBitsUnsupported, error.DFlash2RanksUnsupported, error.DFlash2PagesUnsupported, error.DFlash2SlideUnsupported, error.UnsupportedDraftConfig, error.BadDraftConfig => @import("cuda_dflash_open.zig").words(err),
+         error.VisionWithoutTower => @import("engine_api").visionWords("this Flash Next checkpoint", err),
+         else => null,
+     };
+@@ -27,6 +28,7 @@ pub fn explain(err: anyerror) ?[]const u8 {
+         error.PocketOfAnotherSize => "a lesson's pocket is wider than the layer's loaded one: restart the server on the folder",
+         error.UnsupportedLearningFormat => "--slide requires the affine 4-bit group-32 single-rank Flash Next checkpoint",
+         error.TrainingOnCapturedGlue => "--slide trains on Flash Next's own glue: serve it without TENSORFOLD_CUDA_KERNELS",
++        error.TapsAfterStreams, error.TapsMismatch, error.NoTaps => @import("cuda_dflash_open.zig").words(err),
+     };
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 81241d538..e6438de3f 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -39,6 +39,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
+     const page_tokens = try @import("cuda_kv_lanes.zig").paging();
+     if (page_tokens > 0 and (o.tp != 1 or o.slide or captured != null)) return error.FlashNextPagesUnsupported;
++    // --drafter: a DFlash2 drafter in place of the MTP head, refused by name before a weight loads
++    const dflash = try @import("cuda_dflash_open.zig").select(gpa, io, o, page_tokens);
+     // TF_FLASHNEXT_KV_TIER: one GPU, our own glue, contiguous caches; unset, nothing below changes
+     const tier_set = try kv_tier.Settings.read();
+     const tiered = tier_set.mode != .device;
+@@ -99,7 +101,9 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)
+     _ = try own.engine.reserve(@max(@min(o.context, own.engine.chunk), if (o.slide) @as(usize, @import("cuda_train.zig").pack_rows) else 0));
+     // the MTP head unless --no-drafts (TF_FLASHNEXT_DRAFTS and _CONFIDENCE: the chain's rule, 6 and -0.4)
+-    if (o.drafts and (o.tp == 1 or o.rank == 0)) {
++    if (dflash) |c| try @import("cuda_dflash_open.zig").attach(own, gpa, driver, c);
++    errdefer @import("cuda_dflash_open.zig").detach(own, gpa);
++    if (o.drafts and (o.tp == 1 or o.rank == 0) and dflash == null) {
+         own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir, e.widths);
+         const drafts = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DRAFTS", mtp.default_depth);
+         own.depth = @max(1, @min(mtp.max_chain, drafts));
+@@ -137,6 +141,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     if (own.head) |h| {
+         stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads);
+     } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
++    if (own.taps) |t| stream_bytes += @import("cuda_lanes_taps.zig").streamBytes(t, own.engine.chunk, own.engine.heads);
+     if (o.vision) |v| stream_bytes += @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
+     // TF_FLASHNEXT_KV_TIER=auto: admission's hook (cuda_kv_auto.zig) makes a spill tier only if the streams overflow
+     const auto_ok = tier_set.auto and o.tp == 1 and !o.slide and captured == null and page_tokens == 0 and try @import("cuda_pages.zig").pageTest() == 0;
+@@ -158,7 +163,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+         .vision = own.vision,
+         .backend = own.backend(),
+         .facts = facts,
+-        .rows = if (own.head != null) @intCast(mtp.window()) else 2,
++        .rows = if (own.head != null or own.taps != null) @intCast(mtp.window()) else 2,
+         .prompt_rows = @intCast(own.engine.chunk),
+         .stream_bytes = stream_bytes,
+         .ctx = own,
+diff --git a/zig/src/families/flashnext/cuda_lanes_restore_test.zig b/zig/src/families/flashnext/cuda_lanes_restore_test.zig
+index 16abbfd2d..d506a2428 100644
+--- a/zig/src/families/flashnext/cuda_lanes_restore_test.zig
++++ b/zig/src/families/flashnext/cuda_lanes_restore_test.zig
+@@ -89,6 +89,8 @@ pub fn run(comptime Cuda: type, comptime open: anytype, comptime restore: anytyp
+     self.stream = stream;
+     self.ranks = &rank;
+     self.head = if (drafting) &head else null;
++    self.taps = null;
++    self.draws = null;
+     self.lanes = .empty;
+     self.parts = .{};
+     defer self.lanes.deinit(a);
+diff --git a/zig/src/families/flashnext/cuda_lanes_snap.zig b/zig/src/families/flashnext/cuda_lanes_snap.zig
+index 7a1d5603c..d1de553a6 100644
+--- a/zig/src/families/flashnext/cuda_lanes_snap.zig
++++ b/zig/src/families/flashnext/cuda_lanes_snap.zig
+@@ -26,7 +26,7 @@ pub fn Snaps(comptime Cuda: type) type {
+             const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused and l.seq.tier == null;
+             for (s.reuse.marks) |m| if (m > at and m < stop0) {
+                 if (inpass and n < parts.max_marks) {
+-                    if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), l.draft != null, l.seq.heads)) |p| {
++                    if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), headOf(self, l) != null, l.seq.heads)) |p| {
+                         l.prepared[n] = p;
+                         marks[n] = .{ .at = m, .base = p.buf.ptr };
+                         n += 1;
+@@ -40,7 +40,7 @@ pub fn Snaps(comptime Cuda: type) type {
+ 
+         /// After the pass: each kept state finished (its attention rows), then offered to the cache (save takes it).
+         pub fn handOver(self: *Cuda, s: *lanes.Stream, l: anytype, marks: []const parts.Mark) !void {
+-            for (l.prepared[0..marks.len]) |p| try snap.finish(self.stream, &l.seq, if (l.draft) |*d| d else null, p.?);
++            for (l.prepared[0..marks.len]) |p| try snap.finish(self.stream, &l.seq, headOf(self, l), p.?);
+             try self.stream.synchronize();
+             if (s.reuse.hook) |k| for (marks) |m| k.at(k.ptr, s, @intCast(m.at));
+         }
+@@ -53,6 +53,12 @@ pub fn Snaps(comptime Cuda: type) type {
+             };
+         }
+ 
++        /// A lane's MTP head state a kept copy holds: none on a DFlash2 stream, whose drafter keeps its own.
++        fn headOf(self: *const Cuda, l: anytype) ?*@import("cuda_mtp_draft.zig").Draft {
++            if (self.head == null) return null;
++            return if (l.draft) |*d| d else null;
++        }
++
+         fn of(ptr: *anyopaque) *Cuda {
+             return @ptrCast(@alignCast(ptr));
+         }
+@@ -75,8 +81,8 @@ pub fn Snaps(comptime Cuda: type) type {
+             if (l.seq.tier != null) return error.KvTierKeepsNoStates; // its rings hold only recent rows
+             // pending DeltaNet rows into the states first: a snapshot holds them as they stand
+             if (l.draft) |*d| try self.ops().flushLate(&l.seq, d);
+-            if (self.ranks) |r| return try r.save(&l.seq, if (l.draft) |*d| d else null);
+-            return try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, if (l.draft) |*d| d else null);
++            if (self.ranks) |r| return try r.save(&l.seq, headOf(self, l));
++            return try snap.save(self.gpa, self.engine.driver, self.stream, &l.seq, headOf(self, l));
+         }
+ 
+         /// The kept state the stream's reuse names, restored when it fits: the prompt pass starts there.
+@@ -85,7 +91,7 @@ pub fn Snaps(comptime Cuda: type) type {
+             const kept: *snap.Snap = @ptrCast(@alignCast(saved));
+             if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= len or l.seq.tier != null) {
+                 s.reuse_failed = true;
+-            } else if (if (self.ranks) |r| r.restore(&l.seq, if (l.draft) |*d| d else null, kept) else snap.restore(self.stream, &l.seq, if (l.draft) |*d| d else null, kept)) |_| {
++            } else if (if (self.ranks) |r| r.restore(&l.seq, headOf(self, l), kept) else snap.restore(self.stream, &l.seq, headOf(self, l), kept)) |_| {
+                 l.filled = kept.at;
+                 s.cached = @intCast(kept.at);
+             } else |err| switch (err) {
+@@ -98,8 +104,8 @@ pub fn Snaps(comptime Cuda: type) type {
+             const self = of(ptr);
+             const s: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
+             const l = try self.lane(s);
+-            if (self.ranks) |r| return r.restore(&l.seq, if (l.draft) |*d| d else null, @ptrCast(@alignCast(saved)));
+-            try snap.restore(self.stream, &l.seq, if (l.draft) |*d| d else null, @ptrCast(@alignCast(saved)));
++            if (self.ranks) |r| return r.restore(&l.seq, headOf(self, l), @ptrCast(@alignCast(saved)));
++            try snap.restore(self.stream, &l.seq, headOf(self, l), @ptrCast(@alignCast(saved)));
+         }
+ 
+         pub fn drop(ptr: *anyopaque, saved: *anyopaque) void {
+diff --git a/zig/src/families/flashnext/cuda_lanes_taps.zig b/zig/src/families/flashnext/cuda_lanes_taps.zig
+new file mode 100644
+index 000000000..5a0f01050
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_lanes_taps.zig
+@@ -0,0 +1,70 @@
++//! A DFlash2 drafter's side of the lanes: a stream's tap ring and verify buffers, its rows as the drafter's features.
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const mtp = @import("cuda_mtp.zig");
++const taps = @import("cuda_taps.zig");
++const wt = @import("cuda_prompt_wt.zig");
++const be = lanes.backend;
++
++/// A drafting lane's tap ring and its verify windows' buffers, without the MTP head's caches.
++pub fn open(self: anytype, l: anytype) !void {
++    const t = self.taps orelse return error.NoTaps;
++    l.ring = try cuda.DeviceBuffer.alloc(self.engine.driver, t.ringBytes());
++    l.draft = try mtp.Draft.initWindow(self.gpa, self.engine.driver, self.stream, self.engine.chunk, self.engine.heads);
++    l.draft.?.taps = l.ring.?.ptr;
++}
++
++/// A lane's prompt pass taps into its ring when it has one.
++pub fn hook(self: anytype, l: anytype) taps.Hook {
++    const ring: u64 = if (l.ring) |b| b.ptr else 0;
++    return .{ .set = if (ring != 0) self.taps else null, .ring = ring };
++}
++
++/// A stream's bytes beside its sequence: its tap ring and its verify windows' buffers.
++pub fn streamBytes(t: *const taps.Taps, rows: usize, heads: anytype) usize {
++    return t.ringBytes() + mtp.Draft.windowBytes(rows, heads);
++}
++
++/// The tap ring's rows a drafter may read: an engine chunk, the drafter's window and a verify window's rows.
++pub fn ringRows(chunk: usize, window: usize) usize {
++    return @max(chunk, window) + mtp.max_rows;
++}
++
++/// Whether rows [start, start + count) stand in a ring of `rows` rows that has taken every row before `written`.
++pub fn held(start: u64, count: u64, written: u64, rows: usize) bool {
++    return count > 0 and start + count <= written and start + rows >= written;
++}
++
++pub fn Features(comptime Cuda: type) type {
++    return struct {
++        /// The drafter's layers must be the ones the load tapped (its config's, read before the engine's streams).
++        pub fn prepare(ptr: *anyopaque, layers: []const u32) anyerror!void {
++            const self: *Cuda = @ptrCast(@alignCast(ptr));
++            const t = self.taps orelse return error.NoTaps;
++            if (!std.mem.eql(u32, t.list(), layers)) return error.TapsMismatch;
++        }
++
++        /// Rows [start, start + count) of a stream's tap ring: `offset` the first one's position, slot p % rows.
++        pub fn features(ptr: *anyopaque, s: *lanes.Stream, layers: []const u32, start: u64, count: u32) anyerror!be.Features {
++            const self: *Cuda = @ptrCast(@alignCast(ptr));
++            const t = self.taps orelse return error.NoTaps;
++            if (!std.mem.eql(u32, t.list(), layers)) return error.TapsMismatch;
++            const l = try self.lane(s);
++            const ring = l.ring orelse return error.NoTaps;
++            // a long prompt asks past the ring: its newest rows stand, the drafter reads its window of them
++            if (!held(start + count - @min(count, t.rows), @min(count, t.rows), l.seq.fed, t.rows)) return error.RowsNotHeld;
++            return .{ .buffer = ring.ptr, .offset = start, .rows = count, .row_bytes = @intCast(t.n * wt.dims * 2), .space = .device, .dtype = .bf16 };
++        }
++    };
++}
++
++test "a ring's rows stand from the newest back its length, and nothing past what the passes wrote" {
++    try std.testing.expect(held(0, 10, 10, 64));
++    try std.testing.expect(held(36, 64, 100, 64));
++    try std.testing.expect(!held(35, 64, 100, 64));
++    try std.testing.expect(!held(90, 11, 100, 64));
++    try std.testing.expect(!held(5, 0, 10, 64));
++    try std.testing.expectEqual(@as(usize, 3072 + mtp.max_rows), ringRows(3072, 2048));
++    try std.testing.expectEqual(@as(usize, 2048 + mtp.max_rows), ringRows(1024, 2048));
++}
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index d6f66e03b..e569f35a5 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -458,6 +458,11 @@ test {
+     _ = @import("cuda_mtp_graphs_test.zig");
+     _ = @import("cuda_graph_tail.zig");
+     _ = @import("cuda_taps.zig");
++    _ = @import("cuda_dflash_config.zig");
++    _ = @import("cuda_dflash_open.zig");
++    _ = @import("cuda_dflash.zig");
++    _ = @import("cuda_dflash_frame.zig");
++    _ = @import("cuda_lanes_taps.zig");
+     _ = embed;
+     _ = hc;
+     _ = tiles;
+diff --git a/zig/src/native/cuda_disk_policy_test.zig b/zig/src/native/cuda_disk_policy_test.zig
+index d259aa7d1..bce4e0a16 100644
+--- a/zig/src/native/cuda_disk_policy_test.zig
++++ b/zig/src/native/cuda_disk_policy_test.zig
+@@ -154,6 +154,8 @@ test "disk identity: Flash Next CUDA resolved prompt rows, kernel forms and expe
+     var c: flash.Cuda = undefined;
+     c.engine = &e;
+     c.head = null;
++    c.taps = null;
++    c.draws = null;
+     c.set = null;
+     c.glue.mixed = 0;
+     c.depth = 6;
+diff --git a/zig/src/native/cuda_kept_test.zig b/zig/src/native/cuda_kept_test.zig
+index 4a8afd2d6..92494f8e1 100644
+--- a/zig/src/native/cuda_kept_test.zig
++++ b/zig/src/native/cuda_kept_test.zig
+@@ -341,6 +341,7 @@ test "CUDA kept: Flash Next's permit takes a state at its served window whole, w
+     var target: F.Cuda = undefined; // the permit reads the served window and whether a head drafts, nothing else
+     target.context = 1 << 18;
+     target.head = null;
++    target.taps = null;
+     try t.expectEqual(@as(u32, 1 << 18), W.longest(&target));
+     var tmp = t.tmpDir(.{});
+     defer tmp.cleanup();
+diff --git a/zig/src/native/draft_sources_cuda_test.zig b/zig/src/native/draft_sources_cuda_test.zig
+index 2e17d9d22..2fa50bf9d 100644
+--- a/zig/src/native/draft_sources_cuda_test.zig
++++ b/zig/src/native/draft_sources_cuda_test.zig
+@@ -102,6 +102,7 @@ test "draft sources: CUDA Qwen dense and MoE share copy-only target facts" {
+ test "draft sources: CUDA Flash Next follows the loaded checkpoint head" {
+     var b: @import("flashnext").native.Cuda = undefined;
+     b.head = null;
++    b.taps = null;
+     b.depth = 8;
+     b.depth_greedy = 8;
+     try check(b.facts(), null, true, false);
+diff --git a/zig/src/native/hip_drafter.zig b/zig/src/native/hip_drafter.zig
+index 2f4f6b8e5..45183bca6 100644
+--- a/zig/src/native/hip_drafter.zig
++++ b/zig/src/native/hip_drafter.zig
+@@ -26,9 +26,10 @@ fn familyRefusal(comptime F: type) []const u8 {
+     return "--drafter: " ++ what ++ " no DFlash2 drafter on HIP; serve without --drafter";
+ }
+ 
+-/// The family's refusal of --drafter before it loads: every family but one that declares `takes_drafter`.
++/// The family's refusal of --drafter before it loads: every family but one that declares `takes_drafter` on HIP.
+ fn refused(comptime F: type, o: api.Open) ?[]const u8 {
+-    if (o.drafter != null and !(@hasDecl(F, "takes_drafter") and F.takes_drafter)) return familyRefusal(F);
++    const cuda_only = @hasDecl(F, "drafter_cuda_only") and F.drafter_cuda_only; // its drafter runs on CUDA alone
++    if (o.drafter != null and !(@hasDecl(F, "takes_drafter") and F.takes_drafter and !cuda_only)) return familyRefusal(F);
+     return null;
+ }
+ 

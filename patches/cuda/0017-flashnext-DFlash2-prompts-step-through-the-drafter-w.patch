@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 03:40:10 +0700
+Subject: [PATCH 17/33] flashnext: DFlash2 prompts step through the drafter
+ wrapper (fill reported)
+
+---
+ zig/src/families/flashnext/cuda_lanes.zig      |  6 +++++-
+ zig/src/families/flashnext/cuda_lanes_taps.zig | 13 +++++++++++++
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 2865dca81..a23fa02c4 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -239,7 +239,9 @@ pub fn Namespace(comptime Tri: type) type {
+                     .features = lanes_taps.Features(Cuda).features,
+                 };
+                 const ranked_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
+-                return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = if (self.ranks == null) &scoring_table else &ranked_table };
++                const filling_table = comptime lanes_taps.filling(scoring_table);
++                const table = if (self.ranks != null) &ranked_table else if (self.taps != null) &filling_table else &scoring_table;
++                return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = table };
+             }
+ 
+             /// With the head: chains of up to 16 rows cut by its confidence, copies of up to the served window.
+@@ -340,6 +342,8 @@ pub fn Namespace(comptime Tri: type) type {
+                     try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true });
+                 } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks, .taps = lanes_taps.hook(self, l) });
+                 l.filled = if (last) null else cut.stop;
++                // DFlash2: the wrapper's drafter absorbs each step's rows up to here
++                if (self.taps != null) s.fill_at.store(@intCast(cut.stop), .monotonic);
+                 if (cut.kept > 0) try snaps.handOver(self, s, l, marks[0..cut.kept]);
+                 if (!last and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(cut.stop)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(cut.stop));
+                 return last;
+diff --git a/zig/src/families/flashnext/cuda_lanes_taps.zig b/zig/src/families/flashnext/cuda_lanes_taps.zig
+index 5a0f01050..2a8aea88d 100644
+--- a/zig/src/families/flashnext/cuda_lanes_taps.zig
++++ b/zig/src/families/flashnext/cuda_lanes_taps.zig
+@@ -36,6 +36,13 @@ pub fn held(start: u64, count: u64, written: u64, rows: usize) bool {
+     return count > 0 and start + count <= written and start + rows >= written;
+ }
+ 
++/// A DFlash2 load's table: its prompt steps report their fill, so the drafter absorbs each step's rows as they land.
++pub fn filling(comptime table: be.Backend.VTable) be.Backend.VTable {
++    var t = table;
++    t.reports_fill = true;
++    return t;
++}
++
+ pub fn Features(comptime Cuda: type) type {
+     return struct {
+         /// The drafter's layers must be the ones the load tapped (its config's, read before the engine's streams).
+@@ -68,3 +75,9 @@ test "a ring's rows stand from the newest back its length, and nothing past what
+     try std.testing.expectEqual(@as(usize, 3072 + mtp.max_rows), ringRows(3072, 2048));
+     try std.testing.expectEqual(@as(usize, 2048 + mtp.max_rows), ringRows(1024, 2048));
+ }
++
++test "a DFlash2 load's table reports its fill; the table it came from is unchanged" {
++    const t: be.Backend.VTable = .{ .prefill = undefined, .first = undefined, .queue = undefined, .read = undefined, .verify = undefined, .keep = undefined, .draft = undefined, .release = undefined };
++    const f = comptime filling(t);
++    try std.testing.expect(f.reports_fill and !t.reports_fill);
++}

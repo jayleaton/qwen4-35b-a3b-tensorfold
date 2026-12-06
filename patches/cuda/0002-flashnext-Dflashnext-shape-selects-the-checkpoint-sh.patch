@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 12:20:16 +0700
-Subject: [PATCH 2/7] flashnext: -Dflashnext-shape selects the checkpoint shape
- a CUDA build serves
+Subject: [PATCH 02/33] flashnext: -Dflashnext-shape selects the checkpoint
+ shape a CUDA build serves
 
 The CUDA path fixes Qwen3.8 Flash Next's widths at comptime. cuda_shape.zig
 names each shape (flash, the default, and Qwen4 35B-A3B's a3b) and the build

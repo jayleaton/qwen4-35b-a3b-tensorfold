@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:16:50 +0700
+Subject: [PATCH 25/33] flashnext: --drafter loads DFlash2 beside the MTP head;
+ its hold scores the head's rows
+
+With --drafter both drafters load (TF_FLASHNEXT_DRAFTS=0 keeps DFlash2 alone).
+One MTP draft is timed at load for the choice, the lanes keep both the head's
+draft state and the tap ring, and the prompt pass taps for the drafter. The
+DFlash2 hold scores the MTP head's 79,591 proposal rows instead of the whole
+vocabulary and maps its top-k back: 6.9 ms to 3.0 ms a hold.
+---
+ zig/src/families/flashnext/cuda_dflash.zig    | 10 ++++--
+ .../families/flashnext/cuda_dflash_frame.zig  | 32 +++++++++++++++++--
+ .../families/flashnext/cuda_dflash_open.zig   | 23 +++++++++----
+ .../families/flashnext/cuda_dflash_price.zig  | 25 +++++++++++++++
+ zig/src/families/flashnext/cuda_lanes.zig     |  2 +-
+ .../flashnext/cuda_lanes_admission_test.zig   |  1 +
+ .../families/flashnext/cuda_lanes_load.zig    |  8 +++--
+ .../families/flashnext/cuda_lanes_taps.zig    | 10 ++++++
+ zig/src/families/flashnext/cuda_mtp_ops.zig   |  2 +-
+ 9 files changed, 96 insertions(+), 17 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index 4d7c050c5..61a3e2c2a 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -115,12 +115,16 @@ pub const Draft = struct {
+     landing: lanes.draft_tree.Landing = .{},
+     /// A hold frame's ms by streams (timed at load at the block's depth): what a granted hold pays.
+     holds: [4]lanes.depth.HoldCost = undefined,
++    /// The target's own head beside it: one draft's ms (0: DFlash2 alone), the pair's price (Facts.own_head_ms).
++    own_ms: f64 = 0,
++    /// The head's proposal rows (its draft vocabulary) when it loads beside: holds score those, not the full head.
++    pruned: ?frame.Pruned = null,
+ 
+-    pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *prompt.Engine, glue: *const Glue, c: Config, dir: []const u8, tap_rows: usize, costs: []const lanes.config.Cost) !*Draft {
++    pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *prompt.Engine, glue: *const Glue, c: Config, dir: []const u8, tap_rows: usize, costs: []const lanes.config.Cost, pruned: ?frame.Pruned) !*Draft {
+         const d = try gpa.create(Draft);
+         errdefer gpa.destroy(d);
+         const drv = e.driver;
+-        d.* = .{ .gpa = gpa, .io = io, .e = e, .glue = glue, .c = c, .w = undefined, .mod = undefined, .fns = undefined, .mtp_mod = undefined, .absorbs = undefined, .acts = undefined, .sample_mod = undefined, .sample = undefined, .scratch = undefined, .staged = undefined, .tap_rows = tap_rows };
++        d.* = .{ .gpa = gpa, .io = io, .e = e, .glue = glue, .c = c, .w = undefined, .mod = undefined, .fns = undefined, .mtp_mod = undefined, .absorbs = undefined, .acts = undefined, .sample_mod = undefined, .sample = undefined, .scratch = undefined, .staged = undefined, .tap_rows = tap_rows, .pruned = pruned };
+         if (costs.len > d.costs.len) return error.BadDraftConfig;
+         @memcpy(d.costs[0..costs.len], costs);
+         d.n_costs = costs.len;
+@@ -269,6 +273,7 @@ pub const Draft = struct {
+             .chances = true,
+             .slack = @intCast(c.block - 1),
+             .hold_costs = &d.holds,
++            .own_head_ms = d.own_ms,
+         };
+     }
+ 
+@@ -365,6 +370,7 @@ test "the facts price a round by the timed windows, and the prior's chain keeps
+     var d: Draft = undefined;
+     d.c = .{ .hidden = 2048, .intermediate = 6144, .layers = 5, .vocab = 248320, .heads = 16, .kv_heads = 2, .head_dim = 128, .block = 8, .mask = 248077, .window = 2048, .group = 16, .rank = 256, .topk = 16, .eps = 1e-6, .theta = 1e7, .taps = @splat(0), .n_taps = 5 };
+     d.step_ms = 0.5;
++    d.own_ms = 0;
+     for (d.costs[0..8], 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 30 + @as(f64, @floatFromInt(w)) };
+     d.n_costs = 8;
+     const f = d.facts();
+diff --git a/zig/src/families/flashnext/cuda_dflash_frame.zig b/zig/src/families/flashnext/cuda_dflash_frame.zig
+index 6b1164240..5f4aa2407 100644
+--- a/zig/src/families/flashnext/cuda_dflash_frame.zig
++++ b/zig/src/families/flashnext/cuda_dflash_frame.zig
+@@ -1,4 +1,4 @@
+-//! DFlash2's passes on Flash Next: tapped rows absorbed into a stream's draft KV ring, a hold's block of 8 a stream.
++//! DFlash2 on Flash Next: rows into a draft KV ring, holds of 8 a stream; the pruned head after qwengine (Apache-2.0).
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+@@ -19,6 +19,9 @@ pub const Segment = extern struct { ring: u64, begin: i64, position: i64 };
+ /// The qwen35_draft kernels (tf_q35d_*) the passes launch.
+ pub const Fns = struct { gather_taps: cuda.Function, dyn_conv_batch: cuda.Function, norm_rope: cuda.Function, norm_rope_batch: cuda.Function, ring_put: cuda.Function, attn_partial: cuda.Function, attn_merge: cuda.Function, mask_rows: cuda.Function };
+ 
++/// A pruned head: the MTP head's proposal rows and their vocabulary ids (top-k ids index `ids`).
++pub const Pruned = struct { w: Projection, ids: []const u32 };
++
+ /// The absorb's kernels at a device position (flashnext_mtp's fn_d2_*): a pass replays as a graph.
+ pub const Absorbs = struct { gather: cuda.Function, norm_rope: cuda.Function, ring_put: cuda.Function };
+ 
+@@ -193,6 +196,7 @@ pub fn hold(d: anytype, items: []const dr.Hold, contexts: []const *Ctx) !void {
+     try s.d.check(s.d.api.cuMemcpyDtoHAsync_v2(st.ptr + hp_at, d.b.hp, rows * c.rank * 2, s.handle), "cuMemcpyDtoHAsync");
+     try s.synchronize();
+     const per = c.block - 1;
++    if (d.pruned) |p| remap(std.mem.bytesAsSlice(u32, st[words_at..][0 .. rows * lp_words * 4]), p.ids, c.topk);
+     for (items, contexts, 0..) |it, ctx, i| {
+         const cand: lanes.draft_tree.Candidates = .{
+             .words = st[words_at + i * per * lp_words * 4 ..][0 .. per * lp_words * 4],
+@@ -245,11 +249,33 @@ fn frameKernels(d: anytype, n: usize) !void {
+     const drafts = n * (c.block - 1);
+     try run(d, d.fns.mask_rows, .{ drafts, 1, 1 }, 256, .{ b.h, b.h2, cint(c.hidden), cint(c.block) });
+     try norm(d, b.h2, d.w.final_norm, b.x, drafts);
+-    _ = try tiles.matmul(&e.batch_k, s, b.x, b.xs, e.head_q, b.logits, b.part, b.part, drafts, 1);
+-    try d.sample.topkRows(s, b.logits, c.vocab, @intCast(c.topk), b.parts, b.words, drafts);
++    const head = if (d.pruned) |p| p.w else e.head_q;
++    _ = try tiles.matmul(&e.batch_k, s, b.x, b.xs, head, b.logits, b.part, b.part, drafts, 1);
++    try d.sample.topkRows(s, b.logits, head.n, @intCast(c.topk), b.parts, b.words, drafts);
+     try proj(d, d.w.selector, b.x, b.hp, drafts);
+ }
+ 
++/// Each row's top-k ids from the pruned head's row numbers to vocabulary ids.
++fn remap(words: []u32, ids: []const u32, topk: usize) void {
++    var r: usize = 0;
++    while (r + lp_words <= words.len) : (r += lp_words) for (words[r + 2 ..][0..topk]) |*w| {
++        w.* = if (w.* < ids.len) ids[w.*] else 0;
++    };
++}
++
++test "a pruned head's top-k row numbers become vocabulary ids; logits and other words stay" {
++    var w: [2 * lp_words]u32 = @splat(7);
++    w[2] = 0;
++    w[3] = 2;
++    w[lp_words + 2] = 1;
++    remap(&w, &.{ 100, 200, 300 }, 2);
++    try std.testing.expectEqual(@as(u32, 100), w[2]);
++    try std.testing.expectEqual(@as(u32, 300), w[3]);
++    try std.testing.expectEqual(@as(u32, 200), w[lp_words + 2]);
++    try std.testing.expectEqual(@as(u32, 7), w[4]); // past topk: untouched
++    try std.testing.expectEqual(@as(u32, 7), w[0]);
++}
++
+ test "the staging holds a full frame's ids, segments, words and selector rows, each aligned for its reads" {
+     try std.testing.expectEqual(@as(usize, 24), @sizeOf(Segment));
+     try std.testing.expect(segments_at % 8 == 0 and words_at % 4 == 0 and hp_at % 2 == 0);
+diff --git a/zig/src/families/flashnext/cuda_dflash_open.zig b/zig/src/families/flashnext/cuda_dflash_open.zig
+index ba311dc58..4e758d40d 100644
+--- a/zig/src/families/flashnext/cuda_dflash_open.zig
++++ b/zig/src/families/flashnext/cuda_dflash_open.zig
+@@ -7,6 +7,7 @@ const config = @import("cuda_dflash_config.zig");
+ const lanes_taps = @import("cuda_lanes_taps.zig");
+ const Taps = @import("cuda_taps.zig").Taps;
+ const Draft = @import("cuda_dflash.zig").Draft;
++const frame = @import("cuda_dflash_frame.zig");
+ const Config = config.Config;
+ 
+ /// The DFlash2 drafter `o.drafter` names, its config read and checked; null: none asked (MTP, or --no-drafts).
+@@ -21,12 +22,14 @@ pub fn select(gpa: std.mem.Allocator, io: std.Io, o: anytype, pages: usize) !?Co
+     return try Config.read(gpa, io, dir, config.target);
+ }
+ 
+-/// The window draws and the engine's taps for config `c`: every pass taps from here on.
+-pub fn attach(own: anytype, gpa: std.mem.Allocator, driver: *cuda.Driver, c: Config) !void {
+-    const w = try gpa.create(mtp.Draws);
+-    errdefer gpa.destroy(w);
+-    w.* = try mtp.Draws.init(gpa, driver, try @import("cuda_draw_batch.zig").enabled(), 1);
+-    own.draws = w;
++/// The window draws (the head's own when `paired`) and the engine's taps: every pass taps from here on.
++pub fn attach(own: anytype, gpa: std.mem.Allocator, driver: *cuda.Driver, c: Config, paired: bool) !void {
++    if (!paired) {
++        const w = try gpa.create(mtp.Draws);
++        errdefer gpa.destroy(w);
++        w.* = try mtp.Draws.init(gpa, driver, try @import("cuda_draw_batch.zig").enabled(), 1);
++        own.draws = w;
++    }
+     own.taps = try Taps.init(gpa, driver, c.tapList(), lanes_taps.ringRows(own.engine.chunk, c.window));
+     own.engine.taps = own.taps;
+ }
+@@ -68,9 +71,15 @@ pub fn Open(comptime Cuda: type) type {
+             var costs: [price.widths.len]lanes.config.Cost = undefined;
+             const widths: []lanes.config.Cost = &costs;
+             try price.windows(own.engine, @TypeOf(own.tri()), own.tri(), io, widths);
+-            const d = try Draft.init(gpa, io, own.engine, &own.glue, c, dir, t.rows, widths);
++            // the head beside it: one of its drafts timed, so a stream's round picks the source with more tokens a ms
++            const own_ms = if (own.head != null) try price.headStep(own, io) else 0;
++            // after qwengine (Apache-2.0): the hold's head scores the MTP head's proposal rows, not all 248,320
++            const pruned: ?frame.Pruned = if (own.head) |h| .{ .w = h.draft, .ids = h.ids } else null;
++            const d = try Draft.init(gpa, io, own.engine, &own.glue, c, dir, t.rows, widths, pruned);
++            d.own_ms = own_ms;
+             const hold = d.step_ms * @as(f64, @floatFromInt(c.block - 1));
+             std.log.info("flashnext: DFlash2 drafter: a hold {d:.2} ms; the target's window {d:.2} ms at 1 row, {d:.2} at 8, {d:.2} at {d}", .{ hold, widths[0].ms, widths[7].ms, widths[widths.len - 1].ms, widths[widths.len - 1].width });
++            if (own_ms > 0) std.log.info("flashnext: DFlash2 beside the MTP head ({d:.2} ms a draft): each stream's round picks one", .{own_ms});
+             return .{ .drafter = d.drafter(), .ctx = d, .close = close, .reserve = reserve };
+         }
+     };
+diff --git a/zig/src/families/flashnext/cuda_dflash_price.zig b/zig/src/families/flashnext/cuda_dflash_price.zig
+index ac6c6046a..6c2d0e1c0 100644
+--- a/zig/src/families/flashnext/cuda_dflash_price.zig
++++ b/zig/src/families/flashnext/cuda_dflash_price.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+ const prompt = @import("cuda_prompt.zig");
++const mtp = @import("cuda_mtp.zig");
+ const Cost = lanes.config.Cost;
+ 
+ /// The prompt the timed windows follow, and the passes a width (the quickest stands: the first pay the stalls).
+@@ -42,6 +43,30 @@ pub fn windows(e: *prompt.Engine, comptime Tri: type, tri: Tri, io: std.Io, out:
+     }
+ }
+ 
++/// One draft of the target's own head (an MTP chain step) beside the drafter: chains of 7 against chains of 1.
++pub fn headStep(own: anytype, io: std.Io) !f64 {
++    const e = own.engine;
++    const h = own.head orelse return 0;
++    var ms: [2]f64 = .{ std.math.inf(f64), std.math.inf(f64) };
++    for (0..runs) |_| for ([_]usize{ 1, 7 }, &ms) |count, *quickest| {
++        var seq = try e.newSeq(2 * lead);
++        defer seq.deinit(e.gpa);
++        var d = try mtp.Draft.init(own.gpa, e.driver, own.stream, 2 * lead, h.ids.len, e.chunk, e.heads);
++        defer d.deinit();
++        var ids: [lead]u32 = undefined;
++        for (&ids, 0..) |*x, i| x.* = @intCast(1000 + 7919 * i % 100_000);
++        const o = own.ops();
++        try o.prefill(&seq, &d, &ids);
++        var chain: mtp.Chain = undefined;
++        try e.stream.synchronize();
++        const t0 = std.Io.Clock.awake.now(io);
++        try o.draft(&d, ids[0..1], d.prompt_last, seq.fed + 1, count, null, 0, &chain);
++        try e.stream.synchronize();
++        quickest.* = @min(quickest.*, @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6);
++    };
++    return @max(0.01, (ms[1] - ms[0]) / 6);
++}
++
+ test "the timed sequence holds the prompt and every width's passes" {
+     try std.testing.expectEqual(@as(usize, 192), seqRows(widths[0..8]));
+     try std.testing.expect(seqRows(&widths) >= lead + runs * 232);
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index a23fa02c4..229245c11 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -309,7 +309,7 @@ pub fn Namespace(comptime Tri: type) type {
+                     l.part_draft = try Parts.take(&self.parts.drafts, self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, self.engine.chunk, self.engine.heads));
+                     l.draft = try mtp.Draft.initParts(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, l.part_draft.?);
+                 } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.init(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
+-                if (l.draft) |*d| d.label = s.id;
++                try lanes_taps.label(self, l, s.id); // the head's lane beside a DFlash2 drafter taps into a ring too
+                 s.cached = 0;
+                 // one rank restores first so a kept state's images skip the tower; ranks send every image's rows unfed
+                 if (self.ranks == null) try snaps.resumeKept(self, s, l, ids.len);
+diff --git a/zig/src/families/flashnext/cuda_lanes_admission_test.zig b/zig/src/families/flashnext/cuda_lanes_admission_test.zig
+index bb85f037c..df7268c25 100644
+--- a/zig/src/families/flashnext/cuda_lanes_admission_test.zig
++++ b/zig/src/families/flashnext/cuda_lanes_admission_test.zig
+@@ -37,6 +37,7 @@ fn Rig(comptime Cuda: type, comptime drop: anytype) type {
+             r.self.stream = r.stream;
+             r.self.ranks = null;
+             r.self.tier = null;
++            r.self.taps = null;
+             r.self.head = &r.head;
+             r.self.lanes = .empty;
+             r.self.parts = .{};
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index e6438de3f..ef8a52543 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -100,10 +100,12 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     errdefer if (own.vision) |v| v.deinit();
+     // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)
+     _ = try own.engine.reserve(@max(@min(o.context, own.engine.chunk), if (o.slide) @as(usize, @import("cuda_train.zig").pack_rows) else 0));
+-    // the MTP head unless --no-drafts (TF_FLASHNEXT_DRAFTS and _CONFIDENCE: the chain's rule, 6 and -0.4)
+-    if (dflash) |c| try @import("cuda_dflash_open.zig").attach(own, gpa, driver, c);
++    // --drafter: DFlash2 beside the head, a stream's round drafting with either; TF_FLASHNEXT_DRAFTS=0: DFlash2 alone
++    const paired = dflash != null and try @import("sys").environment.read(?usize, "TF_FLASHNEXT_DRAFTS", null) != @as(?usize, 0);
++    if (dflash) |c| try @import("cuda_dflash_open.zig").attach(own, gpa, driver, c, paired);
+     errdefer @import("cuda_dflash_open.zig").detach(own, gpa);
+-    if (o.drafts and (o.tp == 1 or o.rank == 0) and dflash == null) {
++    // the MTP head unless --no-drafts (TF_FLASHNEXT_DRAFTS and _CONFIDENCE: the chain's rule, 6 and -0.4)
++    if (o.drafts and (o.tp == 1 or o.rank == 0) and (dflash == null or paired)) {
+         own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir, e.widths);
+         const drafts = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DRAFTS", mtp.default_depth);
+         own.depth = @max(1, @min(mtp.max_chain, drafts));
+diff --git a/zig/src/families/flashnext/cuda_lanes_taps.zig b/zig/src/families/flashnext/cuda_lanes_taps.zig
+index 2a8aea88d..2505a7227 100644
+--- a/zig/src/families/flashnext/cuda_lanes_taps.zig
++++ b/zig/src/families/flashnext/cuda_lanes_taps.zig
+@@ -15,6 +15,16 @@ pub fn open(self: anytype, l: anytype) !void {
+     l.draft.?.taps = l.ring.?.ptr;
+ }
+ 
++/// The lane's label; a head's lane on a load that also taps (MTP beside DFlash2) gets its tap ring.
++pub fn label(self: anytype, l: anytype, id: []const u8) !void {
++    const d = if (l.draft) |*x| x else return;
++    d.label = id;
++    const t = self.taps orelse return;
++    if (self.head == null or l.ring != null) return;
++    l.ring = try cuda.DeviceBuffer.alloc(self.engine.driver, t.ringBytes());
++    d.taps = l.ring.?.ptr;
++}
++
+ /// A lane's prompt pass taps into its ring when it has one.
+ pub fn hook(self: anytype, l: anytype) taps.Hook {
+     const ring: u64 = if (l.ring) |b| b.ptr else 0;
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index fe0bde128..df7e9be91 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -144,7 +144,7 @@ pub fn Ops(comptime Tri: type) type {
+             if (seq.fed != at or d.len != at or d.drafted != 0 or d.pending != 0) return error.PositionMismatch;
+             d.media = if (seq.media) |*m| m.view() else null;
+             const last = stop == ids.len;
+-            try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = d.streams.ptr, .prompt = true, .marks = marks });
++            try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = d.streams.ptr, .prompt = true, .marks = marks, .taps = .{ .set = if (d.taps != 0) o.e.taps else null, .ring = d.taps } });
+             const head_to = @min(stop, ids.len - 1);
+             if (head_to > at) try o.forwardPrefill(d, ids[at + 1 .. head_to + 1], d.streams.ptr);
+             if (last) d.prompt_last = d.streams.ptr + (stop - 1 - at) * wide * 2;

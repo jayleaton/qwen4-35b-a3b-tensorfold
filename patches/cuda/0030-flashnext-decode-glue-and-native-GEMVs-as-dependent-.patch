@@ -1,0 +1,1009 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:35:51 +0700
+Subject: [PATCH 30/33] flashnext: decode glue and native GEMVs as dependent
+ launches (TF_FLASHNEXT_PDL=1)
+
+Off by default. On sm_90 and later, TF_FLASHNEXT_PDL=1 launches Flash Next's
+glue kernels (hc, attention, batch images) and the native qmmf path with the
+programmatic dependent launch attribute. Every glue kernel now opens with
+fn_pdl_enter (flashnext_pdl.cuh): launch_dependents, then griddepcontrol.wait,
+so a kernel reads its inputs only after the grid before has completed; qmmf
+streams its weights in before its own wait. Launched plain, the entry is a
+no-op, so the bits are the same either way.
+
+The PLE kernels copied into qwen4_ple.cu and the attention merge copied into
+the host instrument drop the entry, so those generated sources are unchanged.
+
+MXFP8D, decode graph on, ABBA (4 samples an arm), greedy hashes equal in
+every arm (x1 3002864d, x16 6f44998a):
+  no-drafts x1   43.38 -> 44.21 tok/s
+  no-drafts x16  218.6 -> 218.9
+  MTP x1         83.44 -> 84.37
+  MTP x16        286.9 -> 294.0
+PDL off matches the decode-graph commit within noise. Registers are unchanged on
+sm_80/86/89/120/121 for every kernel in the three images.
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  1 +
+ zig/build/qwen4_cuda_attention_host.zig       |  1 +
+ zig/kernels/cuda/flashnext_attn.cu            | 39 ++++++++++---------
+ zig/kernels/cuda/flashnext_attn_lanes.cuh     | 10 ++---
+ zig/kernels/cuda/flashnext_batch.cu           | 37 +++++++++---------
+ zig/kernels/cuda/flashnext_gdn_fused.cuh      |  4 +-
+ zig/kernels/cuda/flashnext_gdn_lanes.cuh      |  8 ++--
+ zig/kernels/cuda/flashnext_gdn_tpr.cuh        |  4 +-
+ zig/kernels/cuda/flashnext_hc.cu              | 35 +++++++++--------
+ zig/kernels/cuda/flashnext_hc_dense.cuh       |  8 ++--
+ zig/kernels/cuda/flashnext_pdl.cuh            | 10 +++++
+ zig/kernels/cuda/flashnext_qsa_tile.cuh       |  2 +-
+ zig/src/families/flashnext/cuda_batch.zig     |  8 ++--
+ .../families/flashnext/cuda_batch_kernels.zig |  2 +
+ zig/src/families/flashnext/cuda_batch_ops.zig |  6 +--
+ zig/src/families/flashnext/cuda_gdn_fused.zig |  4 +-
+ zig/src/families/flashnext/cuda_glue.zig      |  8 ++--
+ zig/src/families/flashnext/cuda_pdl.zig       | 35 +++++++++++++++++
+ .../families/flashnext/hybrid_ple_source.zig  |  4 +-
+ zig/src/platform/environment.zig              |  1 +
+ .../platform/environment_flashnext_test.zig   |  4 +-
+ 22 files changed, 143 insertions(+), 89 deletions(-)
+ create mode 100644 zig/kernels/cuda/flashnext_pdl.cuh
+ create mode 100644 zig/src/families/flashnext/cuda_pdl.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index f9ac7a2dc..11d43366c 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -560,6 +560,7 @@ reports the setting's own value, does not count as logging.
+ | `TF_FLASHNEXT_LOAD_THREADS` | release, tool, test | other |
+ | `TF_FLASHNEXT_LOGITS` | release, tool, test | writes-content |
+ | `TF_FLASHNEXT_OWNED` | release, tool, test | other |
++| `TF_FLASHNEXT_PDL` | release, tool, test | other |
+ | `TF_FLASHNEXT_PLE_CACHE_MIB` | release, tool, test | other |
+ | `TF_FLASHNEXT_PLE_IO` | release, tool, test | other |
+ | `TF_FLASHNEXT_PREFILL_MTP_LEAN` | release, tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index a970167e2..3ccf45ae3 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -256,6 +256,7 @@ stops the start with the variable, the supplied text and the accepted forms.
+ | `TF_FLASHNEXT_BATCH_HEADS` | Exactly `0` or `1`; default on |
+ | `TF_FLASHNEXT_SAMPLED_HEADS` | Exactly `0` or `1`; default on |
+ | `TF_FLASHNEXT_SHARED_SIDE` | Exactly `0` or `1`; default on |
++| `TF_FLASHNEXT_PDL` | Exactly `0` or `1`; default off. `1` launches Flash Next's decode glue kernels and native GEMVs as dependent launches on sm_90 and later (the same bits) |
+ | `TF_FLASHNEXT_HC_FUSE` | Exactly `0` or `1`; default on |
+ | `TF_FLASHNEXT_READOUT_FUSED` | Exactly `0` or `1`; default on. `0` restores the five-launch read-out; Metal, HIP and an MLX affine read-out refuse an explicit `1` |
+ | `TF_FLASHNEXT_KEEP_LATE` | Exactly `0` or `1`; unset or blank leaves the choice to the loader |
+diff --git a/zig/build/qwen4_cuda_attention_host.zig b/zig/build/qwen4_cuda_attention_host.zig
+index c269d3c14..993cd28dd 100644
+--- a/zig/build/qwen4_cuda_attention_host.zig
++++ b/zig/build/qwen4_cuda_attention_host.zig
+@@ -19,6 +19,7 @@ pub fn generate(a: std.mem.Allocator) ![]const u8 {
+     var merge = try edit.function(text, "void __launch_bounds__(256) fn_attn_merge(");
+     merge = try edit.once(a, merge, "void __launch_bounds__(256)", "void");
+     merge = try edit.once(a, merge, "__global__ ", "");
++    merge = try edit.once(a, merge, "fn_pdl_enter(); ", ""); // the dependent-launch entry is device only
+     return std.mem.concat(a, u8, &.{
+         \\#include "hc_native_support.h"
+         \\namespace ca {
+diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
+index 46b75306f..28a1d619b 100644
+--- a/zig/kernels/cuda/flashnext_attn.cu
++++ b/zig/kernels/cuda/flashnext_attn.cu
+@@ -3,6 +3,7 @@
+ // glue.py and attention.py's arithmetic and bf16 rounding points; the attention dots on mma tiles, K ascending.
+ 
+ #include <cuda_bf16.h>
++#include "flashnext_pdl.cuh"
+ #include <math.h>
+ #include <stdint.h>
+ 
+@@ -99,7 +100,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_prep(const __nv_bfloat
+                                                                __nv_bfloat16* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
+                                                                __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV,
+                                                                int NI, int IHD, int HALF) {
+-    fn_attn_prep_body<false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0,
++    fn_pdl_enter(); fn_attn_prep_body<false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0,
+                              0, Pg{});
+ }
+ 
+@@ -110,7 +111,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_media(const __nv_
+                                                                __nv_bfloat16* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
+                                                                __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV,
+                                                                int NI, int IHD, int HALF, const int* rope3, int n, int delta) {
+-    fn_attn_prep_body<false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n,
++    fn_pdl_enter(); fn_attn_prep_body<false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n,
+                              delta, Pg{});
+ }
+ 
+@@ -121,7 +122,7 @@ extern "C" __global__ void __launch_bounds__(256)
+                        __nv_bfloat16* __restrict__ Q, __nv_bfloat16* __restrict__ KC, __nv_bfloat16* __restrict__ VC,
+                        __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ,
+                        int NKV, int NI, int IHD, int HALF, Pg pg) {
+-    fn_attn_prep_body<true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0,
++    fn_pdl_enter(); fn_attn_prep_body<true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0,
+                             0, pg);
+ }
+ 
+@@ -132,14 +133,14 @@ extern "C" __global__ void __launch_bounds__(256)
+                              __nv_bfloat16* __restrict__ KC, __nv_bfloat16* __restrict__ VC,
+                              __nv_bfloat16* __restrict__ IQ, __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ,
+                              int NKV, int NI, int IHD, int HALF, const int* rope3, int n, int delta, Pg pg) {
+-    fn_attn_prep_body<true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n,
++    fn_pdl_enter(); fn_attn_prep_body<true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, rope3, n,
+                             delta, pg);
+ }
+ 
+ // glue._attn_gate, program (row, head) of HD threads: bf16(o / (1 + e^-gate)) and its 32-group sums.
+ extern "C" __global__ void __launch_bounds__(256) fn_attn_gate(const __nv_bfloat16* __restrict__ O, const __nv_bfloat16* __restrict__ P,
+                                                                __nv_bfloat16* __restrict__ OUT, float* __restrict__ XS, int PW, int NQ) {
+-    const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
++    fn_pdl_enter(); const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+     const float o = bf(O[(static_cast<long long>(r) * NQ + h) * HD + d]);
+     const float g = bf(P[static_cast<long long>(r) * PW + h * 2 * HD + HD + d]);
+     const float out = rbf(__fdiv_rn(o, __fadd_rn(1.0f, tf_exp(-g))));
+@@ -179,14 +180,14 @@ extern "C" __global__ void __launch_bounds__(128) fn_qsa_pool(const __nv_bfloat1
+                                                               const int* __restrict__ POS0, const float* __restrict__ W,
+                                                               const float* __restrict__ INV, float eps, int R, int DI, int HALF,
+                                                               int RATIO) {
+-    fn_qsa_pool_body<false>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, nullptr, 0, 0, Pg{});
++    fn_pdl_enter(); fn_qsa_pool_body<false>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, nullptr, 0, 0, Pg{});
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128) fn_qsa_pool_media(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
+                                                               const int* __restrict__ POS0, const float* __restrict__ W,
+                                                               const float* __restrict__ INV, float eps, int R, int DI, int HALF,
+                                                               int RATIO, const int* rope3, int n, int delta) {
+-    fn_qsa_pool_body<false>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, rope3, n, delta, Pg{});
++    fn_pdl_enter(); fn_qsa_pool_body<false>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, rope3, n, delta, Pg{});
+ }
+ 
+ // fn_qsa_pool through a stream's page table: IKC and POOLED are its arena's slot in page 0.
+@@ -194,7 +195,7 @@ extern "C" __global__ void __launch_bounds__(128)
+     fn_qsa_pool_paged(const __nv_bfloat16* __restrict__ IKC, __nv_bfloat16* __restrict__ POOLED,
+                       const int* __restrict__ POS0, const float* __restrict__ W, const float* __restrict__ INV,
+                       float eps, int R, int DI, int HALF, int RATIO, Pg pg) {
+-    fn_qsa_pool_body<true>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, nullptr, 0, 0, pg);
++    fn_pdl_enter(); fn_qsa_pool_body<true>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, nullptr, 0, 0, pg);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128)
+@@ -202,14 +203,14 @@ extern "C" __global__ void __launch_bounds__(128)
+                             const int* __restrict__ POS0, const float* __restrict__ W, const float* __restrict__ INV,
+                             float eps, int R, int DI, int HALF, int RATIO, const int* rope3, int n, int delta,
+                             Pg pg) {
+-    fn_qsa_pool_body<true>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, rope3, n, delta, pg);
++    fn_pdl_enter(); fn_qsa_pool_body<true>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, rope3, n, delta, pg);
+ }
+ 
+ // attention._scores, program (row, 64 blocks): the heads' sum of relu(q . k) / sqrt(DI), rows past TOP (DI 128).
+ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
+                                                                 const int* __restrict__ POS0, float* __restrict__ SC, int NB, int HI,
+                                                                 int RATIO, int TOP) {
+-    constexpr int DI = 128;
++    fn_pdl_enter(); constexpr int DI = 128;
+     __shared__ float qs[8][DI];
+     const int r = blockIdx.x, j = blockIdx.y;
+     const int complete = (POS0[0] + r + 1) / RATIO;
+@@ -471,7 +472,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks(const __nv_bflo
+                                                                  const int* __restrict__ IDS, const int* __restrict__ NKR,
+                                                                  const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
+                                                                  float SCALE, int IDW, int QSA) {
+-    attn_chunks<1>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
++    fn_pdl_enter(); attn_chunks<1>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
+ }
+ 
+ // attn_chunks on one buffer, a row's chunks merged in place (prompt rows): OUT bf16 in PO's place, no partials.
+@@ -480,7 +481,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_fused(const __nv_bfloa
+                                                                 float* __restrict__ OUT, const int* __restrict__ IDS, const int* __restrict__ NKR,
+                                                                 const int* __restrict__ SPR, int H, int HK, int G, int CH,
+                                                                 float SCALE, int IDW, int QSA) {
+-    attn_chunks<1, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA);
++    fn_pdl_enter(); attn_chunks<1, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW, QSA);
+ }
+ 
+ // attn_chunks with one buffer, keys then values (17 to 256 rows: prompt chunks and wide decode rounds), the same sums.
+@@ -490,7 +491,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_one(const __nv_
+                                                                      const int* __restrict__ IDS, const int* __restrict__ NKR,
+                                                                      const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
+                                                                      float SCALE, int IDW, int QSA) {
+-    attn_chunks<1, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
++    fn_pdl_enter(); attn_chunks<1, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
+ }
+ 
+ // attn_chunks with the next tile's loads in flight (a decode round's few rows): the same sums.
+@@ -500,7 +501,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_ahead(const __n
+                                                                        const int* __restrict__ IDS, const int* __restrict__ NKR,
+                                                                        const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
+                                                                        float SCALE, int IDW, int QSA) {
+-    attn_chunks<2>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
++    fn_pdl_enter(); attn_chunks<2>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
+ }
+ 
+ // fn_attn_fused, fn_attn_chunks_one and fn_attn_chunks_ahead through a stream's page table: the same sums.
+@@ -509,7 +510,7 @@ extern "C" __global__ void __launch_bounds__(128)
+                         const __nv_bfloat16* __restrict__ VC, const int* __restrict__ POS0, float* __restrict__ OUT,
+                         const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR, int H,
+                         int HK, int G, int CH, float SCALE, int IDW, int QSA, Pg pg) {
+-    attn_chunks<1, true, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW,
++    fn_pdl_enter(); attn_chunks<1, true, true, true>(Q, KC, VC, POS0, OUT, nullptr, nullptr, IDS, NKR, SPR, H, HK, G, CH, 1, SCALE, IDW,
+                                      QSA, pg);
+ }
+ 
+@@ -519,7 +520,7 @@ extern "C" __global__ void __launch_bounds__(128)
+                              float* __restrict__ PM, float* __restrict__ PL, const int* __restrict__ IDS,
+                              const int* __restrict__ NKR, const int* __restrict__ SPR, int H, int HK, int G, int CH,
+                              int NCH, float SCALE, int IDW, int QSA, Pg pg) {
+-    attn_chunks<1, true, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA,
++    fn_pdl_enter(); attn_chunks<1, true, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA,
+                                       pg);
+ }
+ 
+@@ -529,7 +530,7 @@ extern "C" __global__ void __launch_bounds__(128)
+                                float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                                const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
+                                int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA, Pg pg) {
+-    attn_chunks<2, false, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA,
++    fn_pdl_enter(); attn_chunks<2, false, false, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA,
+                                        pg);
+ }
+ 
+@@ -564,7 +565,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* __r
+                                                                 __nv_bfloat16* __restrict__ OUT, const int* __restrict__ NKR,
+                                                                 const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH,
+                                                                 int QSA) {
+-    fn_attn_merge_body(PO, PM, PL, POS0, OUT, NKR, SPR, H, HK, G, CH, NCH, QSA);
++    fn_pdl_enter(); fn_attn_merge_body(PO, PM, PL, POS0, OUT, NKR, SPR, H, HK, G, CH, NCH, QSA);
+ }
+ 
+ #include "flashnext_qsa_tile.cuh"
+@@ -578,7 +579,7 @@ extern "C" __global__ void __launch_bounds__(256)
+     fn_qsa_scores_paged(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
+                         const int* __restrict__ POS0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows,
+                         Pg pg) {
+-    qsa_tile::scores_body<8, 4, true>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, pg);
++    fn_pdl_enter(); qsa_tile::scores_body<8, 4, true>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, pg);
+ }
+ 
+ #include "flashnext_attn_lanes.cuh"
+diff --git a/zig/kernels/cuda/flashnext_attn_lanes.cuh b/zig/kernels/cuda/flashnext_attn_lanes.cuh
+index fac886996..bafdcc50a 100644
+--- a/zig/kernels/cuda/flashnext_attn_lanes.cuh
++++ b/zig/kernels/cuda/flashnext_attn_lanes.cuh
+@@ -19,7 +19,7 @@ extern "C" __global__ void __launch_bounds__(256)
+                        const int* __restrict__ LI, const float* __restrict__ QW, const float* __restrict__ KW,
+                        const float* __restrict__ IW, const float* __restrict__ INV, __nv_bfloat16* __restrict__ Q,
+                        __nv_bfloat16* __restrict__ IQ, float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
+-    const int l = fn_lanes::lane(LI, blockIdx.x);
++    fn_pdl_enter(); const int l = fn_lanes::lane(LI, blockIdx.x);
+     fn_attn_prep_body<false>(P, fn_lanes::shift(LI, l), QW, KW, IW, INV, Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1),
+                              IQ, fn_lanes::at(LP, l, 2), eps, PW, NQ, NKV, NI, IHD, HALF, nullptr, 0, 0, Pg{});
+ }
+@@ -28,7 +28,7 @@ extern "C" __global__ void __launch_bounds__(256)
+ extern "C" __global__ void __launch_bounds__(128)
+     fn_qsa_pool_lanes(const unsigned long long* __restrict__ LP, const int* __restrict__ LI, const float* __restrict__ W,
+                       const float* __restrict__ INV, float eps, int DI, int HALF, int RATIO) {
+-    const int l = blockIdx.y;
++    fn_pdl_enter(); const int l = blockIdx.y;
+     fn_qsa_pool_body<false>(fn_lanes::at(LP, l, 2), fn_lanes::at(LP, l, 3), fn_lanes::pos(LI, l), W, INV, eps,
+                             fn_lanes::rows(LI, l), DI, HALF, RATIO, nullptr, 0, 0, Pg{});
+ }
+@@ -39,7 +39,7 @@ extern "C" __global__ void __launch_bounds__(128)
+                          const int* __restrict__ LI, float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                          const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR, int H,
+                          int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA) {
+-    const int l = fn_lanes::lane(LI, blockIdx.x);
++    fn_pdl_enter(); const int l = fn_lanes::lane(LI, blockIdx.x);
+     attn_chunks<2>(Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1), fn_lanes::shift(LI, l), PO, PM, PL, IDS, NKR, SPR,
+                    H, HK, G, CH, NCH, SCALE, IDW, QSA);
+ }
+@@ -49,14 +49,14 @@ extern "C" __global__ void __launch_bounds__(256)
+     fn_attn_merge_lanes(const float* __restrict__ PO, const float* __restrict__ PM, const float* __restrict__ PL,
+                         const int* __restrict__ LI, __nv_bfloat16* __restrict__ OUT, const int* __restrict__ NKR,
+                         const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, int QSA) {
+-    fn_attn_merge_body(PO, PM, PL, fn_lanes::shift(LI, fn_lanes::lane(LI, blockIdx.x)), OUT, NKR, SPR, H, HK, G, CH, NCH, QSA);
++    fn_pdl_enter(); fn_attn_merge_body(PO, PM, PL, fn_lanes::shift(LI, fn_lanes::lane(LI, blockIdx.x)), OUT, NKR, SPR, H, HK, G, CH, NCH, QSA);
+ }
+ 
+ // qsa_tile::scores<8, 4> over a shared round's lanes, lane blockIdx.z, on that lane's rows and pooled keys.
+ extern "C" __global__ void __launch_bounds__(256)
+     fn_qsa_scores_lanes(const __nv_bfloat16* __restrict__ IQ, const unsigned long long* __restrict__ LP,
+                         const int* __restrict__ LI, float* __restrict__ SC, int NB, int RATIO, int TOP) {
+-    const int l = blockIdx.z, rows = fn_lanes::rows(LI, l), r0 = fn_lanes::row0(LI, l);
++    fn_pdl_enter(); const int l = blockIdx.z, rows = fn_lanes::rows(LI, l), r0 = fn_lanes::row0(LI, l);
+     if (static_cast<int>(blockIdx.x) * 8 >= rows) return;
+     qsa_tile::scores_body<8, 4, false>(IQ + static_cast<long long>(r0) * 4 * 128, fn_lanes::at(LP, l, 3),
+                                        fn_lanes::pos(LI, l), SC + static_cast<long long>(r0) * NB, NB, RATIO, TOP, rows,
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index 256729dab..49890fd19 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -1,6 +1,7 @@
+ // The small device steps of Flash Next's batched prompt pass (cuda_batch.zig), built without FMA contraction.
+ 
+ #include <cuda_bf16.h>
++#include "flashnext_pdl.cuh"
+ #include <stdint.h>
+ #include "common/reduce.cuh"
+ #include "common/act.cuh"
+@@ -9,7 +10,7 @@
+ // out[i] = the sum of the sk slices' part[s][i] in order, rounded once (qmm.cu's reduce_kernel): bf16 if out_bf16.
+ extern "C" __global__ void fn_sum_slices(const float* __restrict__ part, void* __restrict__ out, int out_bf16,
+                                          long long n, int sk) {
+-    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
++    fn_pdl_enter(); const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+     if (i >= n) return;
+     float acc = part[i];
+     for (int s = 1; s < sk; ++s) acc = acc + part[static_cast<long long>(s) * n + i];
+@@ -33,7 +34,7 @@ static __device__ __forceinline__ void shift_window(__nv_bfloat16* __restrict__
+ 
+ extern "C" __global__ void fn_shift_window(__nv_bfloat16* __restrict__ win, const __nv_bfloat16* __restrict__ rows,
+                                            long long stride, int n, int taps, int c) {
+-    shift_window(win, rows, stride, n, taps, c);
++    fn_pdl_enter(); shift_window(win, rows, stride, n, taps, c);
+ }
+ 
+ // ---- the DeltaNet chain over a chunk: flashnext_gdn.cu's chain cut into front, rows and norm, with its bits ----
+@@ -125,7 +126,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front(
+         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+         float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) {
+-    gdn_front<FN_NK, FN_NV, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
++    fn_pdl_enter(); gdn_front<FN_NK, FN_NV, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
+ }
+ 
+ // fn_gdn_front (whole heads) with the window's k, v and gates into the log after its pending rows (q as there).
+@@ -133,7 +134,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_log(
+         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+         float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows) {
+-    using namespace fn_gdn;
++    fn_pdl_enter(); using namespace fn_gdn;
+     float* vl = log + (size_t)log_rows * NK * DK;
+     gdn_front<NK, NV, true>(P, cs, cw, a_log, dt_bias, qn, log, vl, vl + (size_t)log_rows * NV * DV, ctl, log_rows);
+ }
+@@ -143,7 +144,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_h8(
+         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+         float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) {
+-    gdn_front<FN_NK / 2, FN_NV / 2, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
++    fn_pdl_enter(); gdn_front<FN_NK / 2, FN_NV / 2, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
+ }
+ 
+ // The chain through the chunk from state_in to state_out (in place, or apart for a rollback): a warp 4 state rows.
+@@ -217,13 +218,13 @@ static __device__ __forceinline__ void gdn_rows(
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows(
+         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+         const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) {
+-    gdn_rows<FN_NK, FN_NV>(qn, kn, v, gb, state, state, rows, ys_out);
++    fn_pdl_enter(); gdn_rows<FN_NK, FN_NV>(qn, kn, v, gb, state, state, rows, ys_out);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to(
+         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+         const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+-    gdn_rows<FN_NK, FN_NV>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
++    fn_pdl_enter(); gdn_rows<FN_NK, FN_NV>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+ }
+ 
+ // A window's chain after its stream's pending rows: those first (state only), then its rows read out; fn_gdn_rows' sums
+@@ -291,7 +292,7 @@ static __device__ __forceinline__ void gdn_rows_late(
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late(
+         const float* __restrict__ qn, const float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows,
+         int store_above, float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+-    gdn_rows_late(qn, log, ctl, log_rows, store_above, state_in, state_out, rows, ys_out);
++    fn_pdl_enter(); gdn_rows_late(qn, log, ctl, log_rows, store_above, state_in, state_out, rows, ys_out);
+ }
+ 
+ // A rolled-back lane's conv windows and n-gram tail in one launch: each window is its copy moved on by `keep` rows.
+@@ -311,7 +312,7 @@ struct Jobs {
+ }  // namespace fn_roll
+ 
+ extern "C" __global__ void fn_late_roll(const fn_roll::Jobs t, int keep) {
+-    const fn_roll::Job& j = t.j[blockIdx.y];
++    fn_pdl_enter(); const fn_roll::Job& j = t.j[blockIdx.y];
+     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+     if (ch >= j.c) return;
+     for (int r = 0; r < j.taps; ++r) {
+@@ -327,13 +328,13 @@ extern "C" __global__ void fn_late_roll(const fn_roll::Jobs t, int keep) {
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_h8(
+         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+         const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) {
+-    gdn_rows<FN_NK / 2, FN_NV / 2>(qn, kn, v, gb, state, state, rows, ys_out);
++    fn_pdl_enter(); gdn_rows<FN_NK / 2, FN_NV / 2>(qn, kn, v, gb, state, state, rows, ys_out);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to_h8(
+         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+         const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+-    gdn_rows<FN_NK / 2, FN_NV / 2>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
++    fn_pdl_enter(); gdn_rows<FN_NK / 2, FN_NV / 2>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+ }
+ 
+ template <int NK, int NV>
+@@ -369,14 +370,14 @@ static __device__ __forceinline__ void gdn_norm(
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm(
+         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+         float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
+-    gdn_norm<FN_NK, FN_NV>(ys_in, P, norm_w, eps, out, xs);
++    fn_pdl_enter(); gdn_norm<FN_NK, FN_NV>(ys_in, P, norm_w, eps, out, xs);
+ }
+ 
+ // fn_gdn_norm on one rank's 24 value heads (z read from its 8,240-wide projection rows).
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_h8(
+         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+         float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
+-    gdn_norm<FN_NK / 2, FN_NV / 2>(ys_in, P, norm_w, eps, out, xs);
++    fn_pdl_enter(); gdn_norm<FN_NK / 2, FN_NV / 2>(ys_in, P, norm_w, eps, out, xs);
+ }
+ 
+ // ---- sparse attention (QSA): each row's blocks ----------------------------------------------------------------------
+@@ -546,7 +547,7 @@ extern "C" __global__ void __launch_bounds__(1024) fn_qsa_select(const float* __
+                                                                  const int* __restrict__ pos0, int* __restrict__ ids,
+                                                                  int* __restrict__ nkr, int* __restrict__ spr, int nb,
+                                                                  int idw, int top, int ratio) {
+-    fn_qsa_select_body(sc, pos0, ids, nkr, spr, nb, idw, top, ratio);
++    fn_pdl_enter(); fn_qsa_select_body(sc, pos0, ids, nkr, spr, nb, idw, top, ratio);
+ }
+ 
+ // fn_qsa_select over a shared round's rows in one launch: each row reads its lane's position from LI.
+@@ -554,14 +555,14 @@ extern "C" __global__ void __launch_bounds__(1024) fn_qsa_select_lanes(const flo
+                                                                        const int* __restrict__ LI, int* __restrict__ ids,
+                                                                        int* __restrict__ nkr, int* __restrict__ spr, int nb,
+                                                                        int idw, int top, int ratio) {
+-    constexpr int MAX = 32;
++    fn_pdl_enter(); constexpr int MAX = 32;
+     fn_qsa_select_body(sc, LI + LI[4 * MAX + blockIdx.x], ids, nkr, spr, nb, idw, top, ratio);
+ }
+ 
+ // Training or a live pocket requests the ordered FP32 expert sum.
+ extern "C" __global__ void fn_moe_sum(const float* __restrict__ y, const float* __restrict__ wts, float* __restrict__ out,
+                                       int d, int slots) {
+-    const int r = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x;
++    fn_pdl_enter(); const int r = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x;
+     if (col >= d) return;
+     float acc = 0.0f;
+     for (int k = 0; k < slots; ++k)
+@@ -572,13 +573,13 @@ extern "C" __global__ void fn_moe_sum(const float* __restrict__ y, const float*
+ // dst [rows, width] (rows dst_pitch apart) = the columns src [rows, width] (src_pitch apart), 16-bit values.
+ extern "C" __global__ void fn_copy_cols(const uint16_t* __restrict__ src, long long src_pitch, uint16_t* __restrict__ dst,
+                                         long long dst_pitch, int width) {
+-    const int col = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
++    fn_pdl_enter(); const int col = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+     if (col < width) dst[r * dst_pitch + col] = src[r * src_pitch + col];
+ }
+ 
+ // A rank's picks as its experts' ids: first..first+local-1 become 0..local-1, any other id (the shared slot too) local.
+ extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __restrict__ out, int n, int first, int local) {
+-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    fn_pdl_enter(); const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= n) return;
+     const int p = picks[i];
+     out[i] = p >= first && p < first + local ? p - first : local;
+diff --git a/zig/kernels/cuda/flashnext_gdn_fused.cuh b/zig/kernels/cuda/flashnext_gdn_fused.cuh
+index 81199f230..8c0e8f007 100644
+--- a/zig/kernels/cuda/flashnext_gdn_fused.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_fused.cuh
+@@ -239,7 +239,7 @@ extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused(
+         const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
+         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
+         float* __restrict__ ys_out, int cut0, float* cut0_state, int cut1, float* cut1_state) {
+-    // a pass without a mark inside (nearly all) runs the chain without the per-row check
++    fn_pdl_enter(); // a pass without a mark inside (nearly all) runs the chain without the per-row check
+     if (cut0 == 0 && cut1 == 0)
+         gdn_fused::run<FN_NK, FN_NV, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
+     else
+@@ -252,6 +252,6 @@ extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused_h8
+         const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* state_in, float* state_out, int rows,
+         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
+         float* __restrict__ ys_out) {
+-    // the marks run with whole heads only: a rank's half set never cuts
++    fn_pdl_enter(); // the marks run with whole heads only: a rank's half set never cuts
+     gdn_fused::run<FN_NK / 2, FN_NV / 2, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
+ }
+diff --git a/zig/kernels/cuda/flashnext_gdn_lanes.cuh b/zig/kernels/cuda/flashnext_gdn_lanes.cuh
+index adfdf447d..ed0b3d04e 100644
+--- a/zig/kernels/cuda/flashnext_gdn_lanes.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_lanes.cuh
+@@ -20,7 +20,7 @@ struct Lanes {
+ 
+ // Each lane's rows and conv window into its keep (the lone pass's two copies), 16 bytes a thread.
+ extern "C" __global__ void fn_gdn_lanes_keep(const fn_lanes::Lanes t) {
+-    using namespace fn_gdn;
++    fn_pdl_enter(); using namespace fn_gdn;
+     constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+     const fn_lanes::Lane& l = t.l[blockIdx.y];
+     const long long nproj = (long long)l.rows * PW * 2 / 16, nhist = (long long)(TAPS - 1) * C * 2 / 16;
+@@ -36,7 +36,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_lanes_front(
+         const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+         float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb, int log_rows,
+         const fn_lanes::Lanes t) {
+-    using namespace fn_gdn;
++    fn_pdl_enter(); using namespace fn_gdn;
+     const fn_lanes::Lane& l = t.l[blockIdx.z];
+     if ((int)blockIdx.x >= l.rows) return;
+     float* q = qn + (size_t)l.row0 * NK * DK;
+@@ -53,7 +53,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_lanes_front(
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain(
+         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v, const float* __restrict__ gb,
+         float* __restrict__ ys, int log_rows, int store_above, const fn_lanes::Lanes t) {
+-    using namespace fn_gdn;
++    fn_pdl_enter(); using namespace fn_gdn;
+     const fn_lanes::Lane& l = t.l[blockIdx.z];
+     const float* q = qn + (size_t)l.row0 * NK * DK;
+     float* y = ys + (size_t)l.row0 * NV * DV;
+@@ -64,7 +64,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain(
+ 
+ // Every lane's conv window moved on past its rows: grid (C / 256 rounded up, lanes).
+ extern "C" __global__ void fn_gdn_lanes_shift(const fn_lanes::Lanes t) {
+-    using namespace fn_gdn;
++    fn_pdl_enter(); using namespace fn_gdn;
+     constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+     const fn_lanes::Lane& l = t.l[blockIdx.y];
+     shift_window(l.conv, l.proj, PW, l.rows, TAPS - 1, C);
+diff --git a/zig/kernels/cuda/flashnext_gdn_tpr.cuh b/zig/kernels/cuda/flashnext_gdn_tpr.cuh
+index a178bbab2..083217e0a 100644
+--- a/zig/kernels/cuda/flashnext_gdn_tpr.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_tpr.cuh
+@@ -118,12 +118,12 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
+ extern "C" __global__ void __launch_bounds__(256) fn_gdn_chain_tpr(const float* qn, const float* kn, const float* v,
+                                                                  const float* gb, const float* state_in, float* state_out,
+                                                                  int rows, float* ys_out) {
+-    gdn_tpr::chain<FN_NK, FN_NV, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
++    fn_pdl_enter(); gdn_tpr::chain<FN_NK, FN_NV, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+ }
+ 
+ // fn_gdn_chain_tpr on one rank's 8 key and 24 value heads.
+ extern "C" __global__ void __launch_bounds__(256) fn_gdn_chain_tpr_h8(const float* qn, const float* kn, const float* v,
+                                                                     const float* gb, const float* state_in,
+                                                                     float* state_out, int rows, float* ys_out) {
+-    gdn_tpr::chain<FN_NK / 2, FN_NV / 2, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
++    fn_pdl_enter(); gdn_tpr::chain<FN_NK / 2, FN_NV / 2, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+ }
+diff --git a/zig/kernels/cuda/flashnext_hc.cu b/zig/kernels/cuda/flashnext_hc.cu
+index 2f9c1601a..12b9f684a 100644
+--- a/zig/kernels/cuda/flashnext_hc.cu
++++ b/zig/kernels/cuda/flashnext_hc.cu
+@@ -3,6 +3,7 @@
+ // glue.py and qmm.py's arithmetic and bf16 rounding points, the 4-bit dots on mma tiles with K in ascending order.
+ 
+ #include "flashnext_shape.cuh"
++#include "flashnext_pdl.cuh"
+ #include <cuda_bf16.h>
+ #include <stdint.h>
+ 
+@@ -100,19 +101,19 @@ __device__ __forceinline__ void hc_writeback(const __nv_bfloat16* H, __nv_bfloat
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback0(const __nv_bfloat16* H, float* PSS, int D, int S) {
+-    hc_writeback<0>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, 0, D, S, 0, 1, 1);
++    fn_pdl_enter(); hc_writeback<0>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, 0, D, S, 0, 1, 1);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_moe(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
+                                                                       const __nv_bfloat16* INJ, const float* Y,
+                                                                       const float* WTS, int D, int S, int TOPK, int SLOTS) {
+-    hc_writeback<2>(H, HOUT, PSS, nullptr, INJ, Y, WTS, 0, D, S, TOPK, SLOTS, 1);
++    fn_pdl_enter(); hc_writeback<2>(H, HOUT, PSS, nullptr, INJ, Y, WTS, 0, D, S, TOPK, SLOTS, 1);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_slices(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS,
+                                                                          const float* BR, const __nv_bfloat16* INJ,
+                                                                          long long RS, int D, int S, int WORLD) {
+-    hc_writeback<4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, RS, D, S, 0, 1, WORLD);
++    fn_pdl_enter(); hc_writeback<4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, RS, D, S, 0, 1, WORLD);
+ }
+ 
+ // hc_writeback<MODE> then fn_hc_normalize in one block a row, slices summed and added in their order: the same bits.
+@@ -180,17 +181,17 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
+ 
+ // The build shape: FN_SLICES 256-column slices, 4 streams.
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm0(const __nv_bfloat16* H, float* PSS, const float* SCALE, __nv_bfloat16* NORM, float eps) {
+-    hc_writeback_norm<0, FN_SLICES, 4>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1);
++    fn_pdl_enter(); hc_writeback_norm<0, FN_SLICES, 4>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_moe(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* INJ,
+     const float* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM, float eps, int TOPK, int SLOTS) {
+-    hc_writeback_norm<2, FN_SLICES, 4>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1);
++    fn_pdl_enter(); hc_writeback_norm<2, FN_SLICES, 4>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* BR,
+     const __nv_bfloat16* INJ, long long RS, const float* SCALE, __nv_bfloat16* NORM, float eps, int WORLD) {
+-    hc_writeback_norm<4, FN_SLICES, 4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD);
++    fn_pdl_enter(); hc_writeback_norm<4, FN_SLICES, 4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD);
+ }
+ 
+ // qmm._qmm_hcdown, block (16 rows, 64 columns, K slice): the slice's normed rows times the down rows, fp32 to PART.
+@@ -199,7 +200,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_hc_down(const __nv_bfloat16
+                                                              const uint4* __restrict__ W, const __nv_bfloat16* __restrict__ S,
+                                                              const __nv_bfloat16* __restrict__ B, float* __restrict__ PART,
+                                                              int M, float eps, int N, int K, int D, int NC, int SS, int SK) {
+-    extern __shared__ __align__(16) unsigned char smem_raw[];
++    fn_pdl_enter(); extern __shared__ __align__(16) unsigned char smem_raw[];
+     __shared__ float rinv[16];
+     const int kg = K / 32, per = kg / SK, width = per * 32, ld = width + 8;
+     __nv_bfloat16* xt = reinterpret_cast<__nv_bfloat16*>(smem_raw);  // [16][width + 8] the slice's normed rows
+@@ -279,7 +280,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_hc_down(const __nv_bfloat16
+ extern "C" __global__ void __launch_bounds__(1024) fn_hc_reduce_act(const float* __restrict__ PART, __nv_bfloat16* __restrict__ ACT,
+                                                                     float* __restrict__ XS, __nv_bfloat16* __restrict__ INJ,
+                                                                     int SK, int M, int S, int LOW, int HAS_INJ, int NDN) {
+-    __shared__ float a_s[1024];
++    fn_pdl_enter(); __shared__ float a_s[1024];
+     const int r = blockIdx.x, i = threadIdx.x;
+     if (i < LOW + (HAS_INJ ? S : 0)) {
+         float part[32];
+@@ -309,7 +310,7 @@ extern "C" __global__ void __launch_bounds__(1024) fn_hc_reduce_act(const float*
+ // fn_hc_norm's 1 / rms of each row's streams [M, SS], a thread each: the column blocks' sums in order.
+ extern "C" __global__ void fn_hc_rinv(const float* __restrict__ PSS, float* __restrict__ RINV, int M, float eps, int D,
+                                       int NC, int SS) {
+-    const int i = blockIdx.x * blockDim.x + threadIdx.x, r = i / SS, st = i % SS;
++    fn_pdl_enter(); const int i = blockIdx.x * blockDim.x + threadIdx.x, r = i / SS, st = i % SS;
+     if (r >= M) return;
+     const float total = tf_common::sum_rn(NC, [&](int c) { return PSS[(static_cast<long long>(r) * NC + c) * SS + st]; });
+     RINV[i] = tf_common::rms_scale(total, D, eps);
+@@ -320,7 +321,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_mix_h(const __nv_bfloat1
+                                                               const float* __restrict__ RINV, const float* __restrict__ SCALE,
+                                                               __nv_bfloat16* __restrict__ MIXED, float* __restrict__ XSM,
+                                                               int D, int SS) {
+-    __shared__ float ms[256];
++    fn_pdl_enter(); __shared__ float ms[256];
+     const int r = blockIdx.x, d = blockIdx.y * 256 + threadIdx.x;
+     const long long row = static_cast<long long>(r) * SS * D;
+     float m = 0.0f;
+@@ -350,7 +351,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_upmix(const __nv_bfloat1
+                                                               const __nv_bfloat16* __restrict__ B, const __nv_bfloat16* __restrict__ NORMED,
+                                                               __nv_bfloat16* __restrict__ MIXED, float* __restrict__ XSM,
+                                                               int M, int N, int K, int D, int SS) {
+-    extern __shared__ __align__(16) unsigned char smem_raw[];
++    fn_pdl_enter(); extern __shared__ __align__(16) unsigned char smem_raw[];
+     const int kg = K / 32;
+     const int ld = K + 8;
+     __nv_bfloat16* xt = reinterpret_cast<__nv_bfloat16*>(smem_raw);  // [16][K + 8]
+@@ -417,7 +418,7 @@ extern "C" __global__ void __launch_bounds__(512) fn_ple_gate(const __nv_bfloat1
+                                                               const __nv_bfloat16* __restrict__ H, const float* __restrict__ NK,
+                                                               const float* __restrict__ NQ, __nv_bfloat16* __restrict__ GATED,
+                                                               float* __restrict__ PSS, float eps, int D, int S) {
+-    __shared__ float scratch[32];
++    fn_pdl_enter(); __shared__ float scratch[32];
+     const int r = blockIdx.x;
+     const float fd = static_cast<float>(D);
+     for (int s = 0; s < S; ++s) {
+@@ -460,7 +461,7 @@ extern "C" __global__ void __launch_bounds__(512) fn_ple_conv(const __nv_bfloat1
+                                                               const __nv_bfloat16* __restrict__ CW, const __nv_bfloat16* H,
+                                                               __nv_bfloat16* HOUT, __nv_bfloat16* __restrict__ NROW, float eps,
+                                                               int D, int S, int TAPS, int DIL) {
+-    const int r = blockIdx.x;
++    fn_pdl_enter(); const int r = blockIdx.x;
+     const int w = S * D, nt = (TAPS - 1) * DIL;
+     const int e = blockIdx.y * blockDim.x + threadIdx.x;
+     if (e >= w) return;
+@@ -491,7 +492,7 @@ extern "C" __global__ void __launch_bounds__(512) fn_ple_conv(const __nv_bfloat1
+ // glue._add_streams: out[r, s] = bf16(e[r] + hs[r, s]), the MTP head's input streams.
+ extern "C" __global__ void fn_add_streams(const __nv_bfloat16* __restrict__ E, const __nv_bfloat16* __restrict__ HS,
+                                           __nv_bfloat16* __restrict__ OUT, int D, int S) {
+-    const int r = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
++    fn_pdl_enter(); const int r = blockIdx.x, d = blockIdx.y * blockDim.x + threadIdx.x;
+     if (d >= D) return;
+     const float e = bf(E[static_cast<long long>(r) * D + d]);
+     for (int s = 0; s < S; ++s) {
+@@ -505,7 +506,7 @@ extern "C" __global__ void fn_add_streams(const __nv_bfloat16* __restrict__ E, c
+ // Shared expert uses its own BF16 projection outputs and rounding boundaries.
+ extern "C" __global__ void fn_shared_swiglu(const __nv_bfloat16* GATE, const __nv_bfloat16* UP,
+                                              __nv_bfloat16* ACT, int W) {
+-    const int r = blockIdx.x, j = blockIdx.y * blockDim.x + threadIdx.x;
++    fn_pdl_enter(); const int r = blockIdx.x, j = blockIdx.y * blockDim.x + threadIdx.x;
+     if (j >= W) return;
+     const long long at = static_cast<long long>(r) * W + j;
+     ACT[at] = __float2bfloat16_rn(__fmul_rn(bsilu(bf(GATE[at])), bf(UP[at])));
+@@ -513,7 +514,7 @@ extern "C" __global__ void fn_shared_swiglu(const __nv_bfloat16* GATE, const __n
+ 
+ // Write only the final reserved slot; routed slots retain their FP32 partial sums.
+ extern "C" __global__ void fn_shared_scatter(const float* SHARED, float* Y, int D, int SLOTS) {
+-    const int r = blockIdx.x, j = blockIdx.y * blockDim.x + threadIdx.x;
++    fn_pdl_enter(); const int r = blockIdx.x, j = blockIdx.y * blockDim.x + threadIdx.x;
+     if (j < D) Y[(static_cast<long long>(r) * SLOTS + SLOTS - 1) * D + j] = SHARED[static_cast<long long>(r) * D + j];
+ }
+ 
+@@ -523,7 +524,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_upmix_up(const __nv_bflo
+                                                                  const __nv_bfloat16* __restrict__ B, const __nv_bfloat16* __restrict__ NORMED,
+                                                                  __nv_bfloat16* __restrict__ MIXED, float* __restrict__ XSM,
+                                                                  __nv_bfloat16* __restrict__ UP, int M, int N, int K, int D, int SS) {
+-    extern __shared__ __align__(16) unsigned char smem_raw[];
++    fn_pdl_enter(); extern __shared__ __align__(16) unsigned char smem_raw[];
+     const int kg = K / 32;
+     const int ld = K + 8;
+     __nv_bfloat16* xt = reinterpret_cast<__nv_bfloat16*>(smem_raw);  // [16][K + 8]
+diff --git a/zig/kernels/cuda/flashnext_hc_dense.cuh b/zig/kernels/cuda/flashnext_hc_dense.cuh
+index 8b7391b7b..3b93c5b30 100644
+--- a/zig/kernels/cuda/flashnext_hc_dense.cuh
++++ b/zig/kernels/cuda/flashnext_hc_dense.cuh
+@@ -4,7 +4,7 @@
+ // Dense HC uses the same stored stream sums and FP32 gamma before one BF16 normalization rounding.
+ extern "C" __global__ void fn_hc_normalize(const __nv_bfloat16* H, const float* PSS, const float* SCALE,
+                                             __nv_bfloat16* OUT, float eps, int D, int SS) {
+-    __shared__ float rinv;
++    fn_pdl_enter(); __shared__ float rinv;
+     const int r = blockIdx.x, stream = blockIdx.y, nc = D / 256;
+     if (threadIdx.x == 0) {
+         const float total = tf_common::sum_rn(nc, [&](int c) { return PSS[(static_cast<long long>(r) * nc + c) * SS + stream]; });
+@@ -21,7 +21,7 @@ extern "C" __global__ void fn_hc_normalize(const __nv_bfloat16* H, const float*
+ // fn_hc_normalize a block a (row, stream, 256-column slice): each block sums the stream the same way, so the same bits.
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_normalize_cols(const __nv_bfloat16* H, const float* PSS, const float* SCALE,
+                                                                        __nv_bfloat16* OUT, float eps, int D, int SS) {
+-    __shared__ float rinv;
++    fn_pdl_enter(); __shared__ float rinv;
+     const int r = blockIdx.x, stream = blockIdx.y, nc = D / 256;
+     if (threadIdx.x == 0) {
+         const float total = tf_common::sum_rn(nc, [&](int c) { return PSS[(static_cast<long long>(r) * nc + c) * SS + stream]; });
+@@ -37,7 +37,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_hc_normalize_cols(const __n
+ // Dense up-projection values are already BF16: sigmoid, product and stream mean keep their original rounding seams.
+ extern "C" __global__ void fn_hc_dense_mix(const __nv_bfloat16* UP, const __nv_bfloat16* NORMED,
+                                             __nv_bfloat16* MIXED, float* XSM, int D, int SS) {
+-    __shared__ float row[32];
++    fn_pdl_enter(); __shared__ float row[32];
+     const int r = blockIdx.x, group = blockIdx.y, d = group * 32 + threadIdx.x;
+     float total = 0.0f;
+     for (int stream = 0; stream < SS; ++stream) {
+@@ -59,7 +59,7 @@ extern "C" __global__ void fn_hc_dense_mix(const __nv_bfloat16* UP, const __nv_b
+ // fn_hc_dense_mix, a warp a 32-column group and eight a block: the same ops, lane 0 summing its group in order.
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_dense_mix8(const __nv_bfloat16* UP, const __nv_bfloat16* NORMED,
+                                                                    __nv_bfloat16* MIXED, float* XSM, int D, int SS) {
+-    __shared__ float row[8][32];
++    fn_pdl_enter(); __shared__ float row[8][32];
+     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int group = blockIdx.y * 8 + warp, d = group * 32 + lane;
+     if (group >= D / 32) return;
+diff --git a/zig/kernels/cuda/flashnext_pdl.cuh b/zig/kernels/cuda/flashnext_pdl.cuh
+new file mode 100644
+index 000000000..d5f91635c
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_pdl.cuh
+@@ -0,0 +1,10 @@
++// Flash Next glue kernels as dependent launches (TF_FLASHNEXT_PDL); launched plain, the entry does nothing.
++#pragma once
++
++// The next grid may launch now; then the grid before has completed and its writes are visible.
++__device__ __forceinline__ void fn_pdl_enter() {
++#if __CUDA_ARCH__ >= 900
++  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
++  asm volatile("griddepcontrol.wait;\n" ::: "memory");
++#endif
++}
+diff --git a/zig/kernels/cuda/flashnext_qsa_tile.cuh b/zig/kernels/cuda/flashnext_qsa_tile.cuh
+index 5ead98359..60ba7d073 100644
+--- a/zig/kernels/cuda/flashnext_qsa_tile.cuh
++++ b/zig/kernels/cuda/flashnext_qsa_tile.cuh
+@@ -82,6 +82,6 @@ template <int R, int HI>
+ __global__ void __launch_bounds__(256) scores(const __nv_bfloat16* __restrict__ IQ,
+                                               const __nv_bfloat16* __restrict__ POOLED, const int* __restrict__ POS0,
+                                               float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) {
+-    scores_body<R, HI, false>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, Pg{});
++    fn_pdl_enter(); scores_body<R, HI, false>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, Pg{});
+ }
+ }  // namespace qsa_tile
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 24be8078d..899a97065 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -307,7 +307,7 @@ pub fn Pass(comptime Tri: type) type {
+             f.add(gk);
+             f.add(gv);
+             f.add(ggb);
+-            try cuda.launch.launch(g.front, .{ .grid = .{ .x = @intCast(rows), .y = lw.heads.nk + lw.heads.nv }, .block = .{ .x = 256 } }, self.stream, &f);
++            try @import("cuda_pdl.zig").launch(g.front, .{ .grid = .{ .x = @intCast(rows), .y = lw.heads.nk + lw.heads.nv }, .block = .{ .x = 256 } }, self.stream, &f);
+         }
+ 
+         /// fn_gdn_rows over `rows` rows from `state`, in place or (state_out) to fn_gdn_rows_to's; readouts into ys.
+@@ -324,12 +324,12 @@ pub fn Pass(comptime Tri: type) type {
+                 a.add(if (state_out != 0) state_out else state);
+                 a.add(cint(rows));
+                 a.add(ys);
+-                return cuda.launch.launch(g.chain_tpr, .{ .grid = .{ .x = h.nv }, .block = .{ .x = 256 }, .shared = parts.chain_tpr_smem }, self.stream, &a);
++                return @import("cuda_pdl.zig").launch(g.chain_tpr, .{ .grid = .{ .x = h.nv }, .block = .{ .x = 256 }, .shared = parts.chain_tpr_smem }, self.stream, &a);
+             }
+             if (state_out != 0) a.add(state_out);
+             a.add(cint(rows));
+             a.add(ys);
+-            try cuda.launch.launch(if (form == .chain_to) g.chain_to else g.chain, .{ .grid = .{ .x = h.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, self.stream, &a);
++            try @import("cuda_pdl.zig").launch(if (form == .chain_to) g.chain_to else g.chain, .{ .grid = .{ .x = h.nv, .y = gdn.dv / 16 }, .block = .{ .x = 128 } }, self.stream, &a);
+         }
+ 
+         pub fn attnBlock(self: *Self, lw: *const Layer, ai: usize) !void {
+@@ -421,7 +421,7 @@ pub fn Pass(comptime Tri: type) type {
+                     a.add(cint(idw));
+                     a.add(cint(top));
+                     a.add(cint(ratio));
+-                    try cuda.launch.launch(self.k.select, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, self.stream, &a);
++                    try @import("cuda_pdl.zig").launch(self.k.select, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, self.stream, &a);
+                     if (self.seq.tier) |t| {
+                         try @import("cuda_kv_tier_pass.zig").attend(self, t, ai, ends - m, .{ .q = at.q + r0 * qr, .ao = at.ao + r0 * qr, .ids = s.qids + sel * idw * 4, .nk = s.qnk + sel * 4, .sp = s.qspr + sel * 4, .pos = pos }, m, h);
+                     } else if (!fused) {
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index b50bfd010..e65b55574 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -137,6 +137,8 @@ pub const Kernels = struct {
+         k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
+         k.native_lane = try cuda.qmmf.Lane.load(d, (try d.currentCapability()) / 10); // the current device: its tiles
+         errdefer k.native_lane.unload();
++        @import("cuda_pdl.zig").bind((try d.currentCapability()) / 10);
++        k.native_lane.pdl = @import("cuda_pdl.zig").on(); // qmmf_kernel streams its weights in before its wait
+         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
+         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
+         const sms = try currentSmCount(d);
+diff --git a/zig/src/families/flashnext/cuda_batch_ops.zig b/zig/src/families/flashnext/cuda_batch_ops.zig
+index 713708de6..9c0356c31 100644
+--- a/zig/src/families/flashnext/cuda_batch_ops.zig
++++ b/zig/src/families/flashnext/cuda_batch_ops.zig
+@@ -23,7 +23,7 @@ pub fn sumSlices(k: *const Kernels, stream: cuda.Stream, part: u64, out: u64, bf
+     a.add(@as(c_int, @intFromBool(bf16)));
+     a.add(@as(c_longlong, @intCast(n)));
+     a.add(cint(sk));
+-    try cuda.launch.launch(k.sum, .{ .grid = .{ .x = @intCast(cdiv(n, 256)) }, .block = .{ .x = 256 } }, stream, &a);
++    try @import("cuda_pdl.zig").launch(k.sum, .{ .grid = .{ .x = @intCast(cdiv(n, 256)) }, .block = .{ .x = 256 } }, stream, &a);
+ }
+ 
+ pub fn shiftWindow(k: *const Kernels, stream: cuda.Stream, win: u64, rows_ptr: u64, stride: usize, n: usize, taps: usize, c: usize) !void {
+@@ -34,7 +34,7 @@ pub fn shiftWindow(k: *const Kernels, stream: cuda.Stream, win: u64, rows_ptr: u
+     a.add(cint(n));
+     a.add(cint(taps));
+     a.add(cint(c));
+-    try cuda.launch.launch(k.shift, .{ .grid = .{ .x = @intCast(cdiv(c, 256)) }, .block = .{ .x = 256 } }, stream, &a);
++    try @import("cuda_pdl.zig").launch(k.shift, .{ .grid = .{ .x = @intCast(cdiv(c, 256)) }, .block = .{ .x = 256 } }, stream, &a);
+ }
+ 
+ /// rows x width 16-bit columns from src (src_pitch values a row) to dst (dst_pitch); dst 0: none.
+@@ -46,5 +46,5 @@ pub fn copyCols(k: *const Kernels, stream: cuda.Stream, src: u64, src_pitch: usi
+     a.add(dst);
+     a.add(@as(c_longlong, @intCast(dst_pitch)));
+     a.add(cint(width));
+-    try cuda.launch.launch(k.copy_cols, .{ .grid = .{ .x = @intCast(cdiv(width, 256)), .y = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &a);
++    try @import("cuda_pdl.zig").launch(k.copy_cols, .{ .grid = .{ .x = @intCast(cdiv(width, 256)), .y = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &a);
+ }
+diff --git a/zig/src/families/flashnext/cuda_gdn_fused.zig b/zig/src/families/flashnext/cuda_gdn_fused.zig
+index 5ca64e382..78b39fcf7 100644
+--- a/zig/src/families/flashnext/cuda_gdn_fused.zig
++++ b/zig/src/families/flashnext/cuda_gdn_fused.zig
+@@ -32,7 +32,7 @@ pub fn launch(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, out: u
+         a.add(@as(c_int, @intCast(c.row)));
+         a.add(c.state);
+     };
+-    try cuda.launch.launch(f, .{ .grid = .{ .x = in.heads.nv }, .block = .{ .x = parts.gdn_fused_threads }, .shared = parts.gdn_fused_smem }, stream, &a);
++    try @import("cuda_pdl.zig").launch(f, .{ .grid = .{ .x = in.heads.nv }, .block = .{ .x = parts.gdn_fused_threads }, .shared = parts.gdn_fused_smem }, stream, &a);
+ }
+ 
+ /// fn_gdn_norm over `rows` readouts ys: the gated norm into out, its sums into xs.
+@@ -41,5 +41,5 @@ pub fn norm(f: cuda.Function, stream: cuda.Stream, ys: u64, proj: u64, norm_w: u
+     for ([_]u64{ ys, proj, norm_w }) |v| b.add(v);
+     b.add(eps);
+     for ([_]u64{ out, xs }) |v| b.add(v);
+-    try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = heads.nv }, .block = .{ .x = gdn.dv } }, stream, &b);
++    try @import("cuda_pdl.zig").launch(f, .{ .grid = .{ .x = @intCast(rows), .y = heads.nv }, .block = .{ .x = gdn.dv } }, stream, &b);
+ }
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index ffc5893d1..91a419613 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -198,7 +198,7 @@ pub const Glue = struct {
+     fn go(f: cuda.Function, s: cuda.Stream, grid: [3]usize, block: u32, shared: u32, a: *cuda.Args) !void {
+         if (grid[0] == 0 or grid[1] == 0 or grid[2] == 0) return;
+         const cfg: cuda.Config = .{ .grid = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) }, .block = .{ .x = block }, .shared = shared };
+-        try cuda.launch.launch(f, cfg, s, a);
++        try @import("cuda_pdl.zig").launch(f, cfg, s, a);
+     }
+ 
+     fn ptrs(a: *cuda.Args, xs: []const u64) void {
+@@ -372,8 +372,8 @@ pub const Glue = struct {
+         args.add(int(dims));
+         args.add(int(streams));
+         // a block a 256-column slice: the same stream sum in each, so fn_hc_normalize's bits with more blocks
+-        if (dims % 256 == 0) return cuda.launch.launch(g.f.normalize_cols, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(streams), .z = @intCast(dims / 256) }, .block = .{ .x = 256 } }, s, &args);
+-        try cuda.launch.launch(g.f.normalize, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(streams) }, .block = .{ .x = 256 } }, s, &args);
++        if (dims % 256 == 0) return @import("cuda_pdl.zig").launch(g.f.normalize_cols, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(streams), .z = @intCast(dims / 256) }, .block = .{ .x = 256 } }, s, &args);
++        try @import("cuda_pdl.zig").launch(g.f.normalize, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(streams) }, .block = .{ .x = 256 } }, s, &args);
+     }
+ 
+     pub fn hcDenseMix(g: *const Glue, s: cuda.Stream, up: u64, norm: u64, mixed: u64, sums: u64, rows: usize, dims: usize, streams: usize) !void {
+@@ -382,7 +382,7 @@ pub const Glue = struct {
+         args.add(int(dims));
+         args.add(int(streams));
+         // eight 32-column groups a block, a warp each: fn_hc_dense_mix's bits with an eighth of its blocks
+-        try cuda.launch.launch(g.f.dense_mix8, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((dims / 32 + 7) / 8) }, .block = .{ .x = 256 } }, s, &args);
++        try @import("cuda_pdl.zig").launch(g.f.dense_mix8, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((dims / 32 + 7) / 8) }, .block = .{ .x = 256 } }, s, &args);
+     }
+ 
+     pub fn sharedSwiGLU(g: *const Glue, s: cuda.Stream, gate: u64, up: u64, act: u64, rows: usize, width: usize) !void {
+diff --git a/zig/src/families/flashnext/cuda_pdl.zig b/zig/src/families/flashnext/cuda_pdl.zig
+new file mode 100644
+index 000000000..80087fa2a
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_pdl.zig
+@@ -0,0 +1,35 @@
++//! Flash Next's decode glue and native GEMVs as dependent launches (TF_FLASHNEXT_PDL; flashnext_pdl.cuh's entry).
++const std = @import("std");
++const cuda = @import("cuda");
++
++var state: std.atomic.Value(u8) = .init(0); // 0 unread, 1 off, 2 on
++var supported: std.atomic.Value(bool) = .init(false);
++
++/// The bound GPU's capability major: dependent launches need sm_90 or later.
++pub fn bind(major: u32) void {
++    supported.store(major >= 9, .release);
++}
++
++/// TF_FLASHNEXT_PDL=1 (read once; off by default): the glue images' kernels and the native lane launch dependent.
++pub fn on() bool {
++    var v = state.load(.monotonic);
++    if (v == 0) {
++        // the startup check refused every malformed value already, so a plain default stands here
++        const want = @import("sys").environment.read(bool, "TF_FLASHNEXT_PDL", false) catch false;
++        v = if (want) 2 else 1;
++        state.store(v, .monotonic);
++    }
++    return v == 2 and supported.load(.acquire);
++}
++
++/// cuda.launch.launch with `cfg` dependent when on: only for kernels of the images whose kernels open with the entry.
++pub fn launch(f: cuda.Function, cfg: cuda.Config, s: cuda.Stream, a: *cuda.Args) !void {
++    var c = cfg;
++    c.pdl = on();
++    return cuda.launch.launch(f, c, s, a);
++}
++
++test "dependent launches stay off on a GPU before sm_90 whatever the setting" {
++    bind(8);
++    try std.testing.expect(!on());
++}
+diff --git a/zig/src/families/flashnext/hybrid_ple_source.zig b/zig/src/families/flashnext/hybrid_ple_source.zig
+index c22c442d1..daf08133c 100644
+--- a/zig/src/families/flashnext/hybrid_ple_source.zig
++++ b/zig/src/families/flashnext/hybrid_ple_source.zig
+@@ -6,12 +6,12 @@ pub fn cuda(a: std.mem.Allocator) ![]u8 {
+     var arena: std.heap.ArenaAllocator = .init(a);
+     defer arena.deinit();
+     const mem = arena.allocator();
+-    var gate = try edit.once(mem, try edit.function(original, "fn_ple_gate("), "fn_ple_gate(", "qwen4_ple_gate(");
++    var gate = try edit.once(mem, try edit.once(mem, try edit.function(original, "fn_ple_gate("), "fn_pdl_enter(); ", ""), "fn_ple_gate(", "qwen4_ple_gate(");
+     if (std.mem.count(u8, gate, "KEYS[row + d]") != 2) return error.HybridGeometrySourceChanged;
+     gate = try std.mem.replaceOwned(u8, mem, gate, "KEYS[row + d]", "KEYS[static_cast<long long>(r) * (S + 1) * D + s * D + d]");
+     gate = try edit.once(mem, gate, "VALS[static_cast<long long>(r) * D + d]", "VALS[static_cast<long long>(r) * (S + 1) * D + d]");
+     gate = try edit.once(mem, gate, "__fdiv_rn(dot, __fsqrt_rn(fd))", "__fdiv_rn(rbf(dot), __fsqrt_rn(fd))");
+-    var conv = try edit.once(mem, try edit.function(original, "fn_ple_conv("), "fn_ple_conv(", "qwen4_ple_conv(");
++    var conv = try edit.once(mem, try edit.once(mem, try edit.function(original, "fn_ple_conv("), "fn_pdl_enter(); ", ""), "fn_ple_conv(", "qwen4_ple_conv(");
+     conv = try edit.once(mem, conv, "const __nv_bfloat16* __restrict__ CW,", "const float* __restrict__ CW,");
+     conv = try edit.once(mem, conv, "bf(CW[static_cast<long long>(e) * TAPS + t])", "CW[static_cast<long long>(e) * TAPS + t]");
+     const sigmoid = try edit.once(mem, try edit.function(original, "__device__ __forceinline__ float bsig("), "return rbf(tf_sigmoid(x));", "const float e = tf_exp(-fabsf(x)); return rbf(__fdiv_rn(x < 0 ? e : 1.0f, __fadd_rn(1.0f, e)));");
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 15328b0af..7f936ac11 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -286,6 +286,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_BATCH_HEADS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_SAMPLED_HEADS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_SHARED_SIDE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_PDL", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_HC_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_KEEP_LATE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (unset or blank leaves it unset)" },
+diff --git a/zig/src/platform/environment_flashnext_test.zig b/zig/src/platform/environment_flashnext_test.zig
+index ff95add50..1e1d23447 100644
+--- a/zig/src/platform/environment_flashnext_test.zig
++++ b/zig/src/platform/environment_flashnext_test.zig
+@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "Flash Next strict env: the table holds all 56 settings: 34 switches, 14 integers, 3 reals, 5 structured" {
++test "Flash Next strict env: the table holds all 57 settings: 35 switches, 14 integers, 3 reals, 5 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .flashnext) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 34, 14, 3, 5 }, counts);
++    try t.expectEqual([4]usize{ 35, 14, 3, 5 }, counts);
+ }
+ 
+ test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {

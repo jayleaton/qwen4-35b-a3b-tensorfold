@@ -1,0 +1,689 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:19:21 +0700
+Subject: [PATCH 13/33] flashnext: DFlash2 taps, each tapped layer's rows into
+ a stream's tap ring (fn_taps)
+
+---
+ zig/kernels/cuda/flashnext_mtp.cu             |  29 ++++
+ .../core/contract/flashnext_tile_records.zig  |   3 +-
+ zig/src/families/flashnext/cuda_batch.zig     |  10 +-
+ .../families/flashnext/cuda_batch_head.zig    |   8 +-
+ zig/src/families/flashnext/cuda_batch_ops.zig |   8 +-
+ .../families/flashnext/cuda_batch_state.zig   |  12 +-
+ zig/src/families/flashnext/cuda_launch.zig    |   3 +
+ zig/src/families/flashnext/cuda_mtp_draft.zig |  12 ++
+ zig/src/families/flashnext/cuda_mtp_ops.zig   |   4 +-
+ zig/src/families/flashnext/cuda_prompt.zig    |   1 +
+ .../flashnext/cuda_prompt_windows.zig         |  10 +-
+ zig/src/families/flashnext/cuda_taps.zig      | 145 +++++++++++++++++
+ .../families/flashnext/cuda_window_graph.zig  |   4 +-
+ zig/tests/cuda/flashnext_taps_tests.zig       | 153 ++++++++++++++++++
+ zig/tests/cuda/main.zig                       |   3 +
+ zig/tests/cuda/main_usage.zig                 |   2 +
+ 16 files changed, 380 insertions(+), 27 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_taps.zig
+ create mode 100644 zig/tests/cuda/flashnext_taps_tests.zig
+
+diff --git a/zig/kernels/cuda/flashnext_mtp.cu b/zig/kernels/cuda/flashnext_mtp.cu
+index 010e1b453..8d2fced94 100644
+--- a/zig/kernels/cuda/flashnext_mtp.cu
++++ b/zig/kernels/cuda/flashnext_mtp.cu
+@@ -224,3 +224,32 @@ extern "C" __global__ void __launch_bounds__(1024) fn_row_topk(const __nv_bfloat
+     __syncthreads();
+     if (t == 0 && row_bad) oc[0] = -1;
+ }
++
++// A pass's lane for fn_taps (cuda_taps.zig's Lane): its stream's tap ring (0: untapped) and its rows in the pass.
++struct FnTapLane {
++    unsigned long long ring;
++    int first, rows;
++};
++
++// Row r's tap into slot `slot` of its lane's ring row pos % R: M's row (mode 1), or H's 4 streams' fp32 mean (0).
++extern "C" __global__ void __launch_bounds__(256) fn_taps(const __nv_bfloat16* __restrict__ H, const __nv_bfloat16* __restrict__ M,
++                                                          int mode, const int* __restrict__ POS, const FnTapLane* __restrict__ T,
++                                                          int lanes, int R, int taps, int slot, int D) {
++    const int r = blockIdx.x;
++    int l = 0;
++    while (l + 1 < lanes && r >= T[l + 1].first) ++l;
++    const FnTapLane t = T[l];
++    if (t.ring == 0 || r < t.first || r >= t.first + t.rows) return;
++    const long long pos = (long long)POS[4 * l] + (r - t.first);
++    __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(t.ring) + ((pos % R) * taps + slot) * (long long)D;
++    const __nv_bfloat16* x = H + (long long)r * 4 * D;
++    for (int d = threadIdx.x; d < D; d += blockDim.x) {
++        if (mode == 1) {
++            out[d] = M[(long long)r * D + d];
++            continue;
++        }
++        const float a = ((__bfloat162float(x[d]) + __bfloat162float(x[D + d])) + __bfloat162float(x[2 * D + d])) +
++                        __bfloat162float(x[3 * D + d]);
++        out[d] = __float2bfloat16_rn(a / 4.0f);
++    }
++}
+diff --git a/zig/src/core/contract/flashnext_tile_records.zig b/zig/src/core/contract/flashnext_tile_records.zig
+index 326fc0f67..8deba0858 100644
+--- a/zig/src/core/contract/flashnext_tile_records.zig
++++ b/zig/src/core/contract/flashnext_tile_records.zig
+@@ -50,7 +50,8 @@ pub const cuda_133 = [_]registry.Override{
+     .{ .name = "flashnext_attn fn_attn_fused", .usage = .{ .{ .regs = 118, .static = 640, .bound = 128 }, .{ .regs = 118, .static = 640, .bound = 128 }, .{ .regs = 118, .static = 640, .bound = 128 }, .{ .regs = 122, .static = 640, .bound = 128 }, .{ .regs = 122, .static = 640, .bound = 128 } } },
+ };
+ 
+-/// The changed top-k stays visible to device limits while fresh compiler usage is pending.
++/// The changed top-k and DFlash2's taps stay visible to device limits while fresh compiler usage is pending.
+ pub const pending = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "flashnext_mtp fn_row_topk", .symbol = "fn_row_topk", .image = "flashnext_mtp", .threads = 1024 }, .usage = registry.none },
++    .{ .launch = .{ .name = "flashnext_mtp fn_taps", .symbol = "fn_taps", .image = "flashnext_mtp", .threads = 256 }, .usage = registry.none },
+ };
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index e5ae9bf7e..24be8078d 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -485,6 +485,7 @@ pub fn Pass(comptime Tri: type) type {
+             try @import("cuda_kv_tier_pass.zig").prepare(self, n); // TF_FLASHNEXT_KV_TIER: ring rows out before the pass
+             self.lanes_attn = batch_lanes.useAttn(self, n);
+             if (self.lanes_attn) try batch_lanes.stageAttn(self);
++            if (self.hooks.taps.set) |t| try t.stage(self, n);
+             if (!self.prepared) try s.uploaded();
+         }
+ 
+@@ -543,6 +544,7 @@ pub fn Pass(comptime Tri: type) type {
+                     try self.writeback(0, n);
+                     try self.readoutKeep(lw.attn_hc, 0, n, keep.attn_hc);
+                 }
++                if (self.hooks.taps.set) |t| try t.after(self, layer); // the layer before is written back whole
+                 self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
+                 if (lw.linear) {
+                     try self.gdnBlock(lw, layer, wt.linearIndex(layer), keep);
+@@ -552,7 +554,7 @@ pub fn Pass(comptime Tri: type) type {
+                 if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
+                 const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
+                 self.zero_slices = false;
+-                if (layer + 1 == self.m.layers.len and self.unreadTail()) break; // head(.none) reads none of these rows
++                if (layer + 1 == self.m.layers.len and @import("cuda_batch_head.zig").unreadTail(self)) break; // head(.none) reads none of these rows
+                 if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
+                     try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                     try hc.readoutNative(self, lw.mlp_hc, 0, n);
+@@ -567,12 +569,6 @@ pub fn Pass(comptime Tri: type) type {
+             try self.head(logits_host);
+         }
+ 
+-        /// A non-final prompt chunk on one rank that nothing taps: its last layer's MLP stream and experts go unread.
+-        fn unreadTail(self: *const Self) bool {
+-            const h = self.hooks;
+-            return self.m.collective == null and h.logits == .none and h.streams == 0 and h.keep == null and h.moe_add == null;
+-        }
+-
+         pub fn complete(self: *Self) !void {
+             if (self.m.collective) |c| return c.finish(self.stream);
+             try self.stream.synchronize();
+diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
+index 56cdd8407..a8a49dd4d 100644
+--- a/zig/src/families/flashnext/cuda_batch_head.zig
++++ b/zig/src/families/flashnext/cuda_batch_head.zig
+@@ -1,4 +1,4 @@
+-//! The shared batched head and last-row write-back, split without changing launch arguments.
++//! The shared batched head and last-row write-back, split without changing launch arguments; the unread tail.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const wt = @import("cuda_prompt_wt.zig");
+@@ -86,3 +86,9 @@ pub fn projectHead(self: anytype, out: u64, n: usize) !void {
+     _ = try self.lane(s.mixed, s.xsm, self.m.head, s.head_local, s.dummy, n, 1);
+     for (0..n) |r| try c.gather(self.stream, s.head_local + r * vocab, out + r * vocab * 2, vocab / 2);
+ }
++
++/// A non-final prompt chunk on one rank that nothing taps: its last layer's MLP stream and experts go unread.
++pub fn unreadTail(self: anytype) bool {
++    const h = self.hooks;
++    return self.m.collective == null and h.logits == .none and h.streams == 0 and h.keep == null and h.moe_add == null;
++}
+diff --git a/zig/src/families/flashnext/cuda_batch_ops.zig b/zig/src/families/flashnext/cuda_batch_ops.zig
+index 381d428c1..713708de6 100644
+--- a/zig/src/families/flashnext/cuda_batch_ops.zig
++++ b/zig/src/families/flashnext/cuda_batch_ops.zig
+@@ -1,7 +1,13 @@
+-//! The batched pass's small launches: the K-slice sum, the conv window shift and column copies.
++//! The batched pass's small launches: the K-slice sum, the conv window shift and column copies; its host-row switch.
+ const cuda = @import("cuda");
+ const Kernels = @import("cuda_batch_state.zig").Kernels;
+ 
++/// TF_FLASHNEXT_VERIFY_HOST_LOGITS=1: drafted windows also copy their last row's scores to the host, as before.
++pub fn verifyHostLogits() bool {
++    // the startup check refused every malformed value already, so a plain default stands here
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_VERIFY_HOST_LOGITS", false) catch false;
++}
++
+ fn cint(v: usize) c_int {
+     return @intCast(v);
+ }
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index d8a86b727..28b482d2b 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -154,6 +154,8 @@ pub const Hooks = struct {
+     marks: [max_marks]Mark = .{ .{}, .{} },
+     /// TF_FLASHNEXT_GRAPH_TAIL: a lone verify's copies and row best around the pass, in its graph when it has one.
+     tail: ?*const @import("cuda_graph_tail.zig").Tail = null,
++    /// DFlash2: each tapped layer's residual mean into the stream's tap ring (cuda_taps.zig); none by default.
++    taps: @import("cuda_taps.zig").Hook = .{},
+ };
+ 
+ /// Rows a layer's pending-row log holds, and the pending count past which a chain stores its state in place.
+@@ -175,12 +177,6 @@ comptime {
+ pub const Mark = struct { at: usize = 0, base: u64 = 0 };
+ pub const max_marks = 2;
+ 
+-/// TF_FLASHNEXT_VERIFY_HOST_LOGITS=1: drafted windows also copy their last row's scores to the host, as before.
+-pub fn verifyHostLogits() bool {
+-    // the startup check refused every malformed value already, so a plain default stands here
+-    return @import("sys").environment.read(bool, "TF_FLASHNEXT_VERIFY_HOST_LOGITS", false) catch false;
+-}
+-
+ /// The kernels the pass launches besides the captured Triton ones, loaded once.
+ pub const Kernels = @import("cuda_batch_kernels.zig").Kernels;
+ 
+@@ -540,8 +536,8 @@ pub const SeqState = struct {
+ pub const scoreStride = sizes.scoreStride;
+ pub const scoreBytes = sizes.scoreBytes;
+ 
+-/// One stream's rows in a shared pass from `pos` on its own caches, and its window's rollback, hidden rows and scores.
+-pub const Lane = struct { seq: SeqState, pos: usize, rows: usize = 1, keep: ?*const Keep = null, streams: u64 = 0, logits: u64 = 0 };
++/// One stream's rows in a shared pass from `pos` on its own caches; its rollback, hidden rows, scores and tap ring.
++pub const Lane = struct { seq: SeqState, pos: usize, rows: usize = 1, keep: ?*const Keep = null, streams: u64 = 0, logits: u64 = 0, taps: u64 = 0 };
+ 
+ /// The engine's resident weights the pass reads.
+ pub const Model = struct {
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index 1756cc100..d6f66e03b 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -39,6 +39,8 @@ pub const prompt = @import("cuda_prompt.zig");
+ pub const row_path = @import("cuda_rows.zig");
+ /// The MTP head's drafts: its forward, the chain, the verify window's rows and their rollback
+ pub const mtp = @import("cuda_mtp.zig");
++pub const dflash_taps = @import("cuda_taps.zig");
++pub const wt = @import("cuda_prompt_wt.zig");
+ /// Each layer's Living Weights pocket in the forward
+ pub const pocket = @import("cuda_pocket.zig");
+ /// Living Weights' trainer over the batched pass
+@@ -455,6 +457,7 @@ test {
+     _ = @import("cuda_cap_test.zig");
+     _ = @import("cuda_mtp_graphs_test.zig");
+     _ = @import("cuda_graph_tail.zig");
++    _ = @import("cuda_taps.zig");
+     _ = embed;
+     _ = hc;
+     _ = tiles;
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index 887d46ed5..91776c6b5 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -108,6 +108,8 @@ pub const Draft = struct {
+     best_ahead: bool = false,
+     /// TF_FLASHNEXT_GRAPH_TAIL: the verify queued that reduction after its pass, so draws skips its own.
+     best_queued: bool = false,
++    /// A DFlash2 stream's tap ring (cuda_taps.zig) its verify windows fill; 0: none (MTP).
++    taps: u64 = 0,
+ 
+     /// `saved`'s pieces and the spares' size at the model's heads: conv windows, projection rows, tail, n-gram rows.
+     pub const Layout = struct {
+@@ -213,6 +215,16 @@ pub const Draft = struct {
+         return d;
+     }
+ 
++    /// A stream's verify windows without the head (a DFlash2 stream's): no head cache, one draft score.
++    pub fn initWindow(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, rows: usize, h: Heads) !Draft {
++        return init(gpa, driver, stream, 0, 1, rows, h);
++    }
++
++    /// Device bytes initWindow allocates.
++    pub fn windowBytes(rows: usize, h: Heads) usize {
++        return bytes(0, 1, rows, h);
++    }
++
+     /// The fixed-size buffers of a draft in one block (initParts) at the model's heads `h`: all but the head's caches.
+     pub fn partsBytes(draft_n: usize, rows: usize, h: Heads) usize {
+         const a = std.mem.alignForward;
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index e7529fbdf..fe0bde128 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -338,7 +338,7 @@ pub fn Ops(comptime Tri: type) type {
+             d.rows = n;
+             d.history = seq.history;
+             @memcpy(d.ids[0..n], ids);
+-            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits() };
++            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_ops.zig").verifyHostLogits(), .taps = .{ .set = if (d.taps != 0) o.e.taps else null, .ring = d.taps } };
+             try verifyTail(o, seq, d, ids, hooks, keeps);
+             d.open = keeps;
+         }
+@@ -364,7 +364,7 @@ pub fn Ops(comptime Tri: type) type {
+                 d.history = seq.history;
+                 @memcpy(d.ids[0..n], ids);
+                 if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
+-                w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = d.logits.ptr };
++                w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = d.logits.ptr, .taps = d.taps };
+             }
+             try o.e.windows(Tri, o.tri, wins, out);
+             var row0: usize = 0;
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 2feee4dd0..cf6ed8798 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -125,6 +125,7 @@ pub const Engine = struct {
+     heads: Heads = .full,
+     round_graph: round_graph.Cache = .{},
+     graphs: @import("cuda_window_graph.zig").Graphs = .{}, // drafted windows, draft-head pieces, rollbacks on one GPU
++    taps: ?*const @import("cuda_taps.zig").Taps = null, // DFlash2's tapped layers; a shared window's lanes tap with it
+     image_factory: ?*@import("cuda_images.zig").Vision = null,
+     collective: ?*@import("cuda_collective.zig").Collective = null,
+     /// Each layer's Living Weights pocket, from a taught folder's shards or the learner: every pass adds it.
+diff --git a/zig/src/families/flashnext/cuda_prompt_windows.zig b/zig/src/families/flashnext/cuda_prompt_windows.zig
+index 601bfbd45..1b0aca44f 100644
+--- a/zig/src/families/flashnext/cuda_prompt_windows.zig
++++ b/zig/src/families/flashnext/cuda_prompt_windows.zig
+@@ -20,8 +20,8 @@ pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *S
+     return true;
+ }
+ 
+-/// A stream's window in a shared pass: its rows, and where its rollback rows, hidden rows and scores go (0: none).
+-pub const Window = struct { seq: *Seq, ids: []const u32, keep: ?*const batch.Keep = null, streams: u64 = 0, logits: u64 = 0 };
++/// A stream's window in a shared pass: its rows, and where its rollback, hidden rows, scores and taps go (0: none).
++pub const Window = struct { seq: *Seq, ids: []const u32, keep: ?*const batch.Keep = null, streams: u64 = 0, logits: u64 = 0, taps: u64 = 0 };
+ 
+ /// Several streams' windows in one batched pass, each row's bits its lone pass's; `out` holds every row's scores.
+ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64) !void {
+@@ -47,7 +47,7 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
+     const scores = try e.reserveScores(cap, s.cap);
+     var at: usize = 0;
+     for (wins, lanes) |w, *l| {
+-        l.* = .{ .seq = w.seq.view(scores), .pos = w.seq.fed, .rows = w.ids.len, .keep = w.keep, .streams = w.streams, .logits = w.logits };
++        l.* = .{ .seq = w.seq.view(scores), .pos = w.seq.fed, .rows = w.ids.len, .keep = w.keep, .streams = w.streams, .logits = w.logits, .taps = w.taps };
+         @memcpy(ids[at..][0..w.ids.len], w.ids);
+         @memset(untaught[at..][0..w.ids.len], w.seq.untaught);
+         at += w.ids.len;
+@@ -65,7 +65,7 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
+         .m = if (reads == .none) e.shipped() else e.model(),
+         .seq = lanes[0].seq,
+         .lanes = lanes,
+-        .hooks = .{ .logits = .all, .logits_out = out },
++        .hooks = .{ .logits = .all, .logits_out = out, .taps = .{ .set = if (@import("cuda_taps.zig").wanted(0, lanes)) e.taps else null } },
+     };
+     const media = for (wins) |w| {
+         if (w.seq.media != null) break true;
+@@ -80,7 +80,7 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
+     try e.complete();
+     // each stream's last row in its host scores only when asked: the drafted windows' draws read `out`
+     const d = e.stream.d;
+-    const host = @import("cuda_batch_state.zig").verifyHostLogits();
++    const host = @import("cuda_batch_ops.zig").verifyHostLogits();
+     at = 0;
+     for (wins) |w| {
+         at += w.ids.len;
+diff --git a/zig/src/families/flashnext/cuda_taps.zig b/zig/src/families/flashnext/cuda_taps.zig
+new file mode 100644
+index 000000000..ecedca359
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_taps.zig
+@@ -0,0 +1,145 @@
++//! DFlash2's taps on the batched pass: a tapped layer's full residual, its 4 streams' mean, into each lane's tap ring.
++const std = @import("std");
++const cuda = @import("cuda");
++const wt = @import("cuda_prompt_wt.zig");
++
++/// Layers a drafter reads at most (a ring row's slots).
++pub const max_taps = 8;
++/// Lanes one pass's table holds (a shared round's streams).
++pub const max_lanes = 32;
++
++/// flashnext_mtp.cu's FnTapLane: a stream's ring (0: untapped) and its rows in the pass.
++pub const Lane = extern struct { ring: u64 = 0, first: i32 = 0, rows: i32 = 0 };
++
++comptime {
++    std.debug.assert(@sizeOf(Lane) == 16);
++}
++
++/// A ring row: the next layer's attention mix of the streams (68% of drafts kept), or the layer's stream mean (57%).
++pub const Source = enum(c_int) { mean = 0, mixed = 1 };
++pub const shipped: Source = .mixed;
++
++/// A pass's taps: the engine's set, and the ring of a pass over one stream's rows (a lane pass names each lane's).
++pub const Hook = struct { set: ?*const Taps = null, ring: u64 = 0 };
++
++/// The layers a drafter reads, its rings' rows, fn_taps and the pass's lane table on the device.
++pub const Taps = struct {
++    layers: [max_taps]u32 = @splat(0),
++    n: usize,
++    /// A ring's rows: a row at position p sits in slot p % rows.
++    rows: usize,
++    module: cuda.Module,
++    f: cuda.Function,
++    table: cuda.DeviceBuffer,
++    source: Source = shipped,
++
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, layers: []const u32, rows: usize) !*Taps {
++        try check(layers, rows);
++        const t = try gpa.create(Taps);
++        errdefer gpa.destroy(t);
++        t.* = .{ .n = layers.len, .rows = rows, .module = try cuda.Module.load(d, cuda.kernels.flashnext_mtp), .f = undefined, .table = undefined };
++        errdefer t.module.unload();
++        @memcpy(t.layers[0..layers.len], layers);
++        t.f = try t.module.function("fn_taps");
++        t.table = try cuda.DeviceBuffer.alloc(d, max_lanes * @sizeOf(Lane));
++        return t;
++    }
++
++    pub fn deinit(t: *Taps, gpa: std.mem.Allocator) void {
++        t.table.free();
++        t.module.unload();
++        gpa.destroy(t);
++    }
++
++    pub fn list(t: *const Taps) []const u32 {
++        return t.layers[0..t.n];
++    }
++
++    /// A stream's ring: `rows` rows of every tap's residual mean, bf16.
++    pub fn ringBytes(t: *const Taps) usize {
++        return bytesFor(t.n, t.rows);
++    }
++
++    /// The pass's `rows` (its one stream's, or each lane's ring and rows) into the device table, before its kernels.
++    pub fn stage(t: *const Taps, pass: anytype, rows: usize) !void {
++        var tab: [max_lanes]Lane = @splat(.{});
++        const n = try fill(&tab, pass.hooks.taps.ring, pass.lanes, rows);
++        try pass.upload(t.table.ptr, std.mem.sliceAsBytes(tab[0..n]));
++    }
++
++    /// At layer `layer`'s start (the one before written back): that layer's slot of every tapped row, if tapped.
++    pub fn after(t: *const Taps, pass: anytype, layer: usize) !void {
++        if (layer == 0) return;
++        const k = slot(t.list(), layer - 1) orelse return;
++        const lanes: usize = if (pass.lanes.len > 0) pass.lanes.len else 1;
++        var a: cuda.Args = .{};
++        a.add(pass.s.h);
++        a.add(pass.s.mixed);
++        a.add(@backingInt(t.source));
++        a.add(pass.s.pos);
++        a.add(t.table.ptr);
++        for ([_]usize{ lanes, t.rows, t.n, k, wt.dims }) |v| a.add(@as(c_int, @intCast(v)));
++        try cuda.launch.launch(t.f, .{ .grid = .{ .x = @intCast(pass.rows) }, .block = .{ .x = 256 } }, pass.stream, &a);
++    }
++};
++
++/// The tap slot `layer` fills, or null when the drafter reads it not.
++pub fn slot(layers: []const u32, layer: usize) ?usize {
++    for (layers, 0..) |l, i| if (l == layer) return i;
++    return null;
++}
++
++/// A ring's bytes: `rows` rows of `n` taps of the hidden width, bf16.
++pub fn bytesFor(n: usize, rows: usize) usize {
++    return rows * n * wt.dims * 2;
++}
++
++/// Ascending layers below the model's, each once, at most max_taps; a ring of a block at least.
++fn check(layers: []const u32, rows: usize) !void {
++    if (layers.len == 0 or layers.len > max_taps or rows < 16) return error.BadTaps;
++    for (layers, 0..) |l, i| if (l >= wt.layers_n or (i > 0 and l <= layers[i - 1])) return error.BadTaps;
++}
++
++/// The table of a pass: one entry for a lone stream's rows (`ring`), else a lane's each, rows in order; its length.
++pub fn fill(tab: *[max_lanes]Lane, ring: u64, lanes: anytype, rows: usize) !usize {
++    if (lanes.len == 0) {
++        tab[0] = .{ .ring = ring, .first = 0, .rows = @intCast(rows) };
++        return 1;
++    }
++    if (lanes.len > max_lanes) return error.TooManyTapLanes;
++    var first: usize = 0;
++    for (lanes, tab[0..lanes.len]) |l, *e| {
++        e.* = .{ .ring = l.taps, .first = @intCast(first), .rows = @intCast(l.rows) };
++        first += l.rows;
++    }
++    if (first != rows) return error.UnexpectedTensor;
++    return lanes.len;
++}
++
++/// Whether a pass taps anything: its lone stream's ring, or any lane's.
++pub fn wanted(ring: u64, lanes: anytype) bool {
++    if (lanes.len == 0) return ring != 0;
++    for (lanes) |l| if (l.taps != 0) return true;
++    return false;
++}
++
++test "a tap slot a drafted layer, rows in pass order a lane, and the refusals of a bad layer list" {
++    const layers = [_]u32{ 19, 23, 27, 31, 35 };
++    try std.testing.expectEqual(@as(?usize, 0), slot(&layers, 19));
++    try std.testing.expectEqual(@as(?usize, 4), slot(&layers, 35));
++    try std.testing.expectEqual(@as(?usize, null), slot(&layers, 36));
++    const L = struct { taps: u64, rows: usize };
++    var tab: [max_lanes]Lane = undefined;
++    try std.testing.expectEqual(@as(usize, 1), try fill(&tab, 0x1000, &[_]L{}, 7));
++    try std.testing.expectEqual(Lane{ .ring = 0x1000, .first = 0, .rows = 7 }, tab[0]);
++    const lanes = [_]L{ .{ .taps = 0x2000, .rows = 8 }, .{ .taps = 0, .rows = 1 }, .{ .taps = 0x3000, .rows = 3 } };
++    try std.testing.expectEqual(@as(usize, 3), try fill(&tab, 0, &lanes, 12));
++    try std.testing.expectEqual(Lane{ .ring = 0, .first = 8, .rows = 1 }, tab[1]);
++    try std.testing.expectEqual(Lane{ .ring = 0x3000, .first = 9, .rows = 3 }, tab[2]);
++    try std.testing.expectError(error.UnexpectedTensor, fill(&tab, 0, &lanes, 11));
++    try std.testing.expect(wanted(0, &lanes) and !wanted(0, &[_]L{}) and wanted(1, &[_]L{}));
++    try std.testing.expectError(error.BadTaps, check(&.{ 23, 19 }, 64));
++    try std.testing.expectError(error.BadTaps, check(&.{@intCast(wt.layers_n)}, 64));
++    try std.testing.expectError(error.BadTaps, check(&.{}, 64));
++    try check(&.{ 1, @intCast(wt.layers_n - 1) }, 64);
++}
+diff --git a/zig/src/families/flashnext/cuda_window_graph.zig b/zig/src/families/flashnext/cuda_window_graph.zig
+index 066322cf8..d781947c7 100644
+--- a/zig/src/families/flashnext/cuda_window_graph.zig
++++ b/zig/src/families/flashnext/cuda_window_graph.zig
+@@ -117,7 +117,7 @@ pub const Key = struct {
+     pub fn init(seq: anytype, pos0: usize, rows: usize, s: *const parts.Scratch, scores: u64, model: u64, hooks: parts.Hooks) Key {
+         var h: Hash = .{};
+         h.geometry(.at(pos0 + rows, seq.cap));
+-        h.values(&[_]u64{ seq.gen, seq.cap, pieces(seq), s.h, s.cap, scores, model, hooks.logits_out, hooks.streams });
++        h.values(&[_]u64{ seq.gen, seq.cap, pieces(seq), s.h, s.cap, scores, model, hooks.logits_out, hooks.streams, hooks.taps.ring });
+         if (retainSettleGraphs()) {
+             var parity: u64 = 0;
+             if (hooks.keep) |keep| if (seq.state.len != 0) {
+@@ -170,7 +170,7 @@ pub const SharedKey = struct {
+         for (lanes) |l| {
+             h.fixed(l.rows);
+             h.geometry(.at(l.pos + l.rows, l.seq.cap));
+-            h.values(&[_]u64{ l.seq.gen, pieces(l.seq), l.seq.cap, l.streams, l.logits });
++            h.values(&[_]u64{ l.seq.gen, pieces(l.seq), l.seq.cap, l.streams, l.logits, l.taps });
+             h.keep(l.keep);
+             rows += l.rows;
+         }
+diff --git a/zig/tests/cuda/flashnext_taps_tests.zig b/zig/tests/cuda/flashnext_taps_tests.zig
+new file mode 100644
+index 000000000..e1037ce67
+--- /dev/null
++++ b/zig/tests/cuda/flashnext_taps_tests.zig
+@@ -0,0 +1,153 @@
++//! DFlash2's taps on Flash Next: fn_taps against the host's rows, and a tap ring alike alone and shared.
++const std = @import("std");
++const cuda = @import("cuda");
++const flash = @import("flashnext");
++const check = @import("check.zig");
++const prompt = flash.prompt;
++const mtp = flash.mtp;
++const taps = flash.dflash_taps;
++const dims = flash.wt.dims;
++
++fn bf(h: u16) f32 {
++    return @bitCast(@as(u32, h) << 16);
++}
++
++fn toBf(x: f32) u16 {
++    const u: u32 = @bitCast(x);
++    return @intCast((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
++}
++
++/// fn_taps over a synthetic residual and lane table: each tapped lane's ring rows the host's mean, untapped ones none.
++pub fn kernel(gpu: check.Gpu) !void {
++    const gpa = gpu.gpa;
++    var stream = try cuda.Stream.init(gpu.d, true);
++    defer stream.deinit();
++    const R = 64;
++    const t = try taps.Taps.init(gpa, gpu.d, &.{ 1, 2 }, R);
++    defer t.deinit(gpa);
++    const L = struct { taps: u64, rows: usize };
++    var rings: [3]cuda.DeviceBuffer = undefined;
++    for (&rings) |*r| {
++        r.* = try cuda.DeviceBuffer.alloc(gpu.d, t.ringBytes());
++        try r.fill8(0, null);
++    }
++    defer for (&rings) |*r| r.free();
++    const lanes = [_]L{ .{ .taps = rings[0].ptr, .rows = 8 }, .{ .taps = 0, .rows = 1 }, .{ .taps = rings[2].ptr, .rows = 3 } };
++    const pos = [_]i32{ 100, 0, 0, 0, 5, 0, 0, 0, 3000, 0, 0, 0 };
++    const rows = 12;
++    const h = try gpa.alloc(u16, rows * 4 * dims);
++    defer gpa.free(h);
++    var prng = std.Random.DefaultPrng.init(7);
++    for (h) |*v| v.* = toBf(prng.random().floatNorm(f32) * 3);
++    var hb = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(h));
++    defer hb.free();
++    var pb = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(&pos));
++    defer pb.free();
++    const Pass = struct {
++        hooks: struct { taps: taps.Hook },
++        lanes: []const L,
++        s: struct { h: u64, mixed: u64, pos: u64 },
++        rows: usize,
++        stream: cuda.Stream,
++        pub fn upload(_: *const @This(), dst: u64, bytes: []const u8) !void {
++            const b: cuda.DeviceBuffer = .{ .d = gpu_d, .ptr = dst, .len = bytes.len, .borrowed = true };
++            try b.upload(0, bytes);
++        }
++        var gpu_d: *const cuda.Driver = undefined;
++    };
++    Pass.gpu_d = gpu.d;
++    const mixed = h[0 .. rows * dims]; // any rows do for the mix
++    var mb = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(mixed));
++    defer mb.free();
++    const pass: Pass = .{ .hooks = .{ .taps = .{ .set = t } }, .lanes = &lanes, .s = .{ .h = hb.ptr, .mixed = mb.ptr, .pos = pb.ptr }, .rows = rows, .stream = stream };
++    try t.stage(&pass, rows);
++    t.source = .mean;
++    try t.after(&pass, 2); // layer 1's residual: slot 0
++    t.source = .mixed;
++    try t.after(&pass, 3); // layer 2's: slot 1
++    try t.after(&pass, 4); // layer 3 is untapped: no launch
++    try stream.synchronize();
++    const got = try gpa.alloc(u16, t.ringBytes() / 2);
++    defer gpa.free(got);
++    var first: usize = 0;
++    for (lanes, 0..) |l, li| {
++        try rings[li].download(0, std.mem.sliceAsBytes(got));
++        for (0..l.rows) |r| {
++            const p: usize = @intCast(pos[4 * li] + @as(i32, @intCast(r)));
++            const row = h[(first + r) * 4 * dims ..][0 .. 4 * dims];
++            const out = got[((p % R) * 2) * dims ..][0..dims];
++            for (out, 0..) |o, d| {
++                const want: u16 = if (l.taps == 0) 0 else toBf((((bf(row[d]) + bf(row[dims + d])) + bf(row[2 * dims + d])) + bf(row[3 * dims + d])) / 4);
++                try check.expect(o == want, "lane {d} row {d} column {d}: {x} for {x}", .{ li, r, d, o, want });
++            }
++            const mix = got[((p % R) * 2 + 1) * dims ..][0..dims];
++            for (mix, 0..) |o, d| {
++                const want: u16 = if (l.taps == 0) 0 else mixed[(first + r) * dims + d];
++                try check.expect(o == want, "lane {d} row {d} column {d}: the mix {x} for {x}", .{ li, r, d, o, want });
++            }
++        }
++        first += l.rows;
++    }
++    check.pass("fn_taps: 3 lanes (one untapped, one wrapping its ring) hold the host's stream mean and the mix, bit for bit", .{});
++}
++
++/// One stream's window alone and the same window shared with another: their tap rings byte-equal, the rows nonzero.
++pub fn model(gpu: check.Gpu, dir: []const u8) !void {
++    const gpa = gpu.gpa;
++    var stream = try cuda.Stream.init(gpu.d, true);
++    defer stream.deinit();
++    var glue = try flash.Glue.load(gpu.d);
++    defer glue.deinit();
++    const tri: flash.Tri = .{ .s = stream, .own = &glue };
++    const e = try prompt.Engine.init(gpa, gpu.io, @constCast(gpu.d), &stream, dir);
++    defer e.deinit();
++    const layers = [_]u32{ 3, 7, @intCast(flash.wt.layers_n - 5) };
++    const t = try taps.Taps.init(gpa, gpu.d, &layers, 512);
++    defer t.deinit(gpa);
++    e.taps = t;
++    const draws = try gpa.create(mtp.Draws);
++    defer gpa.destroy(draws);
++    draws.* = try mtp.Draws.init(gpa, @constCast(gpu.d), false, 1);
++    defer draws.deinit(gpa);
++    const ops: mtp.Ops(flash.Tri) = .{ .e = e, .tri = tri, .h = undefined, .w = draws };
++    var ids: [300]u32 = undefined;
++    for (&ids, 0..) |*x, i| x.* = @intCast((1000 + 7919 * i) % 150_000);
++    const Side = struct { seq: prompt.Seq, d: mtp.Draft, ring: cuda.DeviceBuffer };
++    var sides: [3]Side = undefined;
++    var made: usize = 0;
++    defer for (sides[0..made]) |*s| {
++        s.d.deinit();
++        s.seq.deinit(gpa);
++        s.ring.free();
++    };
++    for (&sides, 0..) |*s, i| {
++        s.ring = try cuda.DeviceBuffer.alloc(gpu.d, t.ringBytes());
++        try s.ring.fill8(0, null);
++        s.seq = try e.newSeq(512);
++        s.d = try mtp.Draft.initWindow(gpa, e.driver, stream, e.chunk, e.heads);
++        s.d.taps = s.ring.ptr;
++        made += 1;
++        const n: usize = if (i == 2) 211 else 250;
++        try e.forward(flash.Tri, tri, &s.seq, ids[0..n], .{ .taps = .{ .set = t, .ring = s.ring.ptr } });
++    }
++    const window = ids[250..258];
++    try ops.verify(&sides[0].seq, &sides[0].d, window);
++    var seqs = [_]*prompt.Seq{ &sides[1].seq, &sides[2].seq };
++    var ds = [_]*mtp.Draft{ &sides[1].d, &sides[2].d };
++    const idss = [_][]const u32{ window, ids[211..216] };
++    var scores = try cuda.DeviceBuffer.alloc(gpu.d, 16 * prompt.vocabulary * 2);
++    defer scores.free();
++    try ops.verifyMany(&seqs, &ds, &idss, scores.ptr);
++    try stream.synchronize();
++    const a = try gpa.alloc(u8, t.ringBytes());
++    defer gpa.free(a);
++    const b = try gpa.alloc(u8, t.ringBytes());
++    defer gpa.free(b);
++    try sides[0].ring.download(0, a);
++    try sides[1].ring.download(0, b);
++    try check.sameBytes("a window's tap ring alone and shared", b, a);
++    const row = layers.len * dims * 2;
++    for (0..258) |p| try check.expect(std.mem.indexOfNone(u8, a[p * row ..][0..row], &.{0}) != null, "position {d}'s taps all zero", .{p});
++    try check.expect(std.mem.indexOfNone(u8, a[258 * row ..][0..row], &.{0}) == null, "a position past the window tapped", .{});
++    check.pass("taps at layers {any}: a 250-token prompt and an 8-row window, alone and shared, the same ring bytes", .{layers});
++}
+diff --git a/zig/tests/cuda/main.zig b/zig/tests/cuda/main.zig
+index 7e700f1b8..331acdeb9 100644
+--- a/zig/tests/cuda/main.zig
++++ b/zig/tests/cuda/main.zig
+@@ -84,6 +84,7 @@ const flashnext_model_rank_tests = @import("flashnext_model_rank_tests.zig");
+ const flashnext_fidelity_tests = @import("flashnext_fidelity_tests.zig");
+ const flashnext_window_tests = @import("flashnext_window_tests.zig");
+ const flashnext_windows_tests = @import("flashnext_windows_tests.zig");
++const flashnext_taps_tests = @import("flashnext_taps_tests.zig");
+ const flashnext_mtp_parity_tests = @import("flashnext_mtp_parity_tests.zig");
+ const flashnext_score_tests = @import("flashnext_score_tests.zig");
+ const flashnext_rank_tests = @import("flashnext_rank_tests.zig");
+@@ -206,6 +207,8 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+     if (std.mem.eql(u8, cmd, "flashnext-fidelity-single-serial")) return flashnext_fidelity_tests.runSingle(gpu, try arg(rest, 0), try arg(rest, 1), try arg(rest, 2), true);
+     if (std.mem.eql(u8, cmd, "flashnext-fidelity-rank")) return flashnext_fidelity_tests.run(gpu, try arg(rest, 0), try std.fmt.parseInt(usize, try arg(rest, 1), 10), try std.fmt.parseInt(u16, try arg(rest, 2), 10), try arg(rest, 3), try arg(rest, 4));
+     if (std.mem.eql(u8, cmd, "flashnext-windows")) return flashnext_windows_tests.run(gpu, try arg(rest, 0), try arg(rest, 1));
++    if (std.mem.eql(u8, cmd, "flashnext-taps-kernel")) return flashnext_taps_tests.kernel(gpu);
++    if (std.mem.eql(u8, cmd, "flashnext-taps")) return flashnext_taps_tests.model(gpu, try arg(rest, 0));
+     if (std.mem.eql(u8, cmd, "flashnext-mtp-parity")) return flashnext_mtp_parity_tests.run(gpu, try arg(rest, 0), try arg(rest, 1));
+     if (std.mem.eql(u8, cmd, "flashnext-score")) return flashnext_score_tests.run(gpu, try arg(rest, 0), try arg(rest, 1));
+     if (std.mem.eql(u8, cmd, "flashnext-window-rank")) return flashnext_window_tests.run(gpu, try arg(rest, 0), try std.fmt.parseInt(usize, try arg(rest, 1), 10), try std.fmt.parseInt(u16, try arg(rest, 2), 10), try arg(rest, 3));
+diff --git a/zig/tests/cuda/main_usage.zig b/zig/tests/cuda/main_usage.zig
+index 63364e6d2..8ba11fc98 100644
+--- a/zig/tests/cuda/main_usage.zig
++++ b/zig/tests/cuda/main_usage.zig
+@@ -11,6 +11,8 @@ pub const usage =
+     \\  flashnext-fidelity-rank MODEL RANK PORT FIXTURE OUTPUT  fixed-history full score rows
+     \\  flashnext-window-rank MODEL RANK PORT IDS_FILE  two-rank serial/window and rollback parity
+     \\  flashnext-windows MODEL IDS_FILE  several streams' windows in one shared verify against each alone
++    \\  flashnext-taps-kernel  fn_taps' ring rows against the host's mean of the 4 residual streams
++    \\  flashnext-taps MODEL  a window's DFlash2 tap ring alone and in a shared verify, byte for byte
+     \\  flashnext-mtp-parity MODEL IDS_FILE  several streams' MTP heads in one shared pass against each alone
+     \\  flashnext-score MODEL IDS_FILE  decisions' label scores against a plain pass's last row
+     \\  flashnext-model-rank MODEL RANK PORT IDS_FILE  explicit full-model replay experiment (no drafts)

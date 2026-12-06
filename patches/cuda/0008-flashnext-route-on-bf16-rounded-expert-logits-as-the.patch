@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:43:40 +0700
+Subject: [PATCH 08/33] flashnext: route on bf16-rounded expert logits, as the
+ checkpoint's linear yields
+
+tf_route_topk already rounded the shared gate's logit to bf16 but ranked the
+routed experts on fp32 logits, while Hugging Face's router linear yields bf16
+logits before its fp32 softmax and top-k. Near ties then picked different
+experts: on the Qwen4-35B-A3B banner image prompt the expert set differed on
+about a third of image rows a layer, the image rows drifted from HF layer by
+layer through the MoE halves alone (attention and GDN halves matched), and the
+reply's first token flipped. With the experts' logits rounded as the gate's,
+that prompt matches HF greedy through its end of turn and every image miss sits
+inside HF's own top-2 margin; drafted equals undrafted and x1 equals x4.
+---
+ zig/kernels/cuda/route_rows.cu | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/route_rows.cu b/zig/kernels/cuda/route_rows.cu
+index 8190cf709..881e9132e 100644
+--- a/zig/kernels/cuda/route_rows.cu
++++ b/zig/kernels/cuda/route_rows.cu
+@@ -67,7 +67,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_route_logits_few(const __nv
+     tf_router_mma::logits<4, 3, 256>(X, x_ld, W, OUT, M, D, E);
+ }
+ 
+-// A row's TOPK largest of NE logits (lower id on ties), bf16(e^(l_k - l_0) / sum); `shared`: slot TOPK gated by NE.
++// A row's TOPK largest of NE bf16-rounded logits (lower id on ties), bf16(e^(l_k - l_0) / sum); `shared`: slot TOPK.
+ extern "C" __global__ void __launch_bounds__(NT) tf_route_topk(const float* __restrict__ L, int NL, int NE, int TOPK,
+                                                                int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS,
+                                                                int shared) {
+@@ -79,7 +79,7 @@ extern "C" __global__ void __launch_bounds__(NT) tf_route_topk(const float* __re
+ #pragma unroll
+     for (int j = 0; j < MOST; ++j) {
+         const int i = threadIdx.x + j * NT;
+-        v[j] = i < NE ? row[i] : -INFINITY;
++        v[j] = i < NE ? (shared ? rbf(row[i]) : row[i]) : -INFINITY;  // the Qwen linear yields bf16, as the gate
+     }
+     float top = 0.0f, total = 0.0f, mine = 0.0f;
+     int pick = 0;
