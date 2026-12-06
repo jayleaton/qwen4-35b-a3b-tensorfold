@@ -1,0 +1,990 @@
+From b95a91f260f84396a4e53c5f968a5127322086f8 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 06:00:00 +0700
+Subject: [PATCH 11/11] qwen4 hip: R9700 RC3h NVMe staged prefill, shared
+ prompt-fill rounds, kv=nvme host LRU sizing
+
+Squashed from the R9700 integration history (first-parent, oldest first):
+
+- flashnext hip: stage tiered KV prompt steps into flat K/V for the WMMA prefill
+- flashnext hip: report prompt fill progress so long prompts share decode rounds
+- flashnext hip: size the kv=nvme host LRU at 40% of available RAM
+---
+ zig/kernels/hip/flashnext/kv_tier.hpp         |  60 ++++++
+ zig/src/families/flashnext/hip/engine.zig     |   5 +-
+ .../flashnext/hip/exl3_fused_path.zig         |   3 +-
+ zig/src/families/flashnext/hip/lanes.zig      |   3 +
+ zig/src/families/flashnext/hip/mixers.zig     |  17 +-
+ zig/src/families/flashnext/hip/model.zig      |   2 +
+ zig/src/families/flashnext/hip/native.zig     |   2 +-
+ zig/src/families/flashnext/hip/plan.zig       |  17 +-
+ .../families/flashnext/hip/qsa_prefill.zig    |  63 +++---
+ .../families/flashnext/hip/sparse_tier.zig    |  48 +++--
+ zig/src/families/flashnext/hip/tier_stage.zig | 179 ++++++++++++++++++
+ zig/src/families/flashnext/kv_tier_evict.zig  |  79 ++++++++
+ zig/src/families/flashnext/kv_tier_store.zig  |  77 +-------
+ zig/src/hip/launches.zig                      |   2 +
+ zig/src/hip/launches/flashnext.zig            |   6 +
+ zig/src/hip/launches/flashnext_idx.zig        |  39 ++++
+ zig/src/native/hip.zig                        |   1 +
+ 17 files changed, 477 insertions(+), 126 deletions(-)
+ create mode 100644 zig/src/families/flashnext/hip/tier_stage.zig
+ create mode 100644 zig/src/families/flashnext/kv_tier_evict.zig
+
+diff --git a/zig/kernels/hip/flashnext/kv_tier.hpp b/zig/kernels/hip/flashnext/kv_tier.hpp
+index 4564d708b..f948c30a0 100644
+--- a/zig/kernels/hip/flashnext/kv_tier.hpp
++++ b/zig/kernels/hip/flashnext/kv_tier.hpp
+@@ -155,4 +155,64 @@ tf_fn_kv_gather(const void* __restrict__ dev_kv, const void* __restrict__ host_k
+     }
+ }
+ 
++// Grid (rows, 1, 1), block (512): mark every block a prefill row reads (its listed tokens, else blocks [0, count)).
++extern "C" __global__ void __launch_bounds__(512)
++tf_fn_kv_mark(const int* __restrict__ ids, long long id_stride, const int* __restrict__ count,
++              const int* __restrict__ sparse, unsigned char* __restrict__ mark, int ratio, int max_blocks) {
++    const int r = blockIdx.x, t = threadIdx.x;
++    const int n = count[r];
++    if (ids != nullptr && sparse != nullptr && sparse[r] != 0) {
++        for (int j = t; j < n; j += 512) {
++            const int tok = ids[r * id_stride + j];
++            const int b = tok >= 0 ? tok / ratio : -1;
++            if (b >= 0 && b < max_blocks) mark[b] = 1;
++        }
++        return;
++    }
++    const int nb = min((n + ratio - 1) / ratio, max_blocks);
++    for (int b = t; b < nb; b += 512) mark[b] = 1;
++}
++
++// Grid (cdiv(n_blocks, 8)), block (256): a wave copies a marked block to flat [h][tok][d] K/V or lists an NVMe miss.
++extern "C" __global__ void __launch_bounds__(256)
++tf_fn_kv_stage(const void* __restrict__ dev_kv, const void* __restrict__ host_kv, const int* __restrict__ table,
++               unsigned char* __restrict__ mark, void* __restrict__ flat_k, void* __restrict__ flat_v, int flat_cap,
++               int* __restrict__ miss_list, int* __restrict__ miss_count, int max_misses, int n_blocks, int kv_heads,
++               int dims, int ratio, int dev_slots, int host_slots) {
++    const int lane = threadIdx.x & 31;
++    const int b = blockIdx.x * 8 + (threadIdx.x >> 5);
++    if (b >= n_blocks || mark[b] == 0 || (b + 1) * ratio > flat_cap) return;
++    const int entry = ((const __attribute__((address_space(1))) int*)table)[b];
++    if (entry == -1) {
++        if (lane == 0 && miss_list != nullptr) {
++            const int at = atomicAdd(miss_count, 1);
++            if (at < max_misses) miss_list[at] = b;
++        }
++        return;
++    }
++    const bool on_dev = entry >= 0;
++    const int slot = on_dev ? entry : (-entry - 2);
++    if (on_dev ? (slot >= dev_slots) : (slot < 0 || slot >= host_slots)) return;
++    const long long half_elems = static_cast<long long>(kv_heads) * ratio * dims;
++    const __attribute__((address_space(1))) uint16_t* src =
++        (on_dev ? (const __attribute__((address_space(1))) uint16_t*)dev_kv
++                : (const __attribute__((address_space(1))) uint16_t*)host_kv) +
++        static_cast<long long>(slot) * 2 * half_elems;
++    const int vecs = dims >> 3;
++    for (int row = 0; row < kv_heads * ratio; ++row) {
++        const int h = row / ratio, rem = row - h * ratio;
++        const long long so = static_cast<long long>(row) * dims;
++        const long long dst = (static_cast<long long>(h) * flat_cap + static_cast<long long>(b) * ratio + rem) * dims;
++        __attribute__((address_space(1))) uint16_t* dk = (__attribute__((address_space(1))) uint16_t*)flat_k + dst;
++        __attribute__((address_space(1))) uint16_t* dv = (__attribute__((address_space(1))) uint16_t*)flat_v + dst;
++        for (int c = lane; c < vecs; c += 32) {
++            *((__attribute__((address_space(1))) KvU32x4*)(dk + c * 8)) =
++                *((const __attribute__((address_space(1))) KvU32x4*)(src + so + c * 8));
++            *((__attribute__((address_space(1))) KvU32x4*)(dv + c * 8)) =
++                *((const __attribute__((address_space(1))) KvU32x4*)(src + half_elems + so + c * 8));
++        }
++    }
++    if (lane == 0) mark[b] = 0;
++}
++
+ }  // namespace
+diff --git a/zig/src/families/flashnext/hip/engine.zig b/zig/src/families/flashnext/hip/engine.zig
+index ca01fcd36..ea5c3e802 100644
+--- a/zig/src/families/flashnext/hip/engine.zig
++++ b/zig/src/families/flashnext/hip/engine.zig
+@@ -20,7 +20,6 @@ const anchor = @import("anchor.zig");
+ pub const KeepItem = anchor.KeepItem;
+ const vision = @import("vision.zig");
+ const sparse_tier = @import("sparse_tier.zig");
+-
+ pub const Options = struct {
+     device: c_int = 0,
+     rank: usize = 0,
+@@ -199,11 +198,13 @@ pub const Engine = struct {
+         errdefer for (&e.qk) |*b| b.free();
+         e.weights.model.qk = .{ .q = e.qk[0].base(), .k = e.qk[1].base(), .eps = c.eps };
+         const hc_work_off = std.mem.alignForward(usize, mixers.slice_rows * hip.Launcher.fn_idx_sel_work_bytes, 128);
+-        e.idx_work = try hip.DeviceBuffer.alloc(&e.driver, hc_work_off + hip.exl3.hc_plain.hc_fuse_work_bytes);
++        const work = @import("tier_stage.zig").Work.of(hc_work_off + hip.exl3.hc_plain.hc_fuse_work_bytes, e.weights.model.dims, e.act.size(), o.capacity + cache.max_window, o.policy.kv);
++        e.idx_work = try hip.DeviceBuffer.alloc(&e.driver, work.total);
+         errdefer e.idx_work.free();
+         try e.idx_work.fill8(0);
+         e.weights.model.idx_work = e.idx_work.base();
+         e.weights.model.hc_work = e.idx_work.base() + hc_work_off;
++        e.weights.model.tier_flat = work.bind(e.idx_work.base());
+         e.host = .{ .gpa = gpa, .d = &e.driver, .staging = try hip.HostBuffer.alloc(&e.driver, staging_bytes), .tables = &e.tables };
+         errdefer e.host.staging.free();
+         e.eos = e.tables.hasher.ref.eos;
+diff --git a/zig/src/families/flashnext/hip/exl3_fused_path.zig b/zig/src/families/flashnext/hip/exl3_fused_path.zig
+index 88b025ba6..fffe1d8d3 100644
+--- a/zig/src/families/flashnext/hip/exl3_fused_path.zig
++++ b/zig/src/families/flashnext/hip/exl3_fused_path.zig
+@@ -439,7 +439,8 @@ pub fn runLayer(
+             }
+         },
+         .sparse => |s| {
+-            if (m.kv_tier == .device and canFuseSparse(s, d, rows)) {
++            const qsa = m.kv_tier == .device or mixers.qsaPrefill(o, m, d, segs, .{ .ends = in.ends, .complete = in.complete, .bound = in.bound });
++            if (qsa and canFuseSparse(s, d, rows)) {
+                 const suhs = [_]u64{ s.q.exl3.?.suh, s.k.exl3.?.suh, s.v.exl3.?.suh, s.index.exl3.?.suh };
+                 const ahc = try hcPreFused(o, m, layer.ahc, h, part_sq, rows, inject, &suhs, false);
+                 _ = try mixers.sparseFused(
+diff --git a/zig/src/families/flashnext/hip/lanes.zig b/zig/src/families/flashnext/hip/lanes.zig
+index b11094757..32c5234cb 100644
+--- a/zig/src/families/flashnext/hip/lanes.zig
++++ b/zig/src/families/flashnext/hip/lanes.zig
+@@ -194,6 +194,7 @@ pub const Fx = struct {
+             .prepare_features = @import("lanes_taps.zig").prepare,
+             .features = @import("lanes_taps.zig").features,
+             .prompt_rows = true,
++            .reports_fill = true,
+         } };
+     }
+ 
+@@ -400,11 +401,13 @@ pub const Fx = struct {
+             }
+         }
+         fill.at = to;
++        s.fill_at.store(@intCast(to), .monotonic);
+         fill.next = taken;
+         const live = fill.next < fill.count and to == fill.stops[fill.next];
+         if (live) fill.next += 1;
+         f.keeps = .{ .lane = lane, .s = s, .marks = held, .n = n_marks, .live = if (live) to else null, .last = last, .from = fill.from, .kept0 = fill.kept0 };
+         if (!last or f.link != null) states.settle(f); // the other ranks take each keep in step order
++        if (!last and s.settle_step) try e.stream.synchronize(); // the host bills this step to decoders: end it on the device
+         if (!last) return false;
+         try hip.raw.copy(lane.streams, 0, out.streams.ptr + (rows - 1) * row_bytes, row_bytes, e.stream.handle);
+         try f.signalDraftReady();
+diff --git a/zig/src/families/flashnext/hip/mixers.zig b/zig/src/families/flashnext/hip/mixers.zig
+index 497c7426a..862daa7b1 100644
+--- a/zig/src/families/flashnext/hip/mixers.zig
++++ b/zig/src/families/flashnext/hip/mixers.zig
+@@ -332,7 +332,7 @@ pub fn sparse(
+     host: *forward.Host,
+     staged: ?Rows,
+ ) !Tensor {
+-    if (m.kv_tier != .device) return switch (m.kv_tier) {
++    if (m.kv_tier != .device and !qsaPrefill(o, m, d, segs, staged)) return switch (m.kv_tier) {
+         .host => sparse_tier.run(.host, o, m, d, s, segs, layer, x, rows, dev_pos, host, staged),
+         .nvme => sparse_tier.run(.nvme, o, m, d, s, segs, layer, x, rows, dev_pos, host, staged),
+         .device => unreachable,
+@@ -340,6 +340,17 @@ pub fn sparse(
+     return sparseFused(o, m, d, s, segs, layer, x, rows, dev_pos, host, staged, null);
+ }
+ 
++/// Whether a prompt step's sparse attention takes the WMMA `qsa_prefill` path; tiered streams stage into flat K/V.
++pub fn qsaPrefill(o: Ops, m: *const model.Model, d: model.Dims, segs: []const forward.Seg, staged: ?Rows) bool {
++    if (o.window or !o.fused() or mrope.hasMedia(segs) or staged == null or d.rotary != 64) return false;
++    const act = @backingInt(m.act);
++    if (!o.l.fn_qsa_prefill_eligible(act, d.heads, d.kv_heads, d.head_dim, d.index_heads, d.index_dim, d.index_top)) return false;
++    if (m.kv_tier == .device) return true;
++    if (hip.vote.active_recorder != null or m.tier_flat.k == 0) return false;
++    for (segs) |g| if (g.c.tier == null or g.pos + g.tokens.len > m.tier_flat.cap) return false;
++    return true;
++}
++
+ /// `sparse`, with optional fused EXL3 pre-rotated `q/k/v/index` inputs and `attnGateRotIn + denseFusedHcWrite` on `o`.
+ pub fn sparseFused(
+     o_in: Ops,
+@@ -370,9 +381,7 @@ pub fn sparseFused(
+     }
+     const qg, const keys, const values, const idx = outs;
+     const graphed = o.window and staged != null;
+-    if (!graphed and !o.window and o.fused() and !mrope.hasMedia(segs) and staged != null and d.rotary == 64 and
+-        o.l.fn_qsa_prefill_eligible(@backingInt(m.act), d.heads, d.kv_heads, hd, d.index_heads, di, d.index_top))
+-    {
++    if (qsaPrefill(o, m, d, segs, staged)) {
+         const o_width = d.heads * hd;
+         const fuse_rot = fused_io != null and fused_io.?.hc_h != 0 and s.o.exl3 != null and !s.o.partial and
+             hd == 256 and !(m.act == .bf16 and (hip.ops.exl3.useW4A8Dense(o, o_width) or hip.ops.exl3.useFp8Out(o, o_width)));
+diff --git a/zig/src/families/flashnext/hip/model.zig b/zig/src/families/flashnext/hip/model.zig
+index 6eff849d5..2c9c90be3 100644
+--- a/zig/src/families/flashnext/hip/model.zig
++++ b/zig/src/families/flashnext/hip/model.zig
+@@ -161,6 +161,8 @@ pub const Model = struct {
+     idx_work: u64 = 0,
+     /// Zeroed workspace (128B flags + 516 KiB fp32 partials) for zero-spin-wait M=1 HC fusion.
+     hc_work: u64 = 0,
++    /// Tiered KV prompt staging buffers (`tier_stage.Flat`), unset for flat device KV.
++    tier_flat: @import("tier_stage.zig").Flat = .{},
+     /// Load-time sparse KV placement (`device`: flat device KV, zero overhead; `host`/`nvme`: tiered).
+     kv_tier: hip.Policy.KvTier = .device,
+     /// Load-time DeltaNet recurrent state dtype (true: fp16 state, false: fp32 state).
+diff --git a/zig/src/families/flashnext/hip/native.zig b/zig/src/families/flashnext/hip/native.zig
+index 5aab86ae4..4d0fef485 100644
+--- a/zig/src/families/flashnext/hip/native.zig
++++ b/zig/src/families/flashnext/hip/native.zig
+@@ -343,7 +343,7 @@ fn prepare(
+     var why: []const u8 = std.fmt.allocPrint(a, "{d:.2} GiB of VRAM a stream, {d:.2} GiB left", .{ gibs(per), gibs(room) }) catch "";
+     if (dev.policy.kv != .device) {
+         const cap = capacity(mine.window);
+-        const host_per = plan.tieredHostBytes(&e.cfg, mine.world, e.act.size(), cap, dev.policy.kv == .host, dev.policy.kv_host_mib) catch std.math.maxInt(u64);
++        const host_per = plan.tieredHostBytes(&e.cfg, mine.world, e.act.size(), cap, dev.policy.kv == .host, e.o.policy.kv_host_mib) catch std.math.maxInt(u64);
+         const host_avail = hostAvailableBytes(gpa, io);
+         if (host_per > 0 and host_avail / host_per < local_fit) {
+             local_fit = host_avail / host_per;
+diff --git a/zig/src/families/flashnext/hip/plan.zig b/zig/src/families/flashnext/hip/plan.zig
+index e80e2b887..ba38e03da 100644
+--- a/zig/src/families/flashnext/hip/plan.zig
++++ b/zig/src/families/flashnext/hip/plan.zig
+@@ -182,11 +182,11 @@ pub fn gdnPlanBytes(c: *const Config, world: u32) !u64 {
+     return words + 4 * 8 * width * c.layers + 4 * 8 * conv * c.layers;
+ }
+ 
+-/// Admission-sized host LRU budget (MiB) for `kv=nvme`: uses up to 60% of available host RAM split across streams.
++/// Host LRU (MiB) for `kv=nvme`: 40% of available host RAM split across streams (the server's own pages come later).
+ pub fn recommendedHostLruMib(host_avail: u64, streams: u64, disk_per_stream: u64) u32 {
+-    const usable = (host_avail * 60) / 100;
++    const usable = (host_avail * 40) / 100;
+     const per = usable / @max(streams, 1);
+-    const cap_bytes = @min(disk_per_stream, @min(per, @as(u64, 2) << 30));
++    const cap_bytes = @min(disk_per_stream, per);
+     const mib = @max(cap_bytes >> 20, 256);
+     return @intCast(@min(mib, std.math.maxInt(u32)));
+ }
+@@ -198,7 +198,9 @@ pub fn autoHostLruMib(gpa: std.mem.Allocator, io: std.Io, c: *const Config, worl
+     const avail: u64 = if (text) |t| (if (@import("hip").admission.meminfo(t)) |mi| mi.available else 0) else 0;
+     if (avail == 0) return 0;
+     const disk = tieredDiskBytes(c, world, act, cap) catch return 0;
+-    return recommendedHostLruMib(avail, @max(want, 1), disk);
++    const mib = recommendedHostLruMib(avail, @max(want, 1), disk);
++    std.log.info("kv=nvme host LRU: {d} MiB a stream ({d} MiB available at load)", .{ mib, avail >> 20 });
++    return mib;
+ }
+ 
+ /// Full per-stream device bytes (caches, window snapshots or GDN plan, cin, MTP head, stream rows).
+@@ -425,9 +427,12 @@ test "450K EXL3 admission plan on 32 GB R9700 refuses VRAM, host RAM, and NVMe o
+     try std.testing.expectEqual(@as(u64, 26), nvme0.vram_fit);
+     try std.testing.expectEqual(@as(u64, 23), nvme0.streams);
+ 
+-    // Admission-sized host LRU allocates ~1.2 GiB/stream on 19 GiB host for 9 streams, capped at 2 GiB/stream.
++    // Host LRU: ~0.84 GiB/stream for 9 streams on 19 GiB available; at most the NVMe file per stream.
+     const lru_mib = recommendedHostLruMib(host_32g, 9, nvme.nvme_per_stream);
+-    try std.testing.expect(lru_mib >= 1024 and lru_mib <= 2048);
++    try std.testing.expect(lru_mib >= 768 and lru_mib <= 1024);
++    const disk_mib: u32 = @intCast(nvme.nvme_per_stream >> 20);
++    try std.testing.expectEqual(@min(disk_mib, 3891), recommendedHostLruMib(host_32g, 2, nvme.nvme_per_stream));
++    try std.testing.expectEqual(@min(disk_mib, 7782), recommendedHostLruMib(host_32g, 1, nvme.nvme_per_stream));
+ 
+     // Overcommitting NVMe disk (only 30 GiB free -> fits 3 streams of 8.58 GiB) must refuse 4 streams.
+     const tight_nvme = try admitTiered(&c, 1, 2, 450_000, .nvme, 4096, 1600, 256, exl3_weights, exl3_runtime, r9700_room, host_32g, 30 * gib, 4);
+diff --git a/zig/src/families/flashnext/hip/qsa_prefill.zig b/zig/src/families/flashnext/hip/qsa_prefill.zig
+index 44290bf59..e0bf72814 100644
+--- a/zig/src/families/flashnext/hip/qsa_prefill.zig
++++ b/zig/src/families/flashnext/hip/qsa_prefill.zig
+@@ -5,6 +5,8 @@ const model = @import("model.zig");
+ const cache = @import("cache.zig");
+ const forward = @import("forward.zig");
+ const mixers = @import("mixers.zig");
++const sparse_tier = @import("sparse_tier.zig");
++const tier_stage = @import("tier_stage.zig");
+ 
+ const Ops = hip.ops.Ops;
+ const Tensor = hip.ops.Tensor;
+@@ -81,7 +83,8 @@ pub fn run(
+         const cap = g.c.layout.cap;
+         const pos = g.pos;
+         const at_pos = dev_pos + off * 4;
+-        try o.l.fn_qk_rope_q16(
++        const tier: ?tier_stage.Slot = if (g.c.tier) |t| .{ .t = t, .sl = g.c.slot[layer] } else null;
++        if (tier != null) try sparse_tier.writeKv(o, m, d, s, g, layer, keys, values, off, at_pos) else try o.l.fn_qk_rope_q16(
+             @ptrFromInt(forward.at(keys, off * d.kv_heads * hd).ptr),
+             kind,
+             @intCast(d.kv_heads * hd),
+@@ -97,7 +100,7 @@ pub fn run(
+             @intCast(cap),
+             o.stream,
+         );
+-        try o.kvWrite(forward.at(values, off * d.kv_heads * hd), kv.v, n, d.kv_heads, hd, cap, pos);
++        if (tier == null) try o.kvWrite(forward.at(values, off * d.kv_heads * hd), kv.v, n, d.kv_heads, hd, cap, pos);
+         // lane C's ring: completed blocks pool from this chunk's rows, the open block's keys wait in the ring
+         try mixers.updateIndexer(o, m, d, s, kv, g.c.layout.raw_cap, idx, off, n, pos, at_pos, false, null);
+         const r: mixers.Rows = .{
+@@ -105,12 +108,14 @@ pub fn run(
+             .complete = staged.complete + off * 4,
+             .bound = staged.bound,
+         };
++        // a tiered stream's attention reads the flat K/V its picked blocks are staged into
++        const flat = m.tier_flat;
+         try attendGated(
+             o,
+             m,
+             d,
+-            kv,
+-            cap,
++            if (tier != null) .{ .k = flat.k, .v = flat.v, .raw = kv.raw, .pooled = kv.pooled } else kv,
++            if (tier != null) flat.cap else cap,
+             q16 + off * d.heads * hd * esize,
+             iq16 + off * d.index_heads * di * esize,
+             qg.ptr + off * d.heads * 2 * hd * esize,
+@@ -119,6 +124,7 @@ pub fn run(
+             n,
+             pos,
+             r,
++            tier,
+         );
+         off += n;
+     }
+@@ -288,6 +294,7 @@ fn attendGated(
+     rows: usize,
+     pos: usize,
+     staged: mixers.Rows,
++    tier: ?tier_stage.Slot,
+ ) !void {
+     const hd = d.head_dim;
+     const di = d.index_dim;
+@@ -302,7 +309,7 @@ fn attendGated(
+     const kv_mark = o.arena.mark();
+     defer o.arena.release(kv_mark);
+     var fp8_kv: ?Fp8Kv = null;
+-    if (o.l.qsa_fp8 and d.index_ratio == 4 and (pos + rows) > dense_lim) {
++    if (o.l.qsa_fp8 and tier == null and d.index_ratio == 4 and (pos + rows) > dense_lim) {
+         const n_kv = pos + rows;
+         const k_fp8 = try o.arena.take(d.kv_heads * n_kv * hd);
+         const k_sc = try o.arena.of(f32, d.kv_heads * n_kv);
+@@ -340,6 +347,32 @@ fn attendGated(
+         const qg_chunk = qg + r0 * d.heads * 2 * hd * esize;
+         const out_chunk = gated + r0 * d.heads * hd * esize;
+ 
++        var ids: u64 = 0;
++        var counts: u64 = 0;
++        var flags: u64 = 0;
++        if (sp_n > 0) {
++            ids = try o.arena.of(i32, sp_n * key_stride);
++            counts = try o.arena.of(i32, sp_n);
++            flags = try o.arena.of(i32, sp_n);
++            try o.l.fn_idx_prefill_wmma12(
++                @ptrFromInt(iq16 + (r0 + dense_n) * d.index_heads * di * esize),
++                @ptrFromInt(kv.pooled),
++                @ptrFromInt(dev_complete + dense_n * 4),
++                @ptrFromInt(dev_ends + dense_n * 4),
++                @ptrFromInt(ids),
++                @intCast(key_stride),
++                @ptrFromInt(counts),
++                @ptrFromInt(flags),
++                kind,
++                @intCast(sp_n),
++                @intCast(d.index_top),
++                @intCast(d.index_ratio),
++                true,
++                o.stream,
++            );
++        }
++        if (tier) |t| try tier_stage.stage(o, m, d, t, dense_n, dev_ends, sp_n, ids, counts, flags, p0 + n);
++
+         if (dense_n > 0) {
+             try o.l.fn_dense_attn_wmma12(
+                 @ptrFromInt(q16_chunk),
+@@ -362,26 +395,6 @@ fn attendGated(
+         }
+ 
+         if (sp_n > 0) {
+-            const ids = try o.arena.of(i32, sp_n * key_stride);
+-            const counts = try o.arena.of(i32, sp_n);
+-            const flags = try o.arena.of(i32, sp_n);
+-            try o.l.fn_idx_prefill_wmma12(
+-                @ptrFromInt(iq16 + (r0 + dense_n) * d.index_heads * di * esize),
+-                @ptrFromInt(kv.pooled),
+-                @ptrFromInt(dev_complete + dense_n * 4),
+-                @ptrFromInt(dev_ends + dense_n * 4),
+-                @ptrFromInt(ids),
+-                @intCast(key_stride),
+-                @ptrFromInt(counts),
+-                @ptrFromInt(flags),
+-                kind,
+-                @intCast(sp_n),
+-                @intCast(d.index_top),
+-                @intCast(d.index_ratio),
+-                true,
+-                o.stream,
+-            );
+-
+             const q16_sp = q16_chunk + dense_n * d.heads * hd * esize;
+             const qg_sp = qg_chunk + dense_n * d.heads * 2 * hd * esize;
+             const out_sp = out_chunk + dense_n * d.heads * hd * esize;
+diff --git a/zig/src/families/flashnext/hip/sparse_tier.zig b/zig/src/families/flashnext/hip/sparse_tier.zig
+index 9bfbc28c9..aad047d55 100644
+--- a/zig/src/families/flashnext/hip/sparse_tier.zig
++++ b/zig/src/families/flashnext/hip/sparse_tier.zig
+@@ -31,7 +31,6 @@ pub fn run(
+     const hd = d.head_dim;
+     const di = d.index_dim;
+     const width = (d.index_heads + 1) * di;
+-    const kind = @backingInt(m.act);
+     var outs: [4]Tensor = undefined;
+     if (!try o.projectGroup(x, &.{ s.q, s.k, s.v, s.index }, rows, &outs)) {
+         for (&outs, [_]model.Projection{ s.q, s.k, s.v, s.index }) |*t, p| t.* = try o.project(x, p, rows, false);
+@@ -60,25 +59,7 @@ pub fn run(
+         const kv = g.c.sparse(layer);
+         const pos = g.pos;
+         const at_pos = dev_pos + off * 4;
+-        const k_mark = o.arena.mark();
+-        const k32 = try o.arena.of(f32, n * d.kv_heads * hd);
+-        try mrope.qk(o, forward.at(keys, off * d.kv_heads * hd), d.kv_heads * hd, hd, s.k_norm, d.eps, n, d.kv_heads, hd, d.rotary, d.theta, at_pos, g.media, k32, null, 0);
+-        try o.l.fn_kv_write_blk(
+-            @ptrFromInt(k32),
+-            @ptrFromInt(forward.at(values, off * d.kv_heads * hd).ptr),
+-            @ptrFromInt(tier.devLayer(sl)),
+-            @ptrFromInt(tier.tableLayerDev(sl)),
+-            @ptrFromInt(at_pos),
+-            kind,
+-            @intCast(n),
+-            @intCast(d.kv_heads),
+-            @intCast(hd),
+-            @intCast(d.index_ratio),
+-            @intCast(tier.max_blocks),
+-            @intCast(tier.dev_slots),
+-            o.stream,
+-        );
+-        o.arena.release(k_mark);
++        try writeKv(o, m, d, s, g, layer, keys, values, off, at_pos);
+         try mixers.updateIndexer(o, m, d, s, kv, g.c.layout.raw_cap, idx, off, n, pos, at_pos, graphed, g.media);
+         const r: ?mixers.Rows = if (staged) |st| .{
+             .ends = st.ends + off * 4,
+@@ -109,6 +90,33 @@ pub fn run(
+     return o.project(gated, s.o, rows, s.o.partial);
+ }
+ 
++/// Rotates segment `g`'s keys at rows `off..` and writes them with its values into the stream's tiered blocks.
++pub fn writeKv(o: Ops, m: *const model.Model, d: model.Dims, s: model.Sparse, g: forward.Seg, layer: usize, keys: Tensor, values: Tensor, off: usize, at_pos: u64) !void {
++    const hd = d.head_dim;
++    const n = g.tokens.len;
++    const tier = g.c.tier orelse return error.MissingTieredKv;
++    const sl = g.c.slot[layer];
++    const k_mark = o.arena.mark();
++    defer o.arena.release(k_mark);
++    const k32 = try o.arena.of(f32, n * d.kv_heads * hd);
++    try mrope.qk(o, forward.at(keys, off * d.kv_heads * hd), d.kv_heads * hd, hd, s.k_norm, d.eps, n, d.kv_heads, hd, d.rotary, d.theta, at_pos, g.media, k32, null, 0);
++    try o.l.fn_kv_write_blk(
++        @ptrFromInt(k32),
++        @ptrFromInt(forward.at(values, off * d.kv_heads * hd).ptr),
++        @ptrFromInt(tier.devLayer(sl)),
++        @ptrFromInt(tier.tableLayerDev(sl)),
++        @ptrFromInt(at_pos),
++        @backingInt(m.act),
++        @intCast(n),
++        @intCast(d.kv_heads),
++        @intCast(hd),
++        @intCast(d.index_ratio),
++        @intCast(tier.max_blocks),
++        @intCast(tier.dev_slots),
++        o.stream,
++    );
++}
++
+ fn attendTiered(
+     comptime mode: hip.Policy.KvTier,
+     o: Ops,
+diff --git a/zig/src/families/flashnext/hip/tier_stage.zig b/zig/src/families/flashnext/hip/tier_stage.zig
+new file mode 100644
+index 000000000..96f0b60bf
+--- /dev/null
++++ b/zig/src/families/flashnext/hip/tier_stage.zig
+@@ -0,0 +1,179 @@
++//! Tiered KV prompt staging: a chunk's picked blocks copied once into flat device K/V for the WMMA prefill kernels.
++const std = @import("std");
++const hip = @import("hip");
++const model = @import("model.zig");
++const kv_tier = @import("../kv_tier_store.zig");
++const config = @import("../config.zig");
++
++const Ops = hip.ops.Ops;
++
++/// Engine-wide flat K/V `[kv_heads, cap, head_dim]`, the per-block marks, and the NVMe miss list with its count.
++pub const Flat = struct {
++    k: u64 = 0,
++    v: u64 = 0,
++    cap: usize = 0,
++    mark: u64 = 0,
++    miss: u64 = 0,
++    miss_count: u64 = 0,
++    blocks: usize = 0,
++};
++
++/// One stream's tier and the sparse layer a prompt step stages.
++pub const Slot = struct { t: *kv_tier.StreamTier, sl: usize };
++
++fn halfBytes(d: model.Dims, act: usize, cap: usize) usize {
++    return d.kv_heads * cap * d.head_dim * act;
++}
++
++/// Device bytes of the flat staging buffers for `cap` positions (0 for flat device KV).
++pub fn bytes(d: model.Dims, act: usize, cap: usize, kv: hip.Policy.KvTier) usize {
++    if (kv == .device) return 0;
++    const blocks = cap / d.index_ratio + 2;
++    return 2 * halfBytes(d, act, cap) + std.mem.alignForward(usize, blocks, 256) + blocks * 4 + 256;
++}
++
++/// The flat staging views over `bytes(...)` zeroed device bytes at `base`.
++pub fn bindAt(base: u64, d: model.Dims, act: usize, cap: usize, kv: hip.Policy.KvTier) Flat {
++    if (kv == .device) return .{};
++    const half = halfBytes(d, act, cap);
++    const blocks = cap / d.index_ratio + 2;
++    const mark = base + 2 * half;
++    const miss = mark + std.mem.alignForward(usize, blocks, 256);
++    return .{ .k = base, .v = base + half, .cap = cap, .mark = mark, .miss = miss, .miss_count = miss + blocks * 4, .blocks = blocks };
++}
++
++/// The engine work buffer's flat staging region after `head` bytes of other scratch.
++pub const Work = struct {
++    off: usize,
++    total: usize,
++    d: model.Dims,
++    act: usize,
++    cap: usize,
++    kv: hip.Policy.KvTier,
++
++    pub fn of(head: usize, d: model.Dims, act: usize, cap: usize, kv: hip.Policy.KvTier) Work {
++        const off = std.mem.alignForward(usize, head, 256);
++        return .{ .off = off, .total = off + bytes(d, act, cap, kv), .d = d, .act = act, .cap = cap, .kv = kv };
++    }
++
++    pub fn bind(w: Work, base: u64) Flat {
++        return bindAt(base + w.off, w.d, w.act, w.cap, w.kv);
++    }
++};
++
++/// Marks the blocks `dense_n` dense rows and `sp_n` listed rows read, then copies them into `m.tier_flat`.
++pub fn stage(
++    o: Ops,
++    m: *const model.Model,
++    d: model.Dims,
++    slot: Slot,
++    dense_n: usize,
++    dense_ends: u64,
++    sp_n: usize,
++    ids: u64,
++    counts: u64,
++    flags: u64,
++    end: usize,
++) !void {
++    const f = m.tier_flat;
++    const t = slot.t;
++    const key_stride = d.index_top * d.index_ratio + d.index_ratio;
++    const ratio: c_int = @intCast(d.index_ratio);
++    const max_blocks: c_int = @intCast(@min(t.max_blocks, f.blocks));
++    if (dense_n > 0) {
++        try o.l.fn_kv_mark(null, 0, @ptrFromInt(dense_ends), null, @ptrFromInt(f.mark), @intCast(dense_n), ratio, max_blocks, o.stream);
++    }
++    if (sp_n > 0) {
++        try o.l.fn_kv_mark(@ptrFromInt(ids), @intCast(key_stride), @ptrFromInt(counts), @ptrFromInt(flags), @ptrFromInt(f.mark), @intCast(sp_n), ratio, max_blocks, o.stream);
++    }
++    const n_blocks = @min((end + d.index_ratio - 1) / d.index_ratio, @as(usize, @intCast(max_blocks)));
++    // until the host LRU first evicts, every written block is on the device or in host RAM: no misses, no sync
++    const nvme = t.tier == .nvme and o.stream != hip.counting and t.lru_evicted > 0;
++    try copy(o, d, f, slot, n_blocks, nvme);
++    if (nvme) try fill(o, d, f, slot, n_blocks);
++}
++
++fn copy(o: Ops, d: model.Dims, f: Flat, slot: Slot, n_blocks: usize, list: bool) !void {
++    const t = slot.t;
++    try o.l.fn_kv_stage(
++        @ptrFromInt(t.devLayer(slot.sl)),
++        @ptrFromInt(t.host_blocks_dev),
++        @ptrFromInt(t.tableLayerDev(slot.sl)),
++        @ptrFromInt(f.mark),
++        @ptrFromInt(f.k),
++        @ptrFromInt(f.v),
++        @intCast(f.cap),
++        if (list) @ptrFromInt(f.miss) else null,
++        if (list) @ptrFromInt(f.miss_count) else null,
++        @intCast(f.blocks),
++        @intCast(n_blocks),
++        @intCast(d.kv_heads),
++        @intCast(d.head_dim),
++        @intCast(d.index_ratio),
++        @intCast(t.dev_slots),
++        @intCast(t.host_slots),
++        o.stream,
++    );
++}
++
++/// Reads the staged NVMe misses into the host LRU in batches it holds, copying each batch to flat K/V.
++fn fill(o: Ops, d: model.Dims, f: Flat, slot: Slot, n_blocks: usize) !void {
++    const t = slot.t;
++    const api = t.d.api;
++    try hip.runtime.check(api.hipStreamSynchronize(o.stream));
++    var count: i32 = 0;
++    try hip.runtime.check(api.hipMemcpyDtoH(std.mem.asBytes(&count).ptr, @ptrFromInt(f.miss_count), 4));
++    if (count <= 0) return;
++    const n: usize = @min(@as(usize, @intCast(count)), f.blocks);
++    const misses = try t.gpa.alloc(i32, n);
++    defer t.gpa.free(misses);
++    try hip.runtime.check(api.hipMemcpyDtoH(std.mem.sliceAsBytes(misses).ptr, @ptrFromInt(f.miss), n * 4));
++    try hip.runtime.check(api.hipMemset(@ptrFromInt(f.miss_count), 0, 4));
++    std.mem.sort(i32, misses, {}, std.sort.asc(i32));
++    const file = &(t.file orelse return error.MissingBlockFile);
++    const batch = @min(n, @max(t.host_slots - 1, 1));
++    const blocks = try t.gpa.alloc(usize, batch);
++    defer t.gpa.free(blocks);
++    const dsts = try t.gpa.alloc([]u8, batch);
++    defer t.gpa.free(dsts);
++    const tbl = t.tableLayerHost(slot.sl);
++    var at: usize = 0;
++    while (at < n) {
++        var k: usize = 0;
++        while (at < n and k < batch) : (at += 1) {
++            const bi = misses[at];
++            if (bi < 0 or @as(usize, @intCast(bi)) >= t.max_blocks) return error.KvBlockOutOfRange;
++            const b: usize = @intCast(bi);
++            if (tbl[b] != -1) continue;
++            const hs = t.allocHostSlot(slot.sl, bi);
++            tbl[b] = -@as(i32, @intCast(hs)) - 2;
++            blocks[k] = b;
++            dsts[k] = t.host_blocks.bytes[hs * t.block_bytes ..][0..t.block_bytes];
++            k += 1;
++        }
++        if (k == 0) continue;
++        try file.readBlocksBatch(slot.sl, blocks[0..k], dsts[0..k]);
++        for (blocks[0..k], dsts[0..k]) |b, dst| {
++            if (t.corrupt_block >= 0 and @as(i32, @intCast(b)) == t.corrupt_block) kv_tier.corruptBytes(dst);
++        }
++        t.nvme_fills += k;
++        t.stat_prefill_misses += k;
++        try copy(o, d, f, slot, n_blocks, false);
++        // the next batch may evict this batch's slots, so its copies finish first
++        if (at < n) try hip.runtime.check(api.hipStreamSynchronize(o.stream));
++    }
++}
++
++test "the flat staging views tile their bytes: K, V, marks, misses and the count stay in bounds and apart" {
++    var c = try config.parse(std.testing.allocator, @embedFile("../fixtures/config.json"));
++    defer c.deinit();
++    const d = try model.Dims.of(&c, 1);
++    const cap: usize = 409_664;
++    const half = d.kv_heads * cap * d.head_dim * 2;
++    const f = bindAt(0x1000, d, 2, cap, .nvme);
++    try std.testing.expectEqual(@as(u64, 0x1000 + half), f.v);
++    try std.testing.expect(f.mark >= f.v + half and f.miss >= f.mark + f.blocks);
++    try std.testing.expect(f.miss_count + 4 <= 0x1000 + bytes(d, 2, cap, .nvme));
++    try std.testing.expectEqual(@as(usize, 0), bytes(d, 2, cap, .device));
++    try std.testing.expectEqual(@as(u64, 0), bindAt(0x1000, d, 2, cap, .device).k);
++}
+diff --git a/zig/src/families/flashnext/kv_tier_evict.zig b/zig/src/families/flashnext/kv_tier_evict.zig
+new file mode 100644
+index 000000000..9527ba66a
+--- /dev/null
++++ b/zig/src/families/flashnext/kv_tier_evict.zig
+@@ -0,0 +1,79 @@
++//! Tiered KV writes: device recent-ring slots for new blocks, and the evicted blocks' copies to host RAM and NVMe.
++const hip = @import("hip");
++const store = @import("kv_tier_store.zig");
++
++const StreamTier = store.StreamTier;
++
++/// Ensures every block in `[pos .. pos + n)` has an assigned device recent slot, batching contiguous evictions.
++pub fn prepareWrite(t: *StreamTier, pos: usize, n: usize, stream: hip.abi.Stream) !void {
++    if (n == 0) return;
++    if (t.prefetch_layer != null) try t.finishPrefetch();
++    const b0 = pos / t.ratio;
++    const b1 = (pos + n - 1) / t.ratio;
++    if (b1 >= t.max_blocks) return error.KvBlockOutOfRange;
++    var ev_cnt: usize = 0;
++    var b = b0;
++    while (b <= b1) : (b += 1) {
++        const old_b = t.recent_owner[b % t.recent_slots];
++        if (old_b >= 0 and old_b < @as(i32, @intCast(b))) ev_cnt += 1;
++    }
++    if (ev_cnt > 0) {
++        try hip.runtime.check(t.d.api.hipStreamSynchronize(stream));
++        var run_b: [256]usize = undefined;
++        var run_s: [256]usize = undefined;
++        var rn: usize = 0;
++        b = b0;
++        while (b <= b1) : (b += 1) {
++            const slot = b % t.recent_slots;
++            const old_b = t.recent_owner[slot];
++            if (old_b >= 0 and old_b < @as(i32, @intCast(b))) {
++                const ob: usize = @intCast(old_b);
++                if (rn > 0 and (rn == run_b.len or ob != run_b[rn - 1] + 1)) {
++                    try evictRun(t, run_s[0..rn], run_b[0..rn]);
++                    rn = 0;
++                }
++                run_s[rn] = slot;
++                run_b[rn] = ob;
++                rn += 1;
++            }
++        }
++        if (rn > 0) try evictRun(t, run_s[0..rn], run_b[0..rn]);
++    }
++    b = b0;
++    while (b <= b1) : (b += 1) {
++        const slot = b % t.recent_slots;
++        const bi: i32 = @intCast(b);
++        if (t.recent_owner[slot] == bi) continue;
++        t.recent_owner[slot] = bi;
++        for (0..t.sparse_layers) |sl| t.tableLayerHost(sl)[b] = @intCast(slot);
++    }
++}
++
++/// Copies a run of ring blocks to host LRU slots (one copy per span contiguous on both sides), then to the block file.
++fn evictRun(t: *StreamTier, slots: []const usize, old_bs: []const usize) !void {
++    var srcs: [256][]const u8 = undefined;
++    var hs: [256]u32 = undefined;
++    const bb = t.block_bytes;
++    for (0..t.sparse_layers) |sl| {
++        for (old_bs, 0..) |old_b, i| {
++            hs[i] = t.allocHostSlot(sl, @intCast(old_b));
++            srcs[i] = t.host_blocks.bytes[hs[i] * bb ..][0..bb];
++            t.tableLayerHost(sl)[old_b] = -@as(i32, @intCast(hs[i])) - 2;
++            t.evictions += 1;
++        }
++        var i: usize = 0;
++        while (i < slots.len) {
++            var j = i + 1;
++            while (j < slots.len and slots[j] == slots[j - 1] + 1 and hs[j] == hs[j - 1] + 1) j += 1;
++            const dst = t.host_blocks.bytes[hs[i] * bb ..][0 .. (j - i) * bb];
++            try hip.runtime.check(t.d.api.hipMemcpyDtoH(dst.ptr, @ptrFromInt(t.devLayer(sl) + slots[i] * bb), dst.len));
++            i = j;
++        }
++        for (old_bs, 0..) |old_b, k| {
++            if (t.file != null or t.corrupt_block < 0 or @as(i32, @intCast(old_b)) != t.corrupt_block) continue;
++            store.corruptBytes(t.host_blocks.bytes[hs[k] * bb ..][0..bb]);
++        }
++        if (t.file) |*f| try f.writeRun(sl, old_bs[0], srcs[0..old_bs.len]);
++    }
++    t.evicted_hi = @max(t.evicted_hi, old_bs[old_bs.len - 1] + 1);
++}
+diff --git a/zig/src/families/flashnext/kv_tier_store.zig b/zig/src/families/flashnext/kv_tier_store.zig
+index b7728d9a5..84c8f5269 100644
+--- a/zig/src/families/flashnext/kv_tier_store.zig
++++ b/zig/src/families/flashnext/kv_tier_store.zig
+@@ -86,6 +86,8 @@ pub const StreamTier = struct {
+     stat_stall_ns: u64 = 0,
+     stat_pwait_ns: u64 = 0,
+     stat_miss_io_ns: u64 = 0,
++    stat_prefill_misses: u64 = 0,
++    lru_evicted: u64 = 0,
+ 
+     pub fn blockBytesOf(kv_heads: usize, ratio: usize, head_dim: usize, act_bytes: usize) usize {
+         return 2 * kv_heads * ratio * head_dim * act_bytes;
+@@ -224,8 +226,8 @@ pub const StreamTier = struct {
+             const cbytes = if (t.file) |f| f.coalesced_bytes else 0;
+             const steps: f64 = @max(1.0, @as(f64, @floatFromInt(t.stat_decode_calls)) / @as(f64, @floatFromInt(@max(t.sparse_layers, 1))));
+             std.log.info(
+-                "tiered kv (nvme): steps={d:.0} hits={d} pred={d} miss={d} r={d} w={d} ops={d} cbytes={d} stall_us={d:.1} pwait_us={d:.1} mio_us={d:.1}",
+-                .{ steps, t.stat_hits, t.stat_predicted, t.stat_misses, reads, writes, ops, cbytes, @as(f64, @floatFromInt(t.stat_stall_ns)) / steps / 1000.0, @as(f64, @floatFromInt(t.stat_pwait_ns)) / steps / 1000.0, @as(f64, @floatFromInt(t.stat_miss_io_ns)) / steps / 1000.0 },
++                "tiered kv (nvme): steps={d:.0} hits={d} pred={d} miss={d} pmiss={d} r={d} w={d} ops={d} cbytes={d} stall_us={d:.1} pwait_us={d:.1} mio_us={d:.1}",
++                .{ steps, t.stat_hits, t.stat_predicted, t.stat_misses, t.stat_prefill_misses, reads, writes, ops, cbytes, @as(f64, @floatFromInt(t.stat_stall_ns)) / steps / 1000.0, @as(f64, @floatFromInt(t.stat_pwait_ns)) / steps / 1000.0, @as(f64, @floatFromInt(t.stat_miss_io_ns)) / steps / 1000.0 },
+             );
+         }
+         const gpa = t.gpa;
+@@ -270,6 +272,8 @@ pub const StreamTier = struct {
+         t.stat_stall_ns = 0;
+         t.stat_pwait_ns = 0;
+         t.stat_miss_io_ns = 0;
++        t.stat_prefill_misses = 0;
++        t.lru_evicted = 0;
+     }
+ 
+     /// Maximum rows per `resolve + fill + gather` sub-slice so host LRU never self-evicts within a launch.
+@@ -290,9 +294,10 @@ pub const StreamTier = struct {
+         return t.table_buf.slice(i32)[sparse_layer * t.max_blocks ..][0..t.max_blocks];
+     }
+ 
+-    fn allocHostSlot(t: *StreamTier, sparse_layer: usize, bi: i32) u32 {
++    pub fn allocHostSlot(t: *StreamTier, sparse_layer: usize, bi: i32) u32 {
+         const alloc = t.host_lru.allocSlot(@intCast(sparse_layer), bi);
+         if (alloc.evicted_block >= 0) {
++            t.lru_evicted += 1;
+             const ev_tbl = t.tableLayerHost(alloc.evicted_layer);
+             const ev_code: i32 = -@as(i32, @intCast(alloc.slot)) - 2;
+             if (ev_tbl[@intCast(alloc.evicted_block)] == ev_code) ev_tbl[@intCast(alloc.evicted_block)] = -1;
+@@ -300,69 +305,7 @@ pub const StreamTier = struct {
+         return alloc.slot;
+     }
+ 
+-    /// Ensures every block in `[pos .. pos + n)` has an assigned device recent slot, batching contiguous evictions.
+-    pub fn prepareWrite(t: *StreamTier, pos: usize, n: usize, stream: hip.abi.Stream) !void {
+-        if (n == 0) return;
+-        if (t.prefetch_layer != null) try t.finishPrefetch();
+-        const b0 = pos / t.ratio;
+-        const b1 = (pos + n - 1) / t.ratio;
+-        if (b1 >= t.max_blocks) return error.KvBlockOutOfRange;
+-        var ev_cnt: usize = 0;
+-        var b = b0;
+-        while (b <= b1) : (b += 1) {
+-            const slot = b % t.recent_slots;
+-            const old_b = t.recent_owner[slot];
+-            if (old_b >= 0 and old_b < @as(i32, @intCast(b))) ev_cnt += 1;
+-        }
+-        if (ev_cnt > 0) {
+-            try hip.runtime.check(t.d.api.hipStreamSynchronize(stream));
+-            var run_b: [256]usize = undefined;
+-            var run_s: [256]usize = undefined;
+-            var rn: usize = 0;
+-            b = b0;
+-            while (b <= b1) : (b += 1) {
+-                const slot = b % t.recent_slots;
+-                const old_b = t.recent_owner[slot];
+-                if (old_b >= 0 and old_b < @as(i32, @intCast(b))) {
+-                    const ob: usize = @intCast(old_b);
+-                    if (rn > 0 and (rn == run_b.len or ob != run_b[rn - 1] + 1)) {
+-                        try t.evictRun(run_s[0..rn], run_b[0..rn]);
+-                        rn = 0;
+-                    }
+-                    run_s[rn] = slot;
+-                    run_b[rn] = ob;
+-                    rn += 1;
+-                }
+-            }
+-            if (rn > 0) try t.evictRun(run_s[0..rn], run_b[0..rn]);
+-        }
+-        b = b0;
+-        while (b <= b1) : (b += 1) {
+-            const slot = b % t.recent_slots;
+-            const bi: i32 = @intCast(b);
+-            if (t.recent_owner[slot] == bi) continue;
+-            t.recent_owner[slot] = bi;
+-            for (0..t.sparse_layers) |sl| t.tableLayerHost(sl)[b] = @intCast(slot);
+-        }
+-    }
+-
+-    fn evictRun(t: *StreamTier, slots: []const usize, old_bs: []const usize) !void {
+-        var srcs: [256][]const u8 = undefined;
+-        for (0..t.sparse_layers) |sl| {
+-            for (slots, old_bs, 0..) |slot, old_b, i| {
+-                const src_dev = t.devLayer(sl) + slot * t.block_bytes;
+-                const hs = t.allocHostSlot(sl, @intCast(old_b));
+-                const dst = t.host_blocks.bytes[hs * t.block_bytes ..][0..t.block_bytes];
+-                try hip.runtime.check(t.d.api.hipMemcpyDtoH(dst.ptr, @ptrFromInt(src_dev), t.block_bytes));
+-                if (t.file == null and t.corrupt_block >= 0 and @as(i32, @intCast(old_b)) == t.corrupt_block) corruptBytes(dst);
+-                t.tableLayerHost(sl)[old_b] = -@as(i32, @intCast(hs)) - 2;
+-                srcs[i] = dst;
+-                t.evictions += 1;
+-            }
+-            if (t.file) |*f| try f.writeRun(sl, old_bs[0], srcs[0..old_bs.len]);
+-        }
+-        t.evicted_hi = @max(t.evicted_hi, old_bs[old_bs.len - 1] + 1);
+-    }
++    pub const prepareWrite = @import("kv_tier_evict.zig").prepareWrite;
+ 
+     /// Submits non-blocking coalesced io_uring reads using step t-1 + preceding layers' step-t selections + read-ahead.
+     pub fn startPrefetch(t: *StreamTier, sparse_layer: usize) !void {
+@@ -584,7 +527,7 @@ pub const StreamTier = struct {
+ 
+ const monoNs = io_mod.monoNs;
+ 
+-fn corruptBytes(dst: []u8) void {
++pub fn corruptBytes(dst: []u8) void {
+     const n = @min(dst.len, 128);
+     for (dst[0..n]) |*b| b.* ^= 0x5A;
+ }
+diff --git a/zig/src/hip/launches.zig b/zig/src/hip/launches.zig
+index 024f6e32e..2f1f36578 100644
+--- a/zig/src/hip/launches.zig
++++ b/zig/src/hip/launches.zig
+@@ -505,6 +505,8 @@ pub const Launcher = struct {
+     pub const fn_kv_write_blk = flashnext.kvWriteBlk;
+     pub const fn_kv_resolve = flashnext.kvResolve;
+     pub const fn_kv_gather = flashnext.kvGather;
++    pub const fn_kv_mark = flashnext.kvMark;
++    pub const fn_kv_stage = flashnext.kvStage;
+     pub const fn_sparse_attention = flashnext.sparseAttention;
+     pub const fn_sparse_attention_scalar = flashnext.sparseAttentionScalar;
+     pub const fn_qsa_prefill_eligible = flashnext_qsa.qsaPrefillEligible;
+diff --git a/zig/src/hip/launches/flashnext.zig b/zig/src/hip/launches/flashnext.zig
+index 0d351515c..aecc3ef23 100644
+--- a/zig/src/hip/launches/flashnext.zig
++++ b/zig/src/hip/launches/flashnext.zig
+@@ -32,6 +32,8 @@ pub const idx_sel_work_bytes = idx.sel_work_bytes;
+ pub const kvWriteBlk = idx.kvWriteBlk;
+ pub const kvResolve = idx.kvResolve;
+ pub const kvGather = idx.kvGather;
++pub const kvMark = idx.kvMark;
++pub const kvStage = idx.kvStage;
+ pub const sparseAttentionGated = decode.sparseAttentionGated;
+ pub const sparsePrepAt = decode.sparsePrepAt;
+ pub const sparsePrepQkvAt = decode.sparsePrepQkvAt;
+@@ -67,6 +69,8 @@ pub const Fns = struct {
+     kv_write_blk: Function,
+     kv_resolve: Function,
+     kv_gather: Function,
++    kv_mark: Function,
++    kv_stage: Function,
+     sparse_parts: [2]Function, // groups of up to 6 and up to 12 query heads
+     sparse_lanes: [3][2]Function, // groups of up to 6, 8, and 12 query heads x fp16/bf16 caches
+     sparse_vreg1: [2]Function, // gfx12 VREG1 WMMA (gqa=8, hd=256) x fp16/bf16 caches
+@@ -106,6 +110,8 @@ pub const Fns = struct {
+             .kv_write_blk = try m.function("tf_fn_kv_write_blk"),
+             .kv_resolve = try m.function("tf_fn_kv_resolve"),
+             .kv_gather = try m.function("tf_fn_kv_gather"),
++            .kv_mark = try m.function("tf_fn_kv_mark"),
++            .kv_stage = try m.function("tf_fn_kv_stage"),
+             .sparse_parts = .{ try m.function("tf_fn_sparse_parts6"), try m.function("tf_fn_sparse_parts12") },
+             .sparse_lanes = .{
+                 .{ try m.function("tf_fn_sparse_lanes6_f16"), try m.function("tf_fn_sparse_lanes6_bf16") },
+diff --git a/zig/src/hip/launches/flashnext_idx.zig b/zig/src/hip/launches/flashnext_idx.zig
+index 122903b5f..35edc516e 100644
+--- a/zig/src/hip/launches/flashnext_idx.zig
++++ b/zig/src/hip/launches/flashnext_idx.zig
+@@ -311,6 +311,45 @@ pub fn kvGather(
+     try l.go(l.fnx.kv_gather, dim(cdiv(compact_cap, 8), rows, kv_heads), dim(256, 1, 1), 0, s, &a);
+ }
+ 
++/// Mark every block a prefill row reads: its listed tokens when `sparse[r]`, else blocks covering `[0, count[r])`.
++pub fn kvMark(l: *const Launcher, ids: CI, id_stride: i64, count: CI, sparse: CI, mark: P, rows: c_int, ratio: c_int, max_blocks: c_int, s: S) Error!void {
++    if (rows == 0) return;
++    var a: Args = .{};
++    inline for (.{ ad(ids), id_stride, ad(count), ad(sparse), ad(mark), ratio, max_blocks }) |v| try a.add(v);
++    try l.go(l.fnx.kv_mark, dim(rows, 1, 1), dim(512, 1, 1), 0, s, &a);
++}
++
++/// Copy each marked block of `[0, n_blocks)` into flat `[kv_heads, flat_cap, dims]` K/V, listing NVMe-only blocks.
++pub fn kvStage(
++    l: *const Launcher,
++    dev_kv: C,
++    host_kv: C,
++    table: CI,
++    mark: P,
++    flat_k: P,
++    flat_v: P,
++    flat_cap: c_int,
++    miss_list: I,
++    miss_count: I,
++    max_misses: c_int,
++    n_blocks: c_int,
++    kv_heads: c_int,
++    dims: c_int,
++    ratio: c_int,
++    dev_slots: c_int,
++    host_slots: c_int,
++    s: S,
++) Error!void {
++    if (n_blocks == 0) return;
++    if (@rem(dims, 8) != 0) return util.invalid("kvStage");
++    var a: Args = .{};
++    inline for (.{
++        ad(dev_kv),     ad(host_kv), ad(table), ad(mark), ad(flat_k), ad(flat_v), flat_cap,  ad(miss_list),
++        ad(miss_count), max_misses,  n_blocks,  kv_heads, dims,       ratio,      dev_slots, host_slots,
++    }) |v| try a.add(v);
++    try l.go(l.fnx.kv_stage, dim(cdiv(n_blocks, 8), 1, 1), dim(256, 1, 1), 0, s, &a);
++}
++
+ test "radix top-512 bucket select invariants: threshold, tie budget and token bounds hold for heavy ties" {
+     const std = @import("std");
+     const gpa = std.testing.allocator;
+diff --git a/zig/src/native/hip.zig b/zig/src/native/hip.zig
+index be61b8257..d4685a107 100644
+--- a/zig/src/native/hip.zig
++++ b/zig/src/native/hip.zig
+@@ -322,6 +322,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
+         .context_window = @intCast(offer.window orelse r.options.window),
+         .prefill_step = F.prefill_step,
+         .decode_share = o.decode_share,
++        .default_decode_share = 0.25, // as CUDA's #3397: long fills share with decoding streams, short prompts do not
+         .policy = offer.policy orelse h.policy_line,
+         .startup = loaded.startup,
+         .draft_sources = hip_drafter.draftSources(o, wrapped.drafted),

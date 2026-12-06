@@ -1,0 +1,3855 @@
+From 7acffabc9da01ae2f1e72d90f8a4b1152d144c56 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 06:00:00 +0700
+Subject: [PATCH 07/11] qwen4 hip: R9700 RC3h decode (16-row verify windows,
+ GQA-grouped DFlash2 attention, one-launch M=1 HC, multi-row MoE verify)
+
+Squashed from the R9700 integration history (first-parent, oldest first):
+
+- flashnext hip: 16-row verify windows, so a lone stream's copies grow 3, 7, 15
+- hip draft: GQA-grouped DFlash2 block attention and a faster top-k
+- hip/exl3: zero-spin-wait one-launch M=1 fused HC norm+gates+mix (162 -> 81 launches)
+- hip/exl3: single-stream multi-row MoE verify (M=2..16) with branch-free ring
+- hip/exl3: fast 0-ULP head_screen_pick and plain x1 MoE M=1 kernels
+- contract hip: record the GQA-grouped tf_draft_attn_partial's measured usage (102 VGPRs, 28928 LDS)
+---
+ zig/kernels/hip/draft/draft.hip               | 170 +++--
+ zig/kernels/hip/exl3/exl3.hip                 |  28 +-
+ zig/kernels/hip/exl3/experts_fused_m5.hpp     | 135 +++-
+ zig/kernels/hip/exl3/experts_m1.hpp           |  74 +-
+ zig/kernels/hip/exl3/experts_verify.hpp       | 677 +++++++++---------
+ zig/kernels/hip/exl3/experts_verify_tiles.hpp | 380 ++++++++++
+ zig/kernels/hip/exl3/head_screen.hpp          | 334 +++++++--
+ zig/kernels/hip/exl3/plain_hc_fuse_i8.hpp     | 322 +++++++++
+ zig/kernels/hip/exl3/plain_hc_norm_i8.hpp     |   2 +
+ zig/kernels/hip/ops/draw.hpp                  | 147 +++-
+ zig/src/core/contract/hip_records_draft.zig   |   2 +-
+ zig/src/core/contract/hip_records_exl3.zig    |  15 +-
+ zig/src/families/flashnext/hip/anchor.zig     |   2 +-
+ zig/src/families/flashnext/hip/cache.zig      |  10 +-
+ zig/src/families/flashnext/hip/engine.zig     |   4 +-
+ zig/src/families/flashnext/hip/facts.zig      |  20 +-
+ zig/src/families/flashnext/hip/hc.zig         |  28 +
+ zig/src/families/flashnext/hip/model.zig      |   2 +
+ zig/src/families/flashnext/hip/state_test.zig |   2 +-
+ zig/src/hip/kernel_tests.zig                  |   2 +
+ zig/src/hip/kernel_tests/hc_nowait.zig        | 258 +++++++
+ .../hip/kernel_tests/lane_k2_moe_verify.zig   | 274 +++++++
+ zig/src/hip/launches/draft.zig                |   6 +-
+ zig/src/hip/launches/exl3.zig                 |   1 +
+ zig/src/hip/launches/exl3_head_screen.zig     |   2 +-
+ zig/src/hip/launches/exl3_m5.zig              |   2 +
+ zig/src/hip/launches/exl3_moe.zig             |  67 +-
+ zig/src/hip/launches/exl3_plain.zig           |  82 +++
+ zig/src/hip/moe_exl3_decode.zig               |  50 +-
+ 29 files changed, 2472 insertions(+), 626 deletions(-)
+ create mode 100644 zig/kernels/hip/exl3/experts_verify_tiles.hpp
+ create mode 100644 zig/kernels/hip/exl3/plain_hc_fuse_i8.hpp
+ create mode 100644 zig/src/hip/kernel_tests/hc_nowait.zig
+ create mode 100644 zig/src/hip/kernel_tests/lane_k2_moe_verify.zig
+
+diff --git a/zig/kernels/hip/draft/draft.hip b/zig/kernels/hip/draft/draft.hip
+index 5b0936a6b..566e1e406 100644
+--- a/zig/kernels/hip/draft/draft.hip
++++ b/zig/kernels/hip/draft/draft.hip
+@@ -11,6 +11,7 @@ constexpr int kWaves = 4;    // waves a partial block, each a slice of its chunk
+ constexpr int kSlice = kChunk / kWaves;
+ constexpr int kPer = kSlice / 32;  // keys a lane scores
+ constexpr int kDpl = kHead / 32;   // head dims a lane accumulates
++constexpr int kGroup = 8;          // query heads a partial block scores against one key head
+ 
+ __device__ __forceinline__ float wave_sum(float x) {
+ #pragma unroll
+@@ -24,29 +25,34 @@ __device__ __forceinline__ float wave_max(float x) {
+     return x;
+ }
+ 
+-// q (fp32, in LDS) dot one 16-bit key of `kind`, eight values a 16-byte load.
+-__device__ __forceinline__ float dot16(const float* q, const uint16_t* k, int kind) {
+-    float dot = 0.0f;
++// q (fp32 LDS rows, one a head) dot one 16-bit key of `kind`, eight values a 16-byte load, each value loaded once.
++__device__ __forceinline__ void dot16g(const float (*q)[kHead], const uint16_t* k, int kind, float (&dot)[kGroup]) {
++#pragma unroll
++    for (int g = 0; g < kGroup; ++g) dot[g] = 0.0f;
+     for (int c = 0; c < kHead / 8; ++c) {
+         const uint4 w = reinterpret_cast<const uint4*>(k)[c];
+         const uint16_t* h = reinterpret_cast<const uint16_t*>(&w);
+ #pragma unroll
+-        for (int i = 0; i < 8; ++i) dot = fmaf(q[8 * c + i], load(h, kind, i), dot);
++        for (int i = 0; i < 8; ++i) {
++            const float kv = load(h, kind, i);
++#pragma unroll
++            for (int g = 0; g < kGroup; ++g) dot[g] = fmaf(q[g][8 * c + i], kv, dot[g]);
++        }
+     }
+-    return dot;
+ }
+ 
+-// q (fp32, in LDS) dot one fp32 key, four values a 16-byte load.
+-__device__ __forceinline__ float dot32(const float* q, const float* k) {
+-    float dot = 0.0f;
++// q (fp32 LDS rows, one a head) dot one fp32 key, four values a 16-byte load, each value loaded once.
++__device__ __forceinline__ void dot32g(const float (*q)[kHead], const float* k, float (&dot)[kGroup]) {
++#pragma unroll
++    for (int g = 0; g < kGroup; ++g) dot[g] = 0.0f;
+     for (int c = 0; c < kHead / 4; ++c) {
+         const float4 w = reinterpret_cast<const float4*>(k)[c];
+-        dot = fmaf(q[4 * c + 0], w.x, dot);
+-        dot = fmaf(q[4 * c + 1], w.y, dot);
+-        dot = fmaf(q[4 * c + 2], w.z, dot);
+-        dot = fmaf(q[4 * c + 3], w.w, dot);
++        const float kv[4] = {w.x, w.y, w.z, w.w};
++#pragma unroll
++        for (int i = 0; i < 4; ++i)
++#pragma unroll
++            for (int g = 0; g < kGroup; ++g) dot[g] = fmaf(q[g][4 * c + i], kv[i], dot[g]);
+     }
+-    return dot;
+ }
+ 
+ }  // namespace
+@@ -115,36 +121,38 @@ __global__ void __launch_bounds__(256) tf_draft_mask_rows(const uint16_t* X, uin
+     for (int c = threadIdx.x; c < D; c += blockDim.x) OUT[row * D + c] = X[source * D + c];
+ }
+ 
+-// 256 of row m's keys for head h (ring window, then block rows mask[m] keeps) into PM, PL, PO. Grid (rows, heads, 9).
++// 256 of row m's keys for kGroup heads of a key head, each key read once, into PM, PL, PO. Grid (rows, groups, 9).
+ __global__ void __launch_bounds__(128)
+ tf_draft_attn_partial(const float* Q, const float* KB, const uint16_t* VB, const unsigned* mask,
+                       const DraftSegment* segments, int kind, int block_rows, int heads, int kv_heads, int W, int window,
+                       int layer, float* PM, float* PL, float* PO) {
+-    __shared__ float qs[kHead];
+-    __shared__ float ps[kChunk];
+-    __shared__ float wm[kWaves], wl[kWaves];
+-    __shared__ float wo[kWaves][kHead];
++    __shared__ float qs[kGroup][kHead];
++    __shared__ float ps[kGroup][kChunk];
++    __shared__ float wm[kWaves][kGroup], wl[kWaves][kGroup];
++    __shared__ float wo[kWaves][kGroup][kHead];
+     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+-    const int m = blockIdx.x, h = blockIdx.y, chunk = blockIdx.z;
++    const int m = blockIdx.x, chunk = blockIdx.z;
++    const int per_kv = heads / kv_heads, groups = (per_kv + kGroup - 1) / kGroup;
++    const int kvh = blockIdx.y / groups, h0 = kvh * per_kv + (blockIdx.y % groups) * kGroup;
++    const int ng = min(kGroup, kvh * per_kv + per_kv - h0);
+     const int stream = m / block_rows, local = m % block_rows;
+     const DraftSegment sg = segments[stream];
+-    const int kvh = h / (heads / kv_heads), width = kv_heads * kHead;
++    const int width = kv_heads * kHead;
+     const uint16_t* RK = reinterpret_cast<const uint16_t*>(sg.ring) + static_cast<long long>(layer) * 2 * W * width;
+     const uint16_t* RV = RK + static_cast<long long>(W) * width;
+     long long first = max(sg.begin, sg.position + local - window + 1);
+     if (first > sg.position) first = sg.position;
+     const int ring_keys = static_cast<int>(sg.position - first), keys = ring_keys + block_rows;
+-    const long long slot = (static_cast<long long>(m) * heads + h) * kChunks + chunk;
+-    if (chunk * kChunk >= keys) {  // past the row's keys: an empty partial, which the merge skips
+-        if (threadIdx.x == 0) {
+-            PM[slot] = -INFINITY;
+-            PL[slot] = 0.0f;
++    auto slot_of = [&](int g) { return (static_cast<long long>(m) * heads + h0 + g) * kChunks + chunk; };
++    if (chunk * kChunk >= keys) {  // past the row's keys: empty partials, which the merge skips
++        if (threadIdx.x < ng) {
++            PM[slot_of(threadIdx.x)] = -INFINITY;
++            PL[slot_of(threadIdx.x)] = 0.0f;
+         }
+         return;
+     }
+     const unsigned seen = mask != nullptr ? mask[m] : 0u;
+     const int start = chunk * kChunk + wave * kSlice, n = max(min(keys - start, kSlice), 0);  // this wave's keys
+-    // key `index` is seen: a ring key, or a block row the mask keeps
+     auto visible = [&](int index) {
+         return index < ring_keys || mask == nullptr || ((seen >> (index - ring_keys)) & 1u) != 0;
+     };
+@@ -152,71 +160,99 @@ tf_draft_attn_partial(const float* Q, const float* KB, const uint16_t* VB, const
+     auto block_row = [&](int index) {
+         return (static_cast<long long>(stream * block_rows + index - ring_keys) * kv_heads + kvh) * kHead;
+     };
+-    for (int i = threadIdx.x; i < kHead; i += 32 * kWaves) qs[i] = Q[(static_cast<long long>(m) * heads + h) * kHead + i];
++    for (int i = threadIdx.x; i < kGroup * kHead; i += 32 * kWaves) {
++        const int g = i / kHead;
++        qs[g][i % kHead] = g < ng ? Q[(static_cast<long long>(m) * heads + h0 + g) * kHead + i % kHead] : 0.0f;
++    }
+     __syncthreads();
+-    float mx = -INFINITY, score[kPer];
++    float mx[kGroup], score[kGroup][kPer];
++#pragma unroll
++    for (int g = 0; g < kGroup; ++g) mx[g] = -INFINITY;
+ #pragma unroll
+     for (int j = 0; j < kPer; ++j) {
+         const int e = lane + 32 * j, index = start + e;
+-        score[j] = -INFINITY;
++#pragma unroll
++        for (int g = 0; g < kGroup; ++g) score[g][j] = -INFINITY;
+         if (e >= n || !visible(index)) continue;
+-        const float dot = index < ring_keys ? dot16(qs, RK + ring_row(index), kind) : dot32(qs, KB + block_row(index));
+-        score[j] = dot * rsqrtf(static_cast<float>(kHead));
+-        mx = fmaxf(mx, score[j]);
+-    }
+-    mx = wave_max(mx);
+-    float sum = 0.0f;
++        float dot[kGroup];
++        if (index < ring_keys) dot16g(qs, RK + ring_row(index), kind, dot);
++        else dot32g(qs, KB + block_row(index), dot);
+ #pragma unroll
+-    for (int j = 0; j < kPer; ++j) {
+-        const int e = lane + 32 * j;
+-        const float p = e < n && visible(start + e) ? expf(score[j] - mx) : 0.0f;
+-        ps[wave * kSlice + e] = p;
+-        sum += p;
++        for (int g = 0; g < kGroup; ++g) {
++            score[g][j] = dot[g] * rsqrtf(static_cast<float>(kHead));
++            mx[g] = fmaxf(mx[g], score[g][j]);
++        }
++    }
++    float sum[kGroup];
++#pragma unroll
++    for (int g = 0; g < kGroup; ++g) {
++        mx[g] = wave_max(mx[g]);
++        sum[g] = 0.0f;
++#pragma unroll
++        for (int j = 0; j < kPer; ++j) {
++            const int e = lane + 32 * j;
++            const float p = e < n && visible(start + e) ? expf(score[g][j] - mx[g]) : 0.0f;
++            ps[g][wave * kSlice + e] = p;
++            sum[g] += p;
++        }
++        sum[g] = wave_sum(sum[g]);
+     }
+-    sum = wave_sum(sum);
+     __syncthreads();
+-    float o[kDpl];
++    float o[kGroup][kDpl];
+ #pragma unroll
+-    for (int i = 0; i < kDpl; ++i) o[i] = 0.0f;
++    for (int g = 0; g < kGroup; ++g)
++#pragma unroll
++        for (int i = 0; i < kDpl; ++i) o[g][i] = 0.0f;
+     for (int e = 0; e < n; ++e) {
+         const int index = start + e;
+         if (!visible(index)) continue;
+         const uint16_t* v = index < ring_keys ? RV + ring_row(index) : VB + block_row(index);
+         const uint2 w = *reinterpret_cast<const uint2*>(v + lane * kDpl);
+         const uint16_t* vh = reinterpret_cast<const uint16_t*>(&w);
+-        const float p = ps[wave * kSlice + e];
++        float vf[kDpl];
+ #pragma unroll
+-        for (int i = 0; i < kDpl; ++i) o[i] = fmaf(p, load(vh, kind, i), o[i]);
+-    }
+-    if (lane == 0) {
+-        wm[wave] = n > 0 ? mx : -INFINITY;
+-        wl[wave] = n > 0 ? sum : 0.0f;
++        for (int i = 0; i < kDpl; ++i) vf[i] = load(vh, kind, i);
++#pragma unroll
++        for (int g = 0; g < kGroup; ++g) {
++            const float p = ps[g][wave * kSlice + e];
++#pragma unroll
++            for (int i = 0; i < kDpl; ++i) o[g][i] = fmaf(p, vf[i], o[g][i]);
++        }
+     }
+ #pragma unroll
+-    for (int i = 0; i < kDpl; ++i) wo[wave][lane * kDpl + i] = o[i];
++    for (int g = 0; g < kGroup; ++g) {
++        if (lane == 0) {
++            wm[wave][g] = n > 0 ? mx[g] : -INFINITY;
++            wl[wave][g] = n > 0 ? sum[g] : 0.0f;
++        }
++#pragma unroll
++        for (int i = 0; i < kDpl; ++i) wo[wave][g][lane * kDpl + i] = o[g][i];
++    }
+     __syncthreads();
+-    if (wave != 0) return;
+-    float top = -INFINITY;
++    for (int g = wave; g < ng; g += kWaves) {  // wave g's head: the one-head kernel's wave-0 join
++        float top = -INFINITY;
+ #pragma unroll
+-    for (int w = 0; w < kWaves; ++w)
+-        if (wl[w] > 0.0f) top = fmaxf(top, wm[w]);
+-    float total = 0.0f, out[kDpl];
++        for (int w = 0; w < kWaves; ++w)
++            if (wl[w][g] > 0.0f) top = fmaxf(top, wm[w][g]);
++        float total = 0.0f, out[kDpl];
+ #pragma unroll
+-    for (int i = 0; i < kDpl; ++i) out[i] = 0.0f;
++        for (int i = 0; i < kDpl; ++i) out[i] = 0.0f;
+ #pragma unroll
+-    for (int w = 0; w < kWaves; ++w) {
+-        if (wl[w] == 0.0f) continue;
+-        const float scale = expf(wm[w] - top);
+-        total = fmaf(wl[w], scale, total);
++        for (int w = 0; w < kWaves; ++w) {
++            if (wl[w][g] == 0.0f) continue;
++            const float scale = expf(wm[w][g] - top);
++            total = fmaf(wl[w][g], scale, total);
+ #pragma unroll
+-        for (int i = 0; i < kDpl; ++i) out[i] = fmaf(wo[w][lane * kDpl + i], scale, out[i]);
++            for (int i = 0; i < kDpl; ++i) out[i] = fmaf(wo[w][g][lane * kDpl + i], scale, out[i]);
++        }
++        const long long slot = slot_of(g);
++        if (lane == 0) {
++            PM[slot] = total > 0.0f ? top : -INFINITY;
++            PL[slot] = total;
++        }
++#pragma unroll
++        for (int i = 0; i < kDpl; ++i) PO[slot * kHead + lane * kDpl + i] = out[i];
+     }
+-    if (lane == 0) {
+-        PM[slot] = total > 0.0f ? top : -INFINITY;
+-        PL[slot] = total;
+-    }
+-#pragma unroll
+-    for (int i = 0; i < kDpl; ++i) PO[slot * kHead + lane * kDpl + i] = out[i];
+ }
+ 
+ // Row m's nine partials for head h merged and normalized into OUT (rows, heads, 128) of `kind`. Grid (rows, heads).
+diff --git a/zig/kernels/hip/exl3/exl3.hip b/zig/kernels/hip/exl3/exl3.hip
+index 4401990f3..8a78421e3 100644
+--- a/zig/kernels/hip/exl3/exl3.hip
++++ b/zig/kernels/hip/exl3/exl3.hip
+@@ -564,23 +564,17 @@ tf_exl3_moe_combine_m1(const float* __restrict__ y_in, void* __restrict__ out, i
+     store(out, y_kind, col + 3, s3);
+ }
+ 
+-// Fused M=2..4 MoE Launch 2: rot_in(LDS) + mixed-width gate/up EXL3 (K/SK <= 2048, 128T WK=4).
+-extern "C" __global__ void __launch_bounds__(128)
+-tf_exl3_moe_gateup_fused_m4(tf_exl3::Exl3FusedGateUpVerifyArgs a) {
+-    tf_exl3::moe_gateup_fused_m4_body(a);
+-}
+-
+-// Fused M=2..4 MoE Launch 3: SK-sum + SwiGLU + rot_d(LDS) + down EXL3 + fwht128 + svh_d * wts (I <= 1024, 128T WK=4).
+-extern "C" __global__ void __launch_bounds__(128)
+-tf_exl3_moe_down_fused_m4(tf_exl3::Exl3FusedDownVerifyArgs a) {
+-    tf_exl3::moe_down_fused_m4_body(a);
+-}
+-
+-// Fused M=5..16 MoE Launch 2: rot_in(LDS) + mixed-width gate/up EXL3 (K/SK <= 1024, 128T WK=4).
+-extern "C" __global__ void __launch_bounds__(128)
+-tf_exl3_moe_gateup_fused_m16(tf_exl3::Exl3FusedGateUpVerifyArgs a) {
+-    tf_exl3::moe_gateup_fused_m16_body(a);
+-}
++// Single-stream M=2..8 MoE verify (256T WN=2 WK=4) and M=9..16 (512T WN=4 WK=4), 0-ULP to M=1.
++#if defined(__GFX11__) || defined(__GFX12__)
++#define TF_MOE_V_LB(T_) __launch_bounds__(T_) __attribute__((amdgpu_waves_per_eu(8)))
++#else
++#define TF_MOE_V_LB(T_) __launch_bounds__(T_)
++#endif
++extern "C" __global__ void TF_MOE_V_LB(256) tf_exl3_moe_gateup_fused_m4(tf_exl3::Exl3FusedGateUpVerifyArgs a) { tf_exl3::moe_gateup_fused_m4_body(a); }
++extern "C" __global__ void TF_MOE_V_LB(256) tf_exl3_moe_down_fused_m4(tf_exl3::Exl3FusedDownVerifyArgs a) { tf_exl3::moe_down_fused_m4_body(a); }
++extern "C" __global__ void TF_MOE_V_LB(512) tf_exl3_moe_gateup_fused_m16(tf_exl3::Exl3FusedGateUpVerifyArgs a) { tf_exl3::moe_gateup_fused_m16_body(a); }
++extern "C" __global__ void TF_MOE_V_LB(512) tf_exl3_moe_down_fused_m16(tf_exl3::Exl3FusedDownVerifyArgs a) { tf_exl3::moe_down_fused_m16_body(a); }
++#undef TF_MOE_V_LB
+ 
+ // Fused M=1 SK=2 MoE down + Last-Split finish_combine (128T, 0 sh_xd copy, bit-exact to moe_down_sk2 + finish_combine).
+ extern "C" __global__ void __launch_bounds__(128)
+diff --git a/zig/kernels/hip/exl3/experts_fused_m5.hpp b/zig/kernels/hip/exl3/experts_fused_m5.hpp
+index d112ce0fb..14a3695f5 100644
+--- a/zig/kernels/hip/exl3/experts_fused_m5.hpp
++++ b/zig/kernels/hip/exl3/experts_fused_m5.hpp
+@@ -1,8 +1,6 @@
+ #pragma once
+ 
+-// Fused M=1 SK=2 MoE down + Last-Split finish_combine (128T, WN=2 WK=2 NT=4, shared-first, 0 sh_xd copy):
+-// Reads L2-hot xd directly (matching moe_down_sk2_m1 speed) and fuses moe_finish_combine_m1 via atomic arrival (-40 launches).
+-
++// Fused M=1 SK=2 MoE down + Last-Split finish_combine (128T, WN=2 WK=2 NT=4, shared-first, b128 Quad8/Pair12 loads).
+ #include "experts_m1.hpp"
+ 
+ namespace tf_exl3 {
+@@ -24,6 +22,50 @@ struct Exl3DownSk2CombineM1Args {
+     int strips;
+ };
+ 
++__device__ __forceinline__ u32x4 m5_quad8_fetch(const uint32_t* base, int lane) {
++    return __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(base + 4 * lane)));
++}
++
++__device__ __forceinline__ void m5_quad8_decode_acc(u32x4 q, uint32_t* wave_ws, int lane, uint32_t xlo, uint32_t xhi,
++                                                    float (&acc0)[4], float (&acc1)[4]) {
++    *reinterpret_cast<u32x4*>(wave_ws + 4 * lane) = q;
++    const int lprev = (lane + 31) & 31;
++#pragma unroll
++    for (int t = 0; t < 4; ++t) {
++        const uint32_t w1 = wave_ws[t * 32 + lane];
++        const uint32_t w0 = wave_ws[t * 32 + lprev];
++        acc0[t] = dot2(decode_pair<4>(__builtin_amdgcn_alignbit(w0, w1, 12)), xlo, acc0[t]);
++        acc0[t] = dot2(decode_pair<4>(__builtin_amdgcn_alignbit(w0, w1, 4)), xhi, acc0[t]);
++        acc1[t] = dot2(decode_pair<4>(w1 << 4), xlo, acc1[t]);
++        acc1[t] = dot2(decode_pair<4>(w1 << 12), xhi, acc1[t]);
++    }
++}
++
++__device__ __forceinline__ void m5_quad12_decode_acc(const Pair12Map& pm, u32x4 q0, u32x4 q1, uint32_t xlo,
++                                                     uint32_t xhi, float (&acc0)[4], float (&acc1)[4]) {
++    uint32_t p[4];
++    pm.decode<0>(q0, p);
++    acc0[0] = dot2(p[0], xlo, acc0[0]);
++    acc0[0] = dot2(p[1], xhi, acc0[0]);
++    acc1[0] = dot2(p[2], xlo, acc1[0]);
++    acc1[0] = dot2(p[3], xhi, acc1[0]);
++    pm.decode<1>(q0, p);
++    acc0[1] = dot2(p[0], xlo, acc0[1]);
++    acc0[1] = dot2(p[1], xhi, acc0[1]);
++    acc1[1] = dot2(p[2], xlo, acc1[1]);
++    acc1[1] = dot2(p[3], xhi, acc1[1]);
++    pm.decode<0>(q1, p);
++    acc0[2] = dot2(p[0], xlo, acc0[2]);
++    acc0[2] = dot2(p[1], xhi, acc0[2]);
++    acc1[2] = dot2(p[2], xlo, acc1[2]);
++    acc1[2] = dot2(p[3], xhi, acc1[2]);
++    pm.decode<1>(q1, p);
++    acc0[3] = dot2(p[0], xlo, acc0[3]);
++    acc0[3] = dot2(p[1], xhi, acc0[3]);
++    acc1[3] = dot2(p[2], xlo, acc1[3]);
++    acc1[3] = dot2(p[3], xhi, acc1[3]);
++}
++
+ __device__ __forceinline__ void moe_down_sk2_combine_m1_body(const Exl3DownSk2CombineM1Args a) {
+     if (static_cast<int>(blockIdx.y) >= a.slots) return;
+     const int slot = (a.slots - 1) - static_cast<int>(blockIdx.y);
+@@ -32,7 +74,7 @@ __device__ __forceinline__ void moe_down_sk2_combine_m1_body(const Exl3DownSk2Co
+     const int e = a.pick[slot];
+     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+     const int wn = wave >> 1, wk = wave & 1;
+-    const int t0 = wn * 4;
++    const int t0 = wn * 4, t4 = lane & 3;
+ 
+     const uint32_t* T = reinterpret_cast<const uint32_t*>(a.tp_d[e]);
+     const int k2 = a.k2_d[e];
+@@ -40,13 +82,58 @@ __device__ __forceinline__ void moe_down_sk2_combine_m1_body(const Exl3DownSk2Co
+     int kt0, per_wave;
+     split_wave_k(a.I >> 4, 2, split, 2, wk, kt0, per_wave);
+ 
+-    float acc0[4], acc1[4];
+-    if (!lds_nt_dispatch_fast4(k2, T, a.I, a.D, a.strips, nb, t0, kt0, 0, per_wave, x32, lane, acc0, acc1)) return;
+-
+     __shared__ union {
+         __attribute__((aligned(16))) float red[2][128];
+         __attribute__((aligned(16))) float sh_slot[4][128];
++        __attribute__((aligned(16))) uint32_t tile_ws[4][128];
+     } sm;
++
++    float acc0[4] = {0.f, 0.f, 0.f, 0.f};
++    float acc1[4] = {0.f, 0.f, 0.f, 0.f};
++    if (k2 == 8) {
++        constexpr int TW = 32;
++        const long long stride_k = a.strips ? (8LL * TW) : ((long long)(a.D >> 4) * TW);
++        const long long stride_nb = a.strips ? ((long long)(a.I >> 4) * 8LL * TW) : (8LL * TW);
++        const uint32_t* strip = T + (long long)nb * stride_nb + (long long)kt0 * stride_k + (long long)t0 * TW;
++        u32x4 pf = (per_wave > 0) ? m5_quad8_fetch(strip, lane) : u32x4{0u, 0u, 0u, 0u};
++        for (int j = 0; j < per_wave; ++j) {
++            const int xoff = (kt0 + j) * 8 + t4;
++            const uint32_t xlo = x32[xoff], xhi = x32[xoff + 4];
++            const u32x4 cur = pf;
++            if (j + 1 < per_wave) pf = m5_quad8_fetch(strip + (long long)(j + 1) * stride_k, lane);
++            m5_quad8_decode_acc(cur, sm.tile_ws[wave], lane, xlo, xhi, acc0, acc1);
++        }
++#pragma unroll
++        for (int t = 0; t < 4; ++t) k_reduce4(acc0[t], acc1[t]);
++    } else if (k2 == 12) {
++        constexpr int TW = 48;
++        const long long stride_k = a.strips ? (8LL * TW) : ((long long)(a.D >> 4) * TW);
++        const long long stride_nb = a.strips ? ((long long)(a.I >> 4) * 8LL * TW) : (8LL * TW);
++        const uint32_t* strip = T + (long long)nb * stride_nb + (long long)kt0 * stride_k + (long long)t0 * TW;
++        const Pair12Map pm(lane);
++        u32x4 q0, q1;
++        if (per_wave > 0) {
++            q0 = pm.fetch(strip);
++            q1 = pm.fetch(strip + 2 * TW);
++        }
++        for (int j = 0; j < per_wave; ++j) {
++            const int xoff = (kt0 + j) * 8 + t4;
++            const uint32_t xlo = x32[xoff], xhi = x32[xoff + 4];
++            const u32x4 c0 = q0, c1 = q1;
++            if (j + 1 < per_wave) {
++                const uint32_t* np = strip + (long long)(j + 1) * stride_k;
++                q0 = pm.fetch(np);
++                q1 = pm.fetch(np + 2 * TW);
++            }
++            m5_quad12_decode_acc(pm, c0, c1, xlo, xhi, acc0, acc1);
++        }
++#pragma unroll
++        for (int t = 0; t < 4; ++t) k_reduce4(acc0[t], acc1[t]);
++    } else {
++        if (!lds_nt_dispatch_fast4(k2, T, a.I, a.D, a.strips, nb, t0, kt0, 0, per_wave, x32, lane, acc0, acc1)) return;
++    }
++    lds_barrier();
++
+     if ((lane & 3) == 0) {
+         const int c0 = lane >> 2;
+ #pragma unroll
+@@ -55,25 +142,23 @@ __device__ __forceinline__ void moe_down_sk2_combine_m1_body(const Exl3DownSk2Co
+             sm.red[wk][(t0 + t) * 16 + c0 + 8] = acc1[t];
+         }
+     }
+-    __syncthreads();
++    lds_barrier();
+ 
+     const int col = nb * 128 + 4 * lane;
++    __shared__ int is_last;
+     if (wave == 0) {
+         const float4 u0 = *reinterpret_cast<const float4*>(&sm.red[0][4 * lane]);
+         const float4 u1 = *reinterpret_cast<const float4*>(&sm.red[1][4 * lane]);
+         const long long dst = ((long long)split * a.slots + slot) * a.D + col;
+         *reinterpret_cast<float4*>(a.z_down + dst) = make_float4(u0.x + u1.x, u0.y + u1.y, u0.z + u1.z, u0.w + u1.w);
++        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
++        if (lane == 0) {
++            const unsigned int prev = __scoped_atomic_fetch_add(&a.flags[nb], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
++            is_last = (static_cast<int>(prev) == a.slots * 2 - 1) ? 1 : 0;
++            if (is_last) __scoped_atomic_store_n(&a.flags[nb], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
++        }
+     }
+-
+-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+-    __syncthreads();
+-    __shared__ int is_last;
+-    if (tid == 0) {
+-        const unsigned int prev = __scoped_atomic_fetch_add(&a.flags[nb], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+-        is_last = (static_cast<int>(prev) == a.slots * 2 - 1) ? 1 : 0;
+-        if (is_last) __scoped_atomic_store_n(&a.flags[nb], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+-    }
+-    __syncthreads();
++    lds_barrier();
+     if (!is_last) return;
+     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+ 
+@@ -86,11 +171,12 @@ __device__ __forceinline__ void moe_down_sk2_combine_m1_body(const Exl3DownSk2Co
+             const float4 p1 = *reinterpret_cast<const float4*>(a.z_down + ((long long)a.slots + sl) * a.D + col);
+             float v[4] = {p0.x + p1.x, p0.y + p1.y, p0.z + p1.z, p0.w + p1.w};
+             fwht128(v, lane);
+-            const __half* svh = a.svh_d + (long long)se * a.D + col;
++            float sv[4];
++            load4_h(a.svh_d + (long long)se * a.D, col, sv);
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j) sm.sh_slot[wave][4 * lane + j] = v[j] * kHadScale * __half2float(svh[j]);
++            for (int j = 0; j < 4; ++j) sm.sh_slot[wave][4 * lane + j] = v[j] * kHadScale * sv[j];
+         }
+-        __syncthreads();
++        lds_barrier();
+         if (wave == 0) {
+             const int cnt = min(4, a.slots - s0);
+             for (int k = 0; k < cnt; ++k) {
+@@ -102,12 +188,9 @@ __device__ __forceinline__ void moe_down_sk2_combine_m1_body(const Exl3DownSk2Co
+                 acc[3] += q.w * w;
+             }
+         }
+-        __syncthreads();
+-    }
+-    if (wave == 0) {
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) store(a.out, a.y_kind, col + j, acc[j]);
++        lds_barrier();
+     }
++    if (wave == 0) store4_y(a.out, a.y_kind, col, acc);
+ }
+ 
+ }  // namespace tf_exl3
+diff --git a/zig/kernels/hip/exl3/experts_m1.hpp b/zig/kernels/hip/exl3/experts_m1.hpp
+index d9e2120e1..83fcfdf94 100644
+--- a/zig/kernels/hip/exl3/experts_m1.hpp
++++ b/zig/kernels/hip/exl3/experts_m1.hpp
+@@ -281,7 +281,7 @@ __device__ __forceinline__ void moe_gateup_fused_m1_body(const Exl3FusedGateUpM1
+                     }
+                 }
+             }
+-            __syncthreads();
++            lds_barrier();
+             e = sh_e;
+         }
+     }
+@@ -298,14 +298,17 @@ __device__ __forceinline__ void moe_gateup_fused_m1_body(const Exl3FusedGateUpM1
+     auto stage = [&]() {
+         for (int blk = wave; blk < n_blks; blk += 8) {
+             const int off = blk * 128 + 4 * lane;
+-            float v[4];
++            float vx[4], vs[4], v[4], o[4];
++            load4_x(a.x, a.x_kind, k_start + off, vx);
++            load4_h(suh_base, off, vs);
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j) v[j] = load(a.x, a.x_kind, k_start + off + j) * __half2float(suh_base[off + j]);
++            for (int j = 0; j < 4; ++j) v[j] = vx[j] * vs[j];
+             fwht128(v, lane);
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j) sm.sh_xh[off + j] = __float2half_rn(opaque(v[j] * kHadScale));
++            for (int j = 0; j < 4; ++j) o[j] = v[j] * kHadScale;
++            store4_h(sm.sh_xh, off, o);
+         }
+-        __syncthreads();
++        lds_barrier();
+     };
+     float acc0[4], acc1[4];
+     if (k2 == 8) {
+@@ -324,7 +327,7 @@ __device__ __forceinline__ void moe_gateup_fused_m1_body(const Exl3FusedGateUpM1
+                                    acc1))
+             return;
+     }
+-    __syncthreads();
++    lds_barrier();
+ 
+     if ((lane & 3) == 0) {
+         const int c0 = lane >> 2;
+@@ -334,31 +337,27 @@ __device__ __forceinline__ void moe_gateup_fused_m1_body(const Exl3FusedGateUpM1
+             sm.red[wk][(t0 + t) * 16 + c0 + 8] = acc1[t];
+         }
+     }
+-    __syncthreads();
+-    if (wave == 0) {
+-        const float4 u0 = *reinterpret_cast<const float4*>(&sm.red[0][4 * lane]);
+-        const float4 u1 = *reinterpret_cast<const float4*>(&sm.red[1][4 * lane]);
+-        const float4 u2 = *reinterpret_cast<const float4*>(&sm.red[2][4 * lane]);
+-        const float4 u3 = *reinterpret_cast<const float4*>(&sm.red[3][4 * lane]);
+-        const float v0 = (u0.x + u1.x) + (u2.x + u3.x);
+-        const float v1 = (u0.y + u1.y) + (u2.y + u3.y);
+-        const float v2 = (u0.z + u1.z) + (u2.z + u3.z);
+-        const float v3 = (u0.w + u1.w) + (u2.w + u3.w);
+-        const long long dst = ((long long)(mat * a.SK + split) * slots + slot) * a.N + nb * 128 + 4 * lane;
+-        *reinterpret_cast<float4*>(a.z_gu + dst) = make_float4(v0, v1, v2, v3);
+-    }
++    lds_barrier();
++    if (wave != 0) return;
++    const float4 u0 = *reinterpret_cast<const float4*>(&sm.red[0][4 * lane]);
++    const float4 u1 = *reinterpret_cast<const float4*>(&sm.red[1][4 * lane]);
++    const float4 u2 = *reinterpret_cast<const float4*>(&sm.red[2][4 * lane]);
++    const float4 u3 = *reinterpret_cast<const float4*>(&sm.red[3][4 * lane]);
++    const long long dst = ((long long)(mat * a.SK + split) * slots + slot) * a.N + nb * 128 + 4 * lane;
++    *reinterpret_cast<float4*>(a.z_gu + dst) =
++        make_float4((u0.x + u1.x) + (u2.x + u3.x), (u0.y + u1.y) + (u2.y + u3.y), (u0.z + u1.z) + (u2.z + u3.z),
++                    (u0.w + u1.w) + (u2.w + u3.w));
+     if (a.xd == nullptr || a.flags == nullptr) return;
+     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+-    __syncthreads();
+-    __shared__ int is_ep_last;
++    int is_ep_last = 0;
+     const int fidx = slot * static_cast<int>(gridDim.x) + nb;
+-    if (tid == 0) {
++    if (lane == 0) {
+         const unsigned int prev = __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+         is_ep_last = (static_cast<int>(prev) == a.SK * 2 - 1) ? 1 : 0;
+         if (is_ep_last) __scoped_atomic_store_n(&a.flags[fidx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+     }
+-    __syncthreads();
+-    if (!is_ep_last || wave != 0) return;
++    is_ep_last = __shfl(is_ep_last, 0, 32);
++    if (!is_ep_last) return;
+     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+     const int n = nb * 128 + 4 * lane;
+     float gv[4] = {0.f, 0.f, 0.f, 0.f};
+@@ -366,28 +365,35 @@ __device__ __forceinline__ void moe_gateup_fused_m1_body(const Exl3FusedGateUpM1
+     for (int s = 0; s < a.SK; ++s) {
+         const float4 g4 = *reinterpret_cast<const float4*>(a.z_gu + ((long long)s * slots + slot) * a.N + n);
+         const float4 u4 = *reinterpret_cast<const float4*>(a.z_gu + ((long long)(a.SK + s) * slots + slot) * a.N + n);
+-        gv[0] += g4.x; gv[1] += g4.y; gv[2] += g4.z; gv[3] += g4.w;
+-        uv[0] += u4.x; uv[1] += u4.y; uv[2] += u4.z; uv[3] += u4.w;
++        gv[0] += g4.x;
++        gv[1] += g4.y;
++        gv[2] += g4.z;
++        gv[3] += g4.w;
++        uv[0] += u4.x;
++        uv[1] += u4.y;
++        uv[2] += u4.z;
++        uv[3] += u4.w;
+     }
+     fwht128(gv, lane);
+     fwht128(uv, lane);
+-    const long long eo = (long long)e * a.N + n;
+-    float v[4];
++    float sg[4], su[4], sd[4], v[4], out[4];
++    load4_h(a.svh_g + (long long)e * a.N, n, sg);
++    load4_h(a.svh_u + (long long)e * a.N, n, su);
++    load4_h(a.suh_d + (long long)e * a.N, n, sd);
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) {
+-        float g = gv[j] * kHadScale * __half2float(a.svh_g[eo + j]);
+-        float uu = uv[j] * kHadScale * __half2float(a.svh_u[eo + j]);
++        float g = gv[j] * kHadScale * sg[j];
++        float uu = uv[j] * kHadScale * su[j];
+         if (a.limit > 0.f) {
+             g = (g < a.limit || g != g) ? g : a.limit;
+             if (uu == uu) uu = fminf(fmaxf(uu, -a.limit), a.limit);
+         }
+-        const float act = __half2float(__float2half_rn((g / (1.f + expf(-g))) * uu));
+-        v[j] = act * __half2float(a.suh_d[eo + j]);
++        v[j] = __half2float(__float2half_rn((g / (1.f + expf(-g))) * uu)) * sd[j];
+     }
+     fwht128(v, lane);
+-    __half* xdst = a.xd + (long long)slot * a.N + n;
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) xdst[j] = __float2half_rn(opaque(v[j] * kHadScale));
++    for (int j = 0; j < 4; ++j) out[j] = v[j] * kHadScale;
++    store4_h(a.xd + (long long)slot * a.N, n, out);
+ }
+ 
+ // Legacy fused M=1 down (128T, SK=1): SwiGLU + rot_d(LDS) + down EXL3 + fwht128 + svh_d * wts.
+diff --git a/zig/kernels/hip/exl3/experts_verify.hpp b/zig/kernels/hip/exl3/experts_verify.hpp
+index dace1efc1..dada42523 100644
+--- a/zig/kernels/hip/exl3/experts_verify.hpp
++++ b/zig/kernels/hip/exl3/experts_verify.hpp
+@@ -1,12 +1,13 @@
+ #pragma once
+ 
+-// Fused verify-shape (M = 2..16) EXL3 MoE kernels:
+-//   - M = 2..4 (MTP): 3-launch pipeline (512T select_group + fused rot_in gateup_m4 + fused SwiGLU+rot_d down_m4 * wts).
+-//   - M = 5..16 (DFlash2 8+1): 4-launch pipeline (512T select_group + fused rot_in gateup_m16 + epilogue + down_m16).
++// Single-stream multi-row verify EXL3 MoE kernels (M = 2..16, fallback 17..128), 0-ULP bit-exact to M = 1:
++//   - M = 2..8:  256T (WN=2, WK=4, NT=4), dynamic LDS (4..16 KiB), 1x EXL3 weight stream for all 1..8 members.
++//   - M = 9..16: 512T (WN=4, WK=4, NT=2), dynamic LDS (<=16 KiB), 1x EXL3 weight stream for all 1..16 members.
+ 
+ #include "decode.hpp"
+ #include "dense.hpp"
+ #include "experts.hpp"
++#include "experts_verify_tiles.hpp"
+ 
+ namespace tf_exl3 {
+ 
+@@ -54,216 +55,135 @@ struct Exl3FusedDownVerifyArgs {
+     float limit;
+ };
+ 
+-// One wave's WK=8 8-tile EXL3 dot2 pass over up to 4 active members reading rotated fp16 activations from LDS sh_x32.
+-template <int K2>
+-__device__ __forceinline__ void lds_wk8_m4_tiles(const uint32_t* T, int K, int N, int strips, int nb, int kt0,
+-                                                 int kt_lds_start, int per_wave, const uint32_t* sh_x32, int stride_u32,
+-                                                 int nmem, int lane, float (&acc0)[8][4], float (&acc1)[8][4]) {
+-    constexpr int TW = 4 * K2;
+-    const long long stride_k = strips ? (8LL * TW) : ((long long)(N >> 4) * TW);
+-    const long long stride_nb = strips ? ((long long)(K >> 4) * 8LL * TW) : (8LL * TW);
+-    const uint32_t* strip = T + (long long)nb * stride_nb + (long long)kt0 * stride_k;
+-    const int t4 = lane & 3;
++// Reduce WK=4 accumulators across up to RM members through dynamic LDS red[4][red_rows][128] and store z_gu.
++template <int NT, int RM, int MAX_RED, int NWAVES>
++__device__ __forceinline__ void gateup_verify_epi(const Exl3FusedGateUpVerifyArgs& a, int mat, int split, int col,
++                                                  int t0, int wk, int wave, int lane, int my_p, int sub, int red_rows,
++                                                  float* red, const float (&acc0)[NT][RM],
++                                                  const float (&acc1)[NT][RM]) {
++    lds_barrier();
++    const int c0 = lane >> 2;
++    const bool wlane = (lane & 3) == 0;
+ #pragma unroll
+-    for (int t = 0; t < 8; ++t)
++    for (int r0 = 0; r0 < RM; r0 += MAX_RED) {
++        if (r0 >= sub) break;
++        if (wlane) {
++            constexpr int span = (RM < MAX_RED) ? RM : MAX_RED;
+ #pragma unroll
+-        for (int m = 0; m < 4; ++m) {
+-            acc0[t][m] = 0.f;
+-            acc1[t][m] = 0.f;
++            for (int t = 0; t < NT; ++t)
++#pragma unroll
++                for (int m = 0; m < span; ++m) {
++                    if (r0 + m < sub) {
++                        const int base = (wk * red_rows + m) * 128 + (t0 + t) * 16 + c0;
++                        red[base] = acc0[t][r0 + m];
++                        red[base + 8] = acc1[t][r0 + m];
++                    }
++                }
+         }
+-    if (per_wave <= 0) return;
+-
+-    RawTile<K2> pf[8];
+-#pragma unroll
+-    for (int t = 0; t < 8; ++t) pf[t].fetch(strip + t * TW, lane);
+-
+-    for (int j = 0; j < per_wave; ++j) {
+-        const int lr = lane >> 3;
+-        const uint32_t xv =
+-            (lr < nmem) ? sh_x32[lr * stride_u32 + ((kt0 - kt_lds_start) + j) * 8 + (lane & 7)] : 0u;
+-        uint32_t xlo[4], xhi[4];
+-#pragma unroll
+-        for (int m = 0; m < 4; ++m) {
+-            xlo[m] = __shfl(xv, m * 8 + t4, 32);
+-            xhi[m] = __shfl(xv, m * 8 + t4 + 4, 32);
++        lds_barrier();
++        const int batch = (sub - r0 < MAX_RED) ? (sub - r0) : MAX_RED;
++        for (int m = wave; m < batch; m += NWAVES) {
++            const float4 u0 = *reinterpret_cast<const float4*>(red + m * 128 + 4 * lane);
++            const float4 u1 = *reinterpret_cast<const float4*>(red + (red_rows + m) * 128 + 4 * lane);
++            const float4 u2 = *reinterpret_cast<const float4*>(red + (2 * red_rows + m) * 128 + 4 * lane);
++            const float4 u3 = *reinterpret_cast<const float4*>(red + (3 * red_rows + m) * 128 + 4 * lane);
++            const int pm = __shfl(my_p, r0 + m, 32);
++            const long long dst = ((long long)(mat * a.SK + split) * a.P + pm) * a.N + col;
++            *reinterpret_cast<float4*>(a.z_gu + dst) =
++                make_float4((u0.x + u1.x) + (u2.x + u3.x), (u0.y + u1.y) + (u2.y + u3.y),
++                            (u0.z + u1.z) + (u2.z + u3.z), (u0.w + u1.w) + (u2.w + u3.w));
+         }
+-        RawTile<K2> cur[8];
+-#pragma unroll
+-        for (int t = 0; t < 8; ++t) cur[t] = pf[t];
+-        if (j + 1 < per_wave) {
+-            const uint32_t* np = strip + (long long)(j + 1) * stride_k;
+-#pragma unroll
+-            for (int t = 0; t < 8; ++t) pf[t].fetch(np + t * TW, lane);
+-        }
+-#pragma unroll
+-        for (int t = 0; t < 8; ++t) {
+-            uint32_t p[4];
+-            cur[t].decode(lane, p);
+-#pragma unroll
+-            for (int m = 0; m < 4; ++m) {
+-                acc0[t][m] = dot2(p[0], xlo[m], acc0[t][m]);
+-                acc0[t][m] = dot2(p[1], xhi[m], acc0[t][m]);
+-                acc1[t][m] = dot2(p[2], xlo[m], acc1[t][m]);
+-                acc1[t][m] = dot2(p[3], xhi[m], acc1[t][m]);
+-            }
+-        }
+-    }
+-#pragma unroll
+-    for (int t = 0; t < 8; ++t)
+-#pragma unroll
+-        for (int m = 0; m < 4; ++m) k_reduce4(acc0[t][m], acc1[t][m]);
+-}
+-
+-__device__ __forceinline__ bool lds_wk8_m4_dispatch(int k2, const uint32_t* T, int K, int N, int strips, int nb,
+-                                                    int kt0, int kt_lds_start, int per_wave, const uint32_t* sh_x32,
+-                                                    int stride_u32, int nmem, int lane, float (&acc0)[8][4],
+-                                                    float (&acc1)[8][4]) {
+-    switch (k2) {
+-        case 4:
+-            lds_wk8_m4_tiles<4>(T, K, N, strips, nb, kt0, kt_lds_start, per_wave, sh_x32, stride_u32, nmem, lane, acc0,
+-                                acc1);
+-            return true;
+-        case 6:
+-            lds_wk8_m4_tiles<6>(T, K, N, strips, nb, kt0, kt_lds_start, per_wave, sh_x32, stride_u32, nmem, lane, acc0,
+-                                acc1);
+-            return true;
+-        case 8:
+-            lds_wk8_m4_tiles<8>(T, K, N, strips, nb, kt0, kt_lds_start, per_wave, sh_x32, stride_u32, nmem, lane, acc0,
+-                                acc1);
+-            return true;
+-        case 10:
+-            lds_wk8_m4_tiles<10>(T, K, N, strips, nb, kt0, kt_lds_start, per_wave, sh_x32, stride_u32, nmem, lane, acc0,
+-                                 acc1);
+-            return true;
+-        case 12:
+-            lds_wk8_m4_tiles<12>(T, K, N, strips, nb, kt0, kt_lds_start, per_wave, sh_x32, stride_u32, nmem, lane, acc0,
+-                                 acc1);
+-            return true;
+-        case 16:
+-            lds_wk8_m4_tiles<16>(T, K, N, strips, nb, kt0, kt_lds_start, per_wave, sh_x32, stride_u32, nmem, lane, acc0,
+-                                 acc1);
+-            return true;
+-        default:
+-            return false;
++        if (r0 + MAX_RED < sub) lds_barrier();
+     }
+ }
+ 
+-// Fused rot_in(LDS) + gate/up EXL3 for M = 2..4 (K/SK <= 2048, 16 KiB unioned LDS, 128T WK=4, shared-first).
+-__device__ __forceinline__ void moe_gateup_fused_m4_group(const Exl3FusedGateUpVerifyArgs& a, int m0) {
+-    const int uc = a.ucount[0];
+-    if (static_cast<int>(blockIdx.y) >= uc) return;
+-    const int nb = blockIdx.x, u = (uc - 1) - static_cast<int>(blockIdx.y);
+-    const int zz = blockIdx.z, split = zz % a.SK, mat = zz / a.SK;
+-    const int e = a.uids[u];
+-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+-
+-    int p_all[4];
+-    int nmem = 0;
++// Reduce WK=4 accumulators through red[4][red_rows][128], apply fwht128 + svh_d * wts, and store y_out.
++template <int NT, int RM, int MAX_RED, int NWAVES>
++__device__ __forceinline__ void down_verify_epi(const Exl3FusedDownVerifyArgs& a, int e, int col, int t0, int wk,
++                                                int wave, int lane, int my_p, int sub, int red_rows, float* red,
++                                                const float (&acc0)[NT][RM], const float (&acc1)[NT][RM]) {
++    lds_barrier();
++    const int c0 = lane >> 2;
++    const bool wlane = (lane & 3) == 0;
++    const __half* svh = a.svh_d + (long long)e * a.D + col;
+ #pragma unroll
+-    for (int m = 0; m < 4; ++m) {
+-        const int v = (m0 + m < a.maxm) ? a.members[u * a.maxm + m0 + m] : -1;
+-        p_all[m] = v;
+-        if (v >= 0) nmem = m + 1;
++    for (int r0 = 0; r0 < RM; r0 += MAX_RED) {
++        if (r0 >= sub) break;
++        if (wlane) {
++            constexpr int span = (RM < MAX_RED) ? RM : MAX_RED;
++#pragma unroll
++            for (int t = 0; t < NT; ++t)
++#pragma unroll
++                for (int m = 0; m < span; ++m) {
++                    if (r0 + m < sub) {
++                        const int base = (wk * red_rows + m) * 128 + (t0 + t) * 16 + c0;
++                        red[base] = acc0[t][r0 + m];
++                        red[base + 8] = acc1[t][r0 + m];
++                    }
++                }
++        }
++        lds_barrier();
++        const int batch = (sub - r0 < MAX_RED) ? (sub - r0) : MAX_RED;
++        float sv[4];
++        if (wave < batch) load4_h(svh, 0, sv);
++        for (int m = wave; m < batch; m += NWAVES) {
++            const float4 u0 = *reinterpret_cast<const float4*>(red + m * 128 + 4 * lane);
++            const float4 u1 = *reinterpret_cast<const float4*>(red + (red_rows + m) * 128 + 4 * lane);
++            const float4 u2 = *reinterpret_cast<const float4*>(red + (2 * red_rows + m) * 128 + 4 * lane);
++            const float4 u3 = *reinterpret_cast<const float4*>(red + (3 * red_rows + m) * 128 + 4 * lane);
++            float v[4] = {(u0.x + u1.x) + (u2.x + u3.x), (u0.y + u1.y) + (u2.y + u3.y),
++                          (u0.z + u1.z) + (u2.z + u3.z), (u0.w + u1.w) + (u2.w + u3.w)};
++            fwht128(v, lane);
++            const int pm = __shfl(my_p, r0 + m, 32);
++            const float wt = a.wts ? a.wts[pm] : 1.f;
++            const long long out_off = (long long)pm * a.D + col;
++            *reinterpret_cast<float4*>(a.y_out + out_off) =
++                make_float4((v[0] * kHadScale * sv[0]) * wt, (v[1] * kHadScale * sv[1]) * wt,
++                            (v[2] * kHadScale * sv[2]) * wt, (v[3] * kHadScale * sv[3]) * wt);
++        }
++        if (r0 + MAX_RED < sub) lds_barrier();
+     }
+-    if (nmem == 0) return;
++}
+ 
+-    const int k_slice = a.K / a.SK;
+-    const int k_start = split * k_slice;
+-    const int n_blks = k_slice >> 7;
+-    const __half* suh_base = (mat ? a.suh_u : a.suh_g) + (long long)e * a.K + k_start;
+-
+-    __shared__ union {
+-        __attribute__((aligned(16))) __half sh_xh[4 * 2048];
+-        __attribute__((aligned(16))) float red[4][4][128];
+-    } sm;
+-
+-    for (int idx = wave; idx < nmem * n_blks; idx += 4) {
++// Vectorized rot_in staging of sub members into LDS sh_xh across NWAVES waves in parallel.
++template <int NWAVES>
++__device__ __forceinline__ void stage_gateup_x(const Exl3FusedGateUpVerifyArgs& a, const __half* suh_base, int k_slice,
++                                               int k_start, int n_blks, int my_p, int sub, int wave, int lane,
++                                               __half* sh_xh) {
++    for (int idx = wave; idx < sub * n_blks; idx += NWAVES) {
+         const int m = idx / n_blks;
+         const int blk = idx % n_blks;
+-        const int row = p_all[m] / a.slots;
++        const int row = __shfl(my_p, m, 32) / a.slots;
+         const int off = blk * 128 + 4 * lane;
+         const long long at = (long long)row * a.K + k_start + off;
+-        float v[4];
++        float vx[4], vs[4], v[4];
++        load4_x(a.x, a.x_kind, at, vx);
++        load4_h(suh_base, off, vs);
+ #pragma unroll
+-        for (int j = 0; j < 4; ++j) v[j] = load(a.x, a.x_kind, at + j) * __half2float(suh_base[off + j]);
++        for (int j = 0; j < 4; ++j) v[j] = vx[j] * vs[j];
+         fwht128(v, lane);
++        float out[4];
+ #pragma unroll
+-        for (int j = 0; j < 4; ++j) sm.sh_xh[m * k_slice + off + j] = __float2half_rn(opaque(v[j] * kHadScale));
+-    }
+-    __syncthreads();
+-
+-    const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? a.tp_u[e] : a.tp_g[e]);
+-    const int k2 = mat ? a.k2_u[e] : a.k2_g[e];
+-    int kt0, per_wave;
+-    split_wave_k(a.K >> 4, a.SK, split, 4, wave, kt0, per_wave);
+-
+-    float acc0[8][4], acc1[8][4];
+-    if (!lds_wk8_m4_dispatch(k2, T, a.K, a.N, a.strips, nb, kt0, k_start >> 4, per_wave,
+-                             reinterpret_cast<const uint32_t*>(sm.sh_xh), k_slice >> 1, nmem, lane, acc0, acc1))
+-        return;
+-    __syncthreads();
+-
+-    if ((lane & 3) == 0) {
+-        const int c0 = lane >> 2;
+-#pragma unroll
+-        for (int t = 0; t < 8; ++t)
+-#pragma unroll
+-            for (int m = 0; m < 4; ++m) {
+-                if (m < nmem) {
+-                    sm.red[wave][m][t * 16 + c0] = acc0[t][m];
+-                    sm.red[wave][m][t * 16 + c0 + 8] = acc1[t][m];
+-                }
+-            }
+-    }
+-    __syncthreads();
+-
+-    const int col = nb * 128 + 4 * lane;
+-    for (int m = wave; m < nmem; m += 4) {
+-        const float4 u0 = *reinterpret_cast<const float4*>(&sm.red[0][m][4 * lane]);
+-        const float4 u1 = *reinterpret_cast<const float4*>(&sm.red[1][m][4 * lane]);
+-        const float4 u2 = *reinterpret_cast<const float4*>(&sm.red[2][m][4 * lane]);
+-        const float4 u3 = *reinterpret_cast<const float4*>(&sm.red[3][m][4 * lane]);
+-        const long long dst = ((long long)(mat * a.SK + split) * a.P + p_all[m]) * a.N + col;
+-        *reinterpret_cast<float4*>(a.z_gu + dst) =
+-            make_float4((u0.x + u1.x) + (u2.x + u3.x), (u0.y + u1.y) + (u2.y + u3.y),
+-                        (u0.z + u1.z) + (u2.z + u3.z), (u0.w + u1.w) + (u2.w + u3.w));
++        for (int j = 0; j < 4; ++j) out[j] = v[j] * kHadScale;
++        store4_h(sh_xh, (long long)m * k_slice + off, out);
+     }
+ }
+ 
+-// Fused SK-sum + SwiGLU + rot_d(LDS) + down EXL3 + fwht128 + svh_d * wts for M = 2..4 (I <= 1024, 8 KiB LDS, 128T WK=4).
+-__device__ __forceinline__ void moe_down_fused_m4_group(const Exl3FusedDownVerifyArgs& a, int m0) {
+-    const int uc = a.ucount[0];
+-    if (static_cast<int>(blockIdx.y) >= uc) return;
+-    const int nb = blockIdx.x, u = (uc - 1) - static_cast<int>(blockIdx.y);
+-    const int e = a.uids[u];
+-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+-
+-    int p_all[4];
+-    int nmem = 0;
+-#pragma unroll
+-    for (int m = 0; m < 4; ++m) {
+-        const int v = (m0 + m < a.maxm) ? a.members[u * a.maxm + m0 + m] : -1;
+-        p_all[m] = v;
+-        if (v >= 0) nmem = m + 1;
+-    }
+-    if (nmem == 0) return;
+-
+-    __shared__ union {
+-        __attribute__((aligned(16))) __half sh_xd[4 * 1024];
+-        __attribute__((aligned(16))) float red[4][4][128];
+-    } sm;
+-
+-    const int n_blks = a.I >> 7;
+-    for (int idx = wave; idx < nmem * n_blks; idx += 4) {
++// Vectorized SK-sum + SwiGLU + rot_d staging of sub members into LDS sh_xd across NWAVES waves in parallel.
++template <int NWAVES>
++__device__ __forceinline__ void stage_down_x(const Exl3FusedDownVerifyArgs& a, int e, int n_blks, int my_p, int sub,
++                                             int wave, int lane, __half* sh_xd) {
++    for (int idx = wave; idx < sub * n_blks; idx += NWAVES) {
+         const int m = idx / n_blks;
+         const int blk = idx % n_blks;
+-        const int p = p_all[m];
++        const int p = __shfl(my_p, m, 32);
+         const int n = blk * 128 + 4 * lane;
+         float gv[4] = {0.f, 0.f, 0.f, 0.f};
+         float uv[4] = {0.f, 0.f, 0.f, 0.f};
+         for (int s = 0; s < a.SK_gu; ++s) {
+-            const float4 g4 = *reinterpret_cast<const float4*>(a.z_gu + ((long long)s * a.P + p) * a.I + n);
+-            const float4 u4 = *reinterpret_cast<const float4*>(a.z_gu + ((long long)(a.SK_gu + s) * a.P + p) * a.I + n);
++            const float4 g4 = *gl(reinterpret_cast<const float4*>(a.z_gu + ((long long)s * a.P + p) * a.I + n));
++            const float4 u4 =
++                *gl(reinterpret_cast<const float4*>(a.z_gu + ((long long)(a.SK_gu + s) * a.P + p) * a.I + n));
+             gv[0] += g4.x;
+             gv[1] += g4.y;
+             gv[2] += g4.z;
+@@ -276,199 +196,264 @@ __device__ __forceinline__ void moe_down_fused_m4_group(const Exl3FusedDownVerif
+         fwht128(gv, lane);
+         fwht128(uv, lane);
+         const long long eo = (long long)e * a.I + n;
+-        float v[4];
++        float sg[4], su[4], sd[4], v[4];
++        load4_h(a.svh_g, eo, sg);
++        load4_h(a.svh_u, eo, su);
++        load4_h(a.suh_d, eo, sd);
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+-            float g = gv[j] * kHadScale * __half2float(a.svh_g[eo + j]);
+-            float uu = uv[j] * kHadScale * __half2float(a.svh_u[eo + j]);
++            float g = gv[j] * kHadScale * sg[j];
++            float uu = uv[j] * kHadScale * su[j];
+             if (a.limit > 0.f) {
+                 g = (g < a.limit || g != g) ? g : a.limit;
+                 if (uu == uu) uu = fminf(fmaxf(uu, -a.limit), a.limit);
+             }
+             const float act = __half2float(__float2half_rn((g / (1.f + expf(-g))) * uu));
+-            v[j] = act * __half2float(a.suh_d[eo + j]);
++            v[j] = act * sd[j];
+         }
+         fwht128(v, lane);
++        float out[4];
+ #pragma unroll
+-        for (int j = 0; j < 4; ++j) sm.sh_xd[m * a.I + n + j] = __float2half_rn(opaque(v[j] * kHadScale));
+-    }
+-    __syncthreads();
+-
+-    const uint32_t* T = reinterpret_cast<const uint32_t*>(a.tp_d[e]);
+-    const int k2 = a.k2_d[e];
+-    int kt0, per_wave;
+-    split_wave_k(a.I >> 4, 1, 0, 4, wave, kt0, per_wave);
+-
+-    float acc0[8][4], acc1[8][4];
+-    if (!lds_wk8_m4_dispatch(k2, T, a.I, a.D, a.strips, nb, kt0, 0, per_wave,
+-                             reinterpret_cast<const uint32_t*>(sm.sh_xd), a.I >> 1, nmem, lane, acc0, acc1))
+-        return;
+-    __syncthreads();
+-
+-    if ((lane & 3) == 0) {
+-        const int c0 = lane >> 2;
+-#pragma unroll
+-        for (int t = 0; t < 8; ++t)
+-#pragma unroll
+-            for (int m = 0; m < 4; ++m) {
+-                if (m < nmem) {
+-                    sm.red[wave][m][t * 16 + c0] = acc0[t][m];
+-                    sm.red[wave][m][t * 16 + c0 + 8] = acc1[t][m];
+-                }
+-            }
+-    }
+-    __syncthreads();
+-
+-    const int col = nb * 128 + 4 * lane;
+-    const __half* svh = a.svh_d + (long long)e * a.D + col;
+-    for (int m = wave; m < nmem; m += 4) {
+-        const float4 u0 = *reinterpret_cast<const float4*>(&sm.red[0][m][4 * lane]);
+-        const float4 u1 = *reinterpret_cast<const float4*>(&sm.red[1][m][4 * lane]);
+-        const float4 u2 = *reinterpret_cast<const float4*>(&sm.red[2][m][4 * lane]);
+-        const float4 u3 = *reinterpret_cast<const float4*>(&sm.red[3][m][4 * lane]);
+-        float v[4] = {(u0.x + u1.x) + (u2.x + u3.x), (u0.y + u1.y) + (u2.y + u3.y),
+-                      (u0.z + u1.z) + (u2.z + u3.z), (u0.w + u1.w) + (u2.w + u3.w)};
+-        fwht128(v, lane);
+-        const float wt = a.wts ? a.wts[p_all[m]] : 1.f;
+-        const long long out_off = (long long)p_all[m] * a.D + col;
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) a.y_out[out_off + j] = (v[j] * kHadScale * __half2float(svh[j])) * wt;
++        for (int j = 0; j < 4; ++j) out[j] = v[j] * kHadScale;
++        store4_h(sh_xd, (long long)m * a.I + n, out);
+     }
+ }
+ 
+-// M = 2..8: each expert's members run in groups of four, every row with the M = 2..4 kernel's own K order.
+-__device__ __forceinline__ void moe_gateup_fused_m4_body(const Exl3FusedGateUpVerifyArgs a) {
+-    for (int m0 = 0; m0 < a.maxm; m0 += 4) {
+-        if (m0) __syncthreads();
+-        moe_gateup_fused_m4_group(a, m0);
+-    }
+-}
++// Per-width gate/up pass loop: keeps each K2 width isolated outside the m0 loop so constants never co-live.
++template <int MODE, int WN, int MAX_GRP, int MAX_RED>
++__device__ __forceinline__ void gateup_verify_kloop(const Exl3FusedGateUpVerifyArgs& a, const uint32_t* T, int k2,
++                                                    const __half* suh_base, int u, int nb, int mat, int split,
++                                                    int k_slice, int k_start, int n_blks, int t0, int wk, int wave,
++                                                    int lane, int kt0, int per_wave, int col, int grp, int red_rows,
++                                                    __half* sh_xh, uint32_t* sh_x32, float* red) {
++    constexpr int NT = 8 / WN;
++    constexpr int NWAVES = WN * 4;
++    const int k_u32 = k_slice >> 1;
++    const int kt_lds = k_start >> 4;
+ 
+-__device__ __forceinline__ void moe_down_fused_m4_body(const Exl3FusedDownVerifyArgs a) {
+-    for (int m0 = 0; m0 < a.maxm; m0 += 4) {
+-        if (m0) __syncthreads();
+-        moe_down_fused_m4_group(a, m0);
+-    }
+-}
+-
+-template <int K2>
+-__device__ __forceinline__ void moe_gateup_fused_m16_pass(const Exl3FusedGateUpVerifyArgs& a, const uint32_t* T,
+-                                                          const __half* suh_base, int u, int nb, int mat, int split,
+-                                                          int k_slice, int k_start, int n_blks, int kt0, int per_wave,
+-                                                          int col, __half* sh_xh, float* red) {
+-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+-#pragma unroll 1
+-    for (int m0 = 0; m0 < a.maxm; m0 += 4) {
+-        int p_sub[4];
+-        int sub = 0;
+-#pragma unroll
+-        for (int i = 0; i < 4; ++i) {
+-            const int idx = m0 + i;
+-            const int v = (idx < a.maxm) ? a.members[u * a.maxm + idx] : -1;
+-            p_sub[i] = v;
+-            if (v >= 0) sub = i + 1;
+-        }
++    for (int m0 = 0; m0 < a.maxm; m0 += grp) {
++        if (m0) lds_barrier();
++        const int my_p = (lane < grp && m0 + lane < a.maxm) ? a.members[(long long)u * a.maxm + m0 + lane] : -1;
++        const int sub = __builtin_amdgcn_readfirstlane(__popcll(__ballot(my_p >= 0)));
+         if (sub == 0) break;
+ 
+-        for (int idx = wave; idx < sub * n_blks; idx += 4) {
+-            const int m = idx / n_blks;
+-            const int blk = idx % n_blks;
+-            const int row = p_sub[m] / a.slots;
+-            const int off = blk * 128 + 4 * lane;
+-            const long long at = (long long)row * a.K + k_start + off;
+-            float v[4];
+-#pragma unroll
+-            for (int j = 0; j < 4; ++j) v[j] = load(a.x, a.x_kind, at + j) * __half2float(suh_base[off + j]);
+-            fwht128(v, lane);
+-#pragma unroll
+-            for (int j = 0; j < 4; ++j) sh_xh[m * k_slice + off + j] = __float2half_rn(opaque(v[j] * kHadScale));
+-        }
+-        __syncthreads();
++        stage_gateup_x<NWAVES>(a, suh_base, k_slice, k_start, n_blks, my_p, sub, wave, lane, sh_xh);
+ 
+-        float acc0[8][4], acc1[8][4];
+-        lds_wk8_m4_tiles<K2>(T, a.K, a.N, a.strips, nb, kt0, k_start >> 4, per_wave,
+-                             reinterpret_cast<const uint32_t*>(sh_xh), k_slice >> 1, sub, lane, acc0, acc1);
+-        __syncthreads();
+-
+-        if ((lane & 3) == 0) {
+-            const int c0 = lane >> 2;
+-#pragma unroll
+-            for (int t = 0; t < 8; ++t)
+-#pragma unroll
+-                for (int m = 0; m < 4; ++m) {
+-                    if (m < sub) {
+-                        const int base = (wave * 4 + m) * 128 + t * 16 + c0;
+-                        red[base] = acc0[t][m];
+-                        red[base + 8] = acc1[t][m];
+-                    }
+-                }
++        if constexpr (MODE == 8) {
++            VerifyRing8<NT> ring;
++            ring.start(T, a.K, a.N, a.strips, nb, t0, kt0, per_wave, lane);
++            lds_barrier();
++            auto run_rm = [&](auto rm_tag) {
++                constexpr int RM = decltype(rm_tag)::value;
++                float acc0[NT][RM], acc1[NT][RM];
++                ring.template finish<RM>(kt0, kt_lds, per_wave, sh_x32, k_u32, sub, lane, acc0, acc1);
++                gateup_verify_epi<NT, RM, MAX_RED, NWAVES>(a, mat, split, col, t0, wk, wave, lane, my_p, sub, red_rows,
++                                                           red, acc0, acc1);
++            };
++            if (sub == 1) run_rm(std::integral_constant<int, 1>{});
++            else if (MAX_GRP == 8 && sub == 2) run_rm(std::integral_constant<int, 2>{});
++            else if (sub <= 4) run_rm(std::integral_constant<int, 4>{});
++            else if (sub <= 8) run_rm(std::integral_constant<int, 8>{});
++            else if constexpr (MAX_GRP == 16) run_rm(std::integral_constant<int, 16>{});
++        } else if constexpr (MODE == 12) {
++            VerifyRing12<NT> ring(lane);
++            ring.start(T, a.K, a.N, a.strips, nb, t0, kt0, per_wave);
++            lds_barrier();
++            auto run_rm = [&](auto rm_tag) {
++                constexpr int RM = decltype(rm_tag)::value;
++                float acc0[NT][RM], acc1[NT][RM];
++                ring.template finish<RM>(kt0, kt_lds, per_wave, sh_x32, k_u32, sub, lane, acc0, acc1);
++                gateup_verify_epi<NT, RM, MAX_RED, NWAVES>(a, mat, split, col, t0, wk, wave, lane, my_p, sub, red_rows,
++                                                           red, acc0, acc1);
++            };
++            if (sub == 1) run_rm(std::integral_constant<int, 1>{});
++            else if (MAX_GRP == 8 && sub == 2) run_rm(std::integral_constant<int, 2>{});
++            else if (sub <= 4) run_rm(std::integral_constant<int, 4>{});
++            else if (sub <= 8) run_rm(std::integral_constant<int, 8>{});
++            else if constexpr (MAX_GRP == 16) run_rm(std::integral_constant<int, 16>{});
++        } else {
++            lds_barrier();
++            auto run_rm = [&](auto rm_tag) {
++                constexpr int RM = decltype(rm_tag)::value;
++                float acc0[NT][RM], acc1[NT][RM];
++                if (!verify_roll_dispatch<NT, RM>(k2, T, a.K, a.N, a.strips, nb, t0, kt0, kt_lds, per_wave, sh_x32,
++                                                  k_u32, sub, lane, acc0, acc1))
++                    return;
++                gateup_verify_epi<NT, RM, MAX_RED, NWAVES>(a, mat, split, col, t0, wk, wave, lane, my_p, sub, red_rows,
++                                                           red, acc0, acc1);
++            };
++            if (sub <= 4) run_rm(std::integral_constant<int, 4>{});
++            else if (sub <= 8) run_rm(std::integral_constant<int, 8>{});
++            else if constexpr (MAX_GRP == 16) run_rm(std::integral_constant<int, 16>{});
+         }
+-        __syncthreads();
+-        for (int m = wave; m < sub; m += 4) {
+-            const float4 u0 = *reinterpret_cast<const float4*>(red + m * 128 + 4 * lane);
+-            const float4 u1 = *reinterpret_cast<const float4*>(red + (4 + m) * 128 + 4 * lane);
+-            const float4 u2 = *reinterpret_cast<const float4*>(red + (8 + m) * 128 + 4 * lane);
+-            const float4 u3 = *reinterpret_cast<const float4*>(red + (12 + m) * 128 + 4 * lane);
+-            const long long dst = ((long long)(mat * a.SK + split) * a.P + p_sub[m]) * a.N + col;
+-            *reinterpret_cast<float4*>(a.z_gu + dst) =
+-                make_float4((u0.x + u1.x) + (u2.x + u3.x), (u0.y + u1.y) + (u2.y + u3.y),
+-                            (u0.z + u1.z) + (u2.z + u3.z), (u0.w + u1.w) + (u2.w + u3.w));
+-        }
+-        __syncthreads();
+     }
+ }
+ 
+-// Fused rot_in(LDS) + gate/up EXL3 for M = 5..16 (K/SK <= 1024, 8 KiB unioned LDS, exact WK=4 dot2 matching M=1..4).
+-__device__ __forceinline__ void moe_gateup_fused_m16_body(const Exl3FusedGateUpVerifyArgs a) {
++// Per-width down pass loop: keeps each K2 width isolated outside the m0 loop so constants never co-live.
++template <int MODE, int WN, int MAX_GRP, int MAX_RED>
++__device__ __forceinline__ void down_verify_kloop(const Exl3FusedDownVerifyArgs& a, const uint32_t* T, int k2, int u,
++                                                  int e, int nb, int n_blks, int t0, int wk, int wave, int lane,
++                                                  int kt0, int per_wave, int col, int grp, int red_rows, __half* sh_xd,
++                                                  uint32_t* sh_x32, float* red) {
++    constexpr int NT = 8 / WN;
++    constexpr int NWAVES = WN * 4;
++    const int i_u32 = a.I >> 1;
++
++    for (int m0 = 0; m0 < a.maxm; m0 += grp) {
++        if (m0) lds_barrier();
++        const int my_p = (lane < grp && m0 + lane < a.maxm) ? a.members[(long long)u * a.maxm + m0 + lane] : -1;
++        const int sub = __builtin_amdgcn_readfirstlane(__popcll(__ballot(my_p >= 0)));
++        if (sub == 0) break;
++
++        stage_down_x<NWAVES>(a, e, n_blks, my_p, sub, wave, lane, sh_xd);
++
++        if constexpr (MODE == 8) {
++            VerifyRing8<NT> ring;
++            ring.start(T, a.I, a.D, a.strips, nb, t0, kt0, per_wave, lane);
++            lds_barrier();
++            auto run_rm = [&](auto rm_tag) {
++                constexpr int RM = decltype(rm_tag)::value;
++                float acc0[NT][RM], acc1[NT][RM];
++                ring.template finish<RM>(kt0, 0, per_wave, sh_x32, i_u32, sub, lane, acc0, acc1);
++                down_verify_epi<NT, RM, MAX_RED, NWAVES>(a, e, col, t0, wk, wave, lane, my_p, sub, red_rows, red, acc0,
++                                                         acc1);
++            };
++            if (sub == 1) run_rm(std::integral_constant<int, 1>{});
++            else if (MAX_GRP == 8 && sub == 2) run_rm(std::integral_constant<int, 2>{});
++            else if (sub <= 4) run_rm(std::integral_constant<int, 4>{});
++            else if (sub <= 8) run_rm(std::integral_constant<int, 8>{});
++            else if constexpr (MAX_GRP == 16) run_rm(std::integral_constant<int, 16>{});
++        } else if constexpr (MODE == 12) {
++            VerifyRing12<NT> ring(lane);
++            ring.start(T, a.I, a.D, a.strips, nb, t0, kt0, per_wave);
++            lds_barrier();
++            auto run_rm = [&](auto rm_tag) {
++                constexpr int RM = decltype(rm_tag)::value;
++                float acc0[NT][RM], acc1[NT][RM];
++                ring.template finish<RM>(kt0, 0, per_wave, sh_x32, i_u32, sub, lane, acc0, acc1);
++                down_verify_epi<NT, RM, MAX_RED, NWAVES>(a, e, col, t0, wk, wave, lane, my_p, sub, red_rows, red, acc0,
++                                                         acc1);
++            };
++            if (sub == 1) run_rm(std::integral_constant<int, 1>{});
++            else if (MAX_GRP == 8 && sub == 2) run_rm(std::integral_constant<int, 2>{});
++            else if (sub <= 4) run_rm(std::integral_constant<int, 4>{});
++            else if (sub <= 8) run_rm(std::integral_constant<int, 8>{});
++            else if constexpr (MAX_GRP == 16) run_rm(std::integral_constant<int, 16>{});
++        } else {
++            lds_barrier();
++            auto run_rm = [&](auto rm_tag) {
++                constexpr int RM = decltype(rm_tag)::value;
++                float acc0[NT][RM], acc1[NT][RM];
++                if (!verify_roll_dispatch<NT, RM>(k2, T, a.I, a.D, a.strips, nb, t0, kt0, 0, per_wave, sh_x32, i_u32,
++                                                  sub, lane, acc0, acc1))
++                    return;
++                down_verify_epi<NT, RM, MAX_RED, NWAVES>(a, e, col, t0, wk, wave, lane, my_p, sub, red_rows, red, acc0,
++                                                         acc1);
++            };
++            if (sub <= 4) run_rm(std::integral_constant<int, 4>{});
++            else if (sub <= 8) run_rm(std::integral_constant<int, 8>{});
++            else if constexpr (MAX_GRP == 16) run_rm(std::integral_constant<int, 16>{});
++        }
++    }
++}
++
++template <int WN, int MAX_GRP, int MAX_RED>
++__device__ __forceinline__ void moe_gateup_verify_body(const Exl3FusedGateUpVerifyArgs& a) {
+     const int uc = a.ucount[0];
+     if (static_cast<int>(blockIdx.y) >= uc) return;
+-    const int nb = blockIdx.x, u = (uc - 1) - static_cast<int>(blockIdx.y);
++    const int nb = blockIdx.x, u = __builtin_amdgcn_readfirstlane((uc - 1) - static_cast<int>(blockIdx.y));
+     const int zz = blockIdx.z, split = zz % a.SK, mat = zz / a.SK;
+-    const int e = a.uids[u];
+-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int e = __builtin_amdgcn_readfirstlane(a.uids[u]);
++    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31;
++    const int wn = wave >> 2, wk = wave & 3;
++    const int t0 = wn * (8 / WN);
+ 
+     const int k_slice = a.K / a.SK;
+     const int k_start = split * k_slice;
+     const int n_blks = k_slice >> 7;
+     const __half* suh_base = (mat ? a.suh_u : a.suh_g) + (long long)e * a.K + k_start;
+     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? a.tp_u[e] : a.tp_g[e]);
+-    const int k2 = mat ? a.k2_u[e] : a.k2_g[e];
++    const int k2 = __builtin_amdgcn_readfirstlane(mat ? a.k2_u[e] : a.k2_g[e]);
+     int kt0, per_wave;
+-    split_wave_k(a.K >> 4, a.SK, split, 4, wave, kt0, per_wave);
++    split_wave_k(a.K >> 4, a.SK, split, 4, wk, kt0, per_wave);
+     const int col = nb * 128 + 4 * lane;
+ 
+-    __shared__ union {
+-        __attribute__((aligned(16))) __half sh_xh[4 * 1024];
+-        __attribute__((aligned(16))) float red[4 * 4 * 128];
+-    } sm;
+-    switch (k2) {
+-        case 4:
+-            moe_gateup_fused_m16_pass<4>(a, T, suh_base, u, nb, mat, split, k_slice, k_start, n_blks, kt0, per_wave,
+-                                         col, sm.sh_xh, sm.red);
+-            break;
+-        case 6:
+-            moe_gateup_fused_m16_pass<6>(a, T, suh_base, u, nb, mat, split, k_slice, k_start, n_blks, kt0, per_wave,
+-                                         col, sm.sh_xh, sm.red);
+-            break;
+-        case 8:
+-            moe_gateup_fused_m16_pass<8>(a, T, suh_base, u, nb, mat, split, k_slice, k_start, n_blks, kt0, per_wave,
+-                                         col, sm.sh_xh, sm.red);
+-            break;
+-        case 10:
+-            moe_gateup_fused_m16_pass<10>(a, T, suh_base, u, nb, mat, split, k_slice, k_start, n_blks, kt0, per_wave,
+-                                          col, sm.sh_xh, sm.red);
+-            break;
+-        case 12:
+-            moe_gateup_fused_m16_pass<12>(a, T, suh_base, u, nb, mat, split, k_slice, k_start, n_blks, kt0, per_wave,
+-                                          col, sm.sh_xh, sm.red);
+-            break;
+-        case 16:
+-            moe_gateup_fused_m16_pass<16>(a, T, suh_base, u, nb, mat, split, k_slice, k_start, n_blks, kt0, per_wave,
+-                                          col, sm.sh_xh, sm.red);
+-            break;
+-        default:
+-            return;
++    const int grp_fit = 8192 / k_slice;
++    const int grp = (grp_fit < MAX_GRP) ? grp_fit : MAX_GRP;
++    const int red_rows = (a.maxm < MAX_RED) ? a.maxm : MAX_RED;
++
++    extern __shared__ __attribute__((aligned(16))) uint32_t dyn_sm[];
++    __half* sh_xh = reinterpret_cast<__half*>(dyn_sm);
++    uint32_t* sh_x32 = dyn_sm;
++    float* red = reinterpret_cast<float*>(dyn_sm);
++
++    if (k2 == 8) {
++        gateup_verify_kloop<8, WN, MAX_GRP, MAX_RED>(a, T, k2, suh_base, u, nb, mat, split, k_slice, k_start, n_blks,
++                                                     t0, wk, wave, lane, kt0, per_wave, col, grp, red_rows, sh_xh,
++                                                     sh_x32, red);
++    } else if (k2 == 12) {
++        gateup_verify_kloop<12, WN, MAX_GRP, MAX_RED>(a, T, k2, suh_base, u, nb, mat, split, k_slice, k_start, n_blks,
++                                                      t0, wk, wave, lane, kt0, per_wave, col, grp, red_rows, sh_xh,
++                                                      sh_x32, red);
++    } else {
++        gateup_verify_kloop<0, WN, MAX_GRP, MAX_RED>(a, T, k2, suh_base, u, nb, mat, split, k_slice, k_start, n_blks,
++                                                     t0, wk, wave, lane, kt0, per_wave, col, grp, red_rows, sh_xh,
++                                                     sh_x32, red);
+     }
+ }
+ 
++template <int WN, int MAX_GRP, int MAX_RED>
++__device__ __forceinline__ void moe_down_verify_body(const Exl3FusedDownVerifyArgs& a) {
++    const int uc = a.ucount[0];
++    if (static_cast<int>(blockIdx.y) >= uc) return;
++    const int nb = blockIdx.x, u = __builtin_amdgcn_readfirstlane((uc - 1) - static_cast<int>(blockIdx.y));
++    const int e = __builtin_amdgcn_readfirstlane(a.uids[u]);
++    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31;
++    const int wn = wave >> 2, wk = wave & 3;
++    const int t0 = wn * (8 / WN);
++
++    const uint32_t* T = reinterpret_cast<const uint32_t*>(a.tp_d[e]);
++    const int k2 = __builtin_amdgcn_readfirstlane(a.k2_d[e]);
++    int kt0, per_wave;
++    split_wave_k(a.I >> 4, 1, 0, 4, wk, kt0, per_wave);
++    const int n_blks = a.I >> 7;
++    const int col = nb * 128 + 4 * lane;
++
++    const int grp_fit = 8192 / a.I;
++    const int grp = (grp_fit < MAX_GRP) ? grp_fit : MAX_GRP;
++    const int red_rows = (a.maxm < MAX_RED) ? a.maxm : MAX_RED;
++
++    extern __shared__ __attribute__((aligned(16))) uint32_t dyn_sm[];
++    __half* sh_xd = reinterpret_cast<__half*>(dyn_sm);
++    uint32_t* sh_x32 = dyn_sm;
++    float* red = reinterpret_cast<float*>(dyn_sm);
++
++    if (k2 == 8) {
++        down_verify_kloop<8, WN, MAX_GRP, MAX_RED>(a, T, k2, u, e, nb, n_blks, t0, wk, wave, lane, kt0, per_wave, col,
++                                                   grp, red_rows, sh_xd, sh_x32, red);
++    } else if (k2 == 12) {
++        down_verify_kloop<12, WN, MAX_GRP, MAX_RED>(a, T, k2, u, e, nb, n_blks, t0, wk, wave, lane, kt0, per_wave, col,
++                                                    grp, red_rows, sh_xd, sh_x32, red);
++    } else {
++        down_verify_kloop<0, WN, MAX_GRP, MAX_RED>(a, T, k2, u, e, nb, n_blks, t0, wk, wave, lane, kt0, per_wave, col,
++                                                   grp, red_rows, sh_xd, sh_x32, red);
++    }
++}
++
++__device__ __forceinline__ void moe_gateup_fused_m4_body(const Exl3FusedGateUpVerifyArgs a) {
++    moe_gateup_verify_body<2, 8, 4>(a);
++}
++
++__device__ __forceinline__ void moe_down_fused_m4_body(const Exl3FusedDownVerifyArgs a) {
++    moe_down_verify_body<2, 8, 4>(a);
++}
++
++__device__ __forceinline__ void moe_gateup_fused_m16_body(const Exl3FusedGateUpVerifyArgs a) {
++    moe_gateup_verify_body<4, 16, 8>(a);
++}
++
++__device__ __forceinline__ void moe_down_fused_m16_body(const Exl3FusedDownVerifyArgs a) {
++    moe_down_verify_body<4, 16, 8>(a);
++}
++
+ }  // namespace tf_exl3
+diff --git a/zig/kernels/hip/exl3/experts_verify_tiles.hpp b/zig/kernels/hip/exl3/experts_verify_tiles.hpp
+new file mode 100644
+index 000000000..10f69d676
+--- /dev/null
++++ b/zig/kernels/hip/exl3/experts_verify_tiles.hpp
+@@ -0,0 +1,380 @@
++#pragma once
++
++// Copy-free, branch-free EXL3 dot2 tile runners over LDS activations for multi-row MoE verify (M = 2..16).
++
++#include "decode.hpp"
++
++namespace tf_exl3 {
++
++// Dot2 accumulation of 1 decoded EXL3 tile (p[0..3]) across RM members held in xlo/xhi registers.
++template <int RM>
++__device__ __forceinline__ void acc_tile_rm(const uint32_t (&p)[4], const uint32_t (&xlo)[RM],
++                                            const uint32_t (&xhi)[RM], float (&a0)[RM], float (&a1)[RM]) {
++#pragma unroll
++    for (int m = 0; m < RM; ++m) {
++        a0[m] = dot2(p[0], xlo[m], a0[m]);
++        a0[m] = dot2(p[1], xhi[m], a0[m]);
++        a1[m] = dot2(p[2], xlo[m], a1[m]);
++        a1[m] = dot2(p[3], xhi[m], a1[m]);
++    }
++}
++
++// Load RM fp16 activation pairs (lo, hi) from LDS sh_x32 at k-step xoff using 1 ds_load_2addr_b32 per member.
++template <int RM>
++__device__ __forceinline__ void load_x_lds(const uint32_t* sh_x32, const int (&roff)[RM], int xoff,
++                                           uint32_t (&xlo)[RM], uint32_t (&xhi)[RM]) {
++#pragma unroll
++    for (int m = 0; m < RM; ++m) {
++        const int at = roff[m] + xoff;
++        xlo[m] = sh_x32[at];
++        xhi[m] = sh_x32[at + 4];
++    }
++}
++
++// Compute strip base and K-step stride for one wave column group t0.
++template <int K2>
++__device__ __forceinline__ const uint32_t* tile_strip_base(const uint32_t* T, int K, int N, int strips, int nb, int t0,
++                                                           int kt0, long long& stride_k) {
++    constexpr int TW = 4 * K2;
++    stride_k = strips ? (8LL * TW) : ((long long)(N >> 4) * TW);
++    const long long stride_nb = strips ? ((long long)(K >> 4) * 8LL * TW) : (8LL * TW);
++    return T + (long long)nb * stride_nb + (long long)kt0 * stride_k + (long long)t0 * TW;
++}
++
++// Depth-2 branch-free ring for K2 = 8 (4 bpw routed experts): NT tiles, 0 copies, 0 hot-loop branches.
++template <int NT>
++struct VerifyRing8 {
++    RawTile<8> r[2][NT];
++    const uint32_t* strip;
++    long long stride_k;
++
++    __device__ __forceinline__ void start(const uint32_t* T, int K, int N, int strips, int nb, int t0, int kt0,
++                                          int per_wave, int lane) {
++        strip = tile_strip_base<8>(T, K, N, strips, nb, t0, kt0, stride_k);
++        if (per_wave <= 0) return;
++        const uint32_t* s1 = (per_wave > 1) ? (strip + stride_k) : strip;
++#pragma unroll
++        for (int t = 0; t < NT; ++t) r[0][t].fetch(strip + t * 32, lane);
++#pragma unroll
++        for (int t = 0; t < NT; ++t) r[1][t].fetch(s1 + t * 32, lane);
++    }
++
++    template <int RM>
++    __device__ __forceinline__ void finish(int kt0, int kt_lds_start, int per_wave, const uint32_t* sh_x32,
++                                           int stride_u32, int nmem, int lane, float (&acc0)[NT][RM],
++                                           float (&acc1)[NT][RM]) {
++#pragma unroll
++        for (int t = 0; t < NT; ++t)
++#pragma unroll
++            for (int m = 0; m < RM; ++m) {
++                acc0[t][m] = 0.f;
++                acc1[t][m] = 0.f;
++            }
++        if (per_wave <= 0) return;
++        int roff[RM];
++#pragma unroll
++        for (int m = 0; m < RM; ++m) roff[m] = __builtin_amdgcn_readfirstlane(((m < nmem) ? m : 0) * stride_u32);
++        const int xbase = (kt0 - kt_lds_start) * 8 + (lane & 3);
++        const int last = per_wave - 1;
++
++        auto step_refill = [&](int slot, int j, int next_j) {
++            const uint32_t* np = strip + (long long)next_j * stride_k;
++            if constexpr (NT == 2 && RM > 8) {
++                uint32_t p0[4], p1[4];
++                r[slot][0].decode(lane, p0);
++                r[slot][0].fetch(np, lane);
++                r[slot][1].decode(lane, p1);
++                r[slot][1].fetch(np + 32, lane);
++                const int xoff = xbase + j * 8;
++#pragma unroll
++                for (int m = 0; m < RM; ++m) {
++                    const int at = roff[m] + xoff;
++                    const uint32_t xl = sh_x32[at], xh = sh_x32[at + 4];
++                    acc0[0][m] = dot2(p0[0], xl, acc0[0][m]);
++                    acc0[0][m] = dot2(p0[1], xh, acc0[0][m]);
++                    acc1[0][m] = dot2(p0[2], xl, acc1[0][m]);
++                    acc1[0][m] = dot2(p0[3], xh, acc1[0][m]);
++                    acc0[1][m] = dot2(p1[0], xl, acc0[1][m]);
++                    acc0[1][m] = dot2(p1[1], xh, acc0[1][m]);
++                    acc1[1][m] = dot2(p1[2], xl, acc1[1][m]);
++                    acc1[1][m] = dot2(p1[3], xh, acc1[1][m]);
++                }
++            } else {
++                uint32_t xlo[RM], xhi[RM];
++                load_x_lds<RM>(sh_x32, roff, xbase + j * 8, xlo, xhi);
++#pragma unroll
++                for (int t = 0; t < NT; ++t) {
++                    uint32_t p[4];
++                    r[slot][t].decode(lane, p);
++                    r[slot][t].fetch(np + t * 32, lane);
++                    acc_tile_rm<RM>(p, xlo, xhi, acc0[t], acc1[t]);
++                }
++            }
++        };
++
++        int j0 = 0;
++        for (; j0 + 1 < per_wave; j0 += 2) {
++            __builtin_amdgcn_wave_barrier();
++            step_refill(0, j0, (j0 + 2 < per_wave) ? (j0 + 2) : last);
++            __builtin_amdgcn_wave_barrier();
++            step_refill(1, j0 + 1, (j0 + 3 < per_wave) ? (j0 + 3) : last);
++        }
++        if (j0 < per_wave) {
++            uint32_t xlo[RM], xhi[RM];
++            if constexpr (NT == 2 && RM > 8) {
++                uint32_t p0[4], p1[4];
++                r[0][0].decode(lane, p0);
++                r[0][1].decode(lane, p1);
++                const int xoff = xbase + j0 * 8;
++#pragma unroll
++                for (int m = 0; m < RM; ++m) {
++                    const int at = roff[m] + xoff;
++                    const uint32_t xl = sh_x32[at], xh = sh_x32[at + 4];
++                    acc0[0][m] = dot2(p0[0], xl, acc0[0][m]);
++                    acc0[0][m] = dot2(p0[1], xh, acc0[0][m]);
++                    acc1[0][m] = dot2(p0[2], xl, acc1[0][m]);
++                    acc1[0][m] = dot2(p0[3], xh, acc1[0][m]);
++                    acc0[1][m] = dot2(p1[0], xl, acc0[1][m]);
++                    acc0[1][m] = dot2(p1[1], xh, acc0[1][m]);
++                    acc1[1][m] = dot2(p1[2], xl, acc1[1][m]);
++                    acc1[1][m] = dot2(p1[3], xh, acc1[1][m]);
++                }
++            } else {
++                load_x_lds<RM>(sh_x32, roff, xbase + j0 * 8, xlo, xhi);
++#pragma unroll
++                for (int t = 0; t < NT; ++t) {
++                    uint32_t p[4];
++                    r[0][t].decode(lane, p);
++                    acc_tile_rm<RM>(p, xlo, xhi, acc0[t], acc1[t]);
++                }
++            }
++        }
++#pragma unroll
++        for (int t = 0; t < NT; ++t)
++#pragma unroll
++            for (int m = 0; m < RM; ++m) k_reduce4(acc0[t][m], acc1[t][m]);
++    }
++};
++
++// Depth-2 branch-free Pair12Map ring for K2 = 12 (6 bpw shared expert): 128-bit coalesced loads, 0 copies.
++template <int NT>
++struct VerifyRing12 {
++    static constexpr int NP = NT / 2;
++    u32x4 r[2][NP];
++    const uint32_t* strip;
++    long long stride_k;
++    Pair12Map pm;
++
++    __device__ __forceinline__ explicit VerifyRing12(int lane) : pm(lane) {}
++
++    __device__ __forceinline__ void start(const uint32_t* T, int K, int N, int strips, int nb, int t0, int kt0,
++                                          int per_wave) {
++        strip = tile_strip_base<12>(T, K, N, strips, nb, t0, kt0, stride_k);
++        if (per_wave <= 0) return;
++        const uint32_t* s1 = (per_wave > 1) ? (strip + stride_k) : strip;
++#pragma unroll
++        for (int pr = 0; pr < NP; ++pr) r[0][pr] = pm.fetch(strip + pr * 96);
++#pragma unroll
++        for (int pr = 0; pr < NP; ++pr) r[1][pr] = pm.fetch(s1 + pr * 96);
++    }
++
++    template <int RM>
++    __device__ __forceinline__ void finish(int kt0, int kt_lds_start, int per_wave, const uint32_t* sh_x32,
++                                           int stride_u32, int nmem, int lane, float (&acc0)[NT][RM],
++                                           float (&acc1)[NT][RM]) {
++#pragma unroll
++        for (int t = 0; t < NT; ++t)
++#pragma unroll
++            for (int m = 0; m < RM; ++m) {
++                acc0[t][m] = 0.f;
++                acc1[t][m] = 0.f;
++            }
++        if (per_wave <= 0) return;
++        int roff[RM];
++#pragma unroll
++        for (int m = 0; m < RM; ++m) roff[m] = __builtin_amdgcn_readfirstlane(((m < nmem) ? m : 0) * stride_u32);
++        const int xbase = (kt0 - kt_lds_start) * 8 + (lane & 3);
++        const int last = per_wave - 1;
++
++        auto step_refill = [&](int slot, int j, int next_j) {
++            const uint32_t* np = strip + (long long)next_j * stride_k;
++            if constexpr (NP == 1 && RM > 8) {
++                const u32x4 q = r[slot][0];
++                uint32_t p0[4], p1[4];
++                pm.decode<0>(q, p0);
++                pm.decode<1>(q, p1);
++                r[slot][0] = pm.fetch(np);
++                const int xoff = xbase + j * 8;
++#pragma unroll
++                for (int m = 0; m < RM; ++m) {
++                    const int at = roff[m] + xoff;
++                    const uint32_t xl = sh_x32[at], xh = sh_x32[at + 4];
++                    acc0[0][m] = dot2(p0[0], xl, acc0[0][m]);
++                    acc0[0][m] = dot2(p0[1], xh, acc0[0][m]);
++                    acc1[0][m] = dot2(p0[2], xl, acc1[0][m]);
++                    acc1[0][m] = dot2(p0[3], xh, acc1[0][m]);
++                    acc0[1][m] = dot2(p1[0], xl, acc0[1][m]);
++                    acc0[1][m] = dot2(p1[1], xh, acc0[1][m]);
++                    acc1[1][m] = dot2(p1[2], xl, acc1[1][m]);
++                    acc1[1][m] = dot2(p1[3], xh, acc1[1][m]);
++                }
++            } else {
++                uint32_t xlo[RM], xhi[RM];
++                load_x_lds<RM>(sh_x32, roff, xbase + j * 8, xlo, xhi);
++#pragma unroll
++                for (int pr = 0; pr < NP; ++pr) {
++                    const u32x4 q = r[slot][pr];
++                    r[slot][pr] = pm.fetch(np + pr * 96);
++                    uint32_t p[4];
++                    pm.decode<0>(q, p);
++                    acc_tile_rm<RM>(p, xlo, xhi, acc0[2 * pr], acc1[2 * pr]);
++                    pm.decode<1>(q, p);
++                    acc_tile_rm<RM>(p, xlo, xhi, acc0[2 * pr + 1], acc1[2 * pr + 1]);
++                }
++            }
++        };
++
++        int j0 = 0;
++        for (; j0 + 1 < per_wave; j0 += 2) {
++            __builtin_amdgcn_wave_barrier();
++            step_refill(0, j0, (j0 + 2 < per_wave) ? (j0 + 2) : last);
++            __builtin_amdgcn_wave_barrier();
++            step_refill(1, j0 + 1, (j0 + 3 < per_wave) ? (j0 + 3) : last);
++        }
++        if (j0 < per_wave) {
++            if constexpr (NP == 1 && RM > 8) {
++                const u32x4 q = r[0][0];
++                uint32_t p0[4], p1[4];
++                pm.decode<0>(q, p0);
++                pm.decode<1>(q, p1);
++                const int xoff = xbase + j0 * 8;
++#pragma unroll
++                for (int m = 0; m < RM; ++m) {
++                    const int at = roff[m] + xoff;
++                    const uint32_t xl = sh_x32[at], xh = sh_x32[at + 4];
++                    acc0[0][m] = dot2(p0[0], xl, acc0[0][m]);
++                    acc0[0][m] = dot2(p0[1], xh, acc0[0][m]);
++                    acc1[0][m] = dot2(p0[2], xl, acc1[0][m]);
++                    acc1[0][m] = dot2(p0[3], xh, acc1[0][m]);
++                    acc0[1][m] = dot2(p1[0], xl, acc0[1][m]);
++                    acc0[1][m] = dot2(p1[1], xh, acc0[1][m]);
++                    acc1[1][m] = dot2(p1[2], xl, acc1[1][m]);
++                    acc1[1][m] = dot2(p1[3], xh, acc1[1][m]);
++                }
++            } else {
++                uint32_t xlo[RM], xhi[RM];
++                load_x_lds<RM>(sh_x32, roff, xbase + j0 * 8, xlo, xhi);
++#pragma unroll
++                for (int pr = 0; pr < NP; ++pr) {
++                    const u32x4 q = r[0][pr];
++                    uint32_t p[4];
++                    pm.decode<0>(q, p);
++                    acc_tile_rm<RM>(p, xlo, xhi, acc0[2 * pr], acc1[2 * pr]);
++                    pm.decode<1>(q, p);
++                    acc_tile_rm<RM>(p, xlo, xhi, acc0[2 * pr + 1], acc1[2 * pr + 1]);
++                }
++            }
++        }
++#pragma unroll
++        for (int t = 0; t < NT; ++t)
++#pragma unroll
++            for (int m = 0; m < RM; ++m) k_reduce4(acc0[t][m], acc1[t][m]);
++    }
++};
++
++// Rolling-refill branch-free pass for rare widths (K2 in {4, 6, 10, 16}): 1x tile VGPRs, 0 copies, 1x stream.
++template <int K2, int NT, int RM>
++__device__ __forceinline__ void verify_roll_tiles(const uint32_t* T, int K, int N, int strips, int nb, int t0, int kt0,
++                                                  int kt_lds_start, int per_wave, const uint32_t* sh_x32,
++                                                  int stride_u32, int nmem, int lane, float (&acc0)[NT][RM],
++                                                  float (&acc1)[NT][RM]) {
++    constexpr int TW = 4 * K2;
++    long long stride_k;
++    const uint32_t* strip = tile_strip_base<K2>(T, K, N, strips, nb, t0, kt0, stride_k);
++#pragma unroll
++    for (int t = 0; t < NT; ++t)
++#pragma unroll
++        for (int m = 0; m < RM; ++m) {
++            acc0[t][m] = 0.f;
++            acc1[t][m] = 0.f;
++        }
++    if (per_wave <= 0) return;
++
++    RawTile<K2> pf[NT];
++#pragma unroll
++    for (int t = 0; t < NT; ++t) pf[t].fetch(strip + t * TW, lane);
++
++    int roff[RM];
++#pragma unroll
++    for (int m = 0; m < RM; ++m) roff[m] = __builtin_amdgcn_readfirstlane(((m < nmem) ? m : 0) * stride_u32);
++    const int xbase = (kt0 - kt_lds_start) * 8 + (lane & 3);
++    const int last = per_wave - 1;
++
++    for (int j = 0; j < per_wave; ++j) {
++        const uint32_t* np = strip + (long long)((j + 1 < per_wave) ? (j + 1) : last) * stride_k;
++        if constexpr (NT == 2 && RM > 8) {
++            uint32_t p0[4], p1[4];
++            pf[0].decode(lane, p0);
++            pf[0].fetch(np, lane);
++            pf[1].decode(lane, p1);
++            pf[1].fetch(np + TW, lane);
++            const int xoff = xbase + j * 8;
++#pragma unroll
++            for (int m = 0; m < RM; ++m) {
++                const int at = roff[m] + xoff;
++                const uint32_t xl = sh_x32[at], xh = sh_x32[at + 4];
++                acc0[0][m] = dot2(p0[0], xl, acc0[0][m]);
++                acc0[0][m] = dot2(p0[1], xh, acc0[0][m]);
++                acc1[0][m] = dot2(p0[2], xl, acc1[0][m]);
++                acc1[0][m] = dot2(p0[3], xh, acc1[0][m]);
++                acc0[1][m] = dot2(p1[0], xl, acc0[1][m]);
++                acc0[1][m] = dot2(p1[1], xh, acc0[1][m]);
++                acc1[1][m] = dot2(p1[2], xl, acc1[1][m]);
++                acc1[1][m] = dot2(p1[3], xh, acc1[1][m]);
++            }
++        } else {
++            uint32_t xlo[RM], xhi[RM];
++            load_x_lds<RM>(sh_x32, roff, xbase + j * 8, xlo, xhi);
++#pragma unroll
++            for (int t = 0; t < NT; ++t) {
++                uint32_t p[4];
++                pf[t].decode(lane, p);
++                pf[t].fetch(np + t * TW, lane);
++                acc_tile_rm<RM>(p, xlo, xhi, acc0[t], acc1[t]);
++            }
++        }
++    }
++#pragma unroll
++    for (int t = 0; t < NT; ++t)
++#pragma unroll
++        for (int m = 0; m < RM; ++m) k_reduce4(acc0[t][m], acc1[t][m]);
++}
++
++template <int NT, int RM>
++__device__ __forceinline__ bool verify_roll_dispatch(int k2, const uint32_t* T, int K, int N, int strips, int nb,
++                                                     int t0, int kt0, int kt_lds_start, int per_wave,
++                                                     const uint32_t* sh_x32, int stride_u32, int nmem, int lane,
++                                                     float (&acc0)[NT][RM], float (&acc1)[NT][RM]) {
++    switch (k2) {
++        case 4:
++            verify_roll_tiles<4, NT, RM>(T, K, N, strips, nb, t0, kt0, kt_lds_start, per_wave, sh_x32, stride_u32, nmem,
++                                         lane, acc0, acc1);
++            return true;
++        case 6:
++            verify_roll_tiles<6, NT, RM>(T, K, N, strips, nb, t0, kt0, kt_lds_start, per_wave, sh_x32, stride_u32, nmem,
++                                         lane, acc0, acc1);
++            return true;
++        case 10:
++            verify_roll_tiles<10, NT, RM>(T, K, N, strips, nb, t0, kt0, kt_lds_start, per_wave, sh_x32, stride_u32,
++                                          nmem, lane, acc0, acc1);
++            return true;
++        case 16:
++            verify_roll_tiles<16, NT, RM>(T, K, N, strips, nb, t0, kt0, kt_lds_start, per_wave, sh_x32, stride_u32,
++                                          nmem, lane, acc0, acc1);
++            return true;
++        default:
++            return false;
++    }
++}
++
++}  // namespace tf_exl3
+diff --git a/zig/kernels/hip/exl3/head_screen.hpp b/zig/kernels/hip/exl3/head_screen.hpp
+index f73e01000..662f6c8dc 100644
+--- a/zig/kernels/hip/exl3/head_screen.hpp
++++ b/zig/kernels/hip/exl3/head_screen.hpp
+@@ -167,58 +167,302 @@ __device__ __forceinline__ void screen_body(const HeadScreenArgs& a) {
+     }
+ }
+ 
+-// Row blockIdx.x's `hot` best blocks of bmax [M, nb] into list [M, hot], the lower index first among equals.
+-__device__ __forceinline__ void screen_pick_body(const float* bmax, int* list, int nb, int hot) {
+-    __shared__ float bv[32];
+-    __shared__ int bi[32];
+-    __shared__ int win;
+-    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, row = blockIdx.x;
+-    const float* src = bmax + (long long)row * nb;
+-    const float ninf = -__builtin_inff();
+-    float v0 = tid < nb ? src[tid] : ninf;
+-    float v1 = tid + 1024 < nb ? src[tid + 1024] : ninf;
+-    for (int h = 0; h < hot; ++h) {
+-        float v = v0;
+-        int i = tid;
+-        if (v1 > v) {
+-            v = v1;
+-            i = tid + 1024;
+-        }
++// Order-preserving float-to-u32 key matching IEEE total order (-0 == +0, NaN mapped to -inf).
++__device__ __forceinline__ uint32_t screen_ord(float v) {
++    if (!(v == v)) return 0x007fffffu;
++    const uint32_t u = (v == 0.f) ? 0u : __float_as_uint(v);
++    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
++}
++
++__device__ __forceinline__ void screen_shfl_swap(uint32_t& k, int& i, int mask, bool desc) {
++    const uint32_t ok = __shfl_xor(k, mask, 32);
++    const int oi = __shfl_xor(i, mask, 32);
++    const bool me_gt = (k > ok) || (k == ok && i < oi);
++    const bool hi = (threadIdx.x & mask) != 0;
++    if ((desc ? !hi : hi) ? !me_gt : me_gt) {
++        k = ok;
++        i = oi;
++    }
++}
++
++__device__ __forceinline__ void screen_sort32(uint32_t& k, int& i, bool desc) {
++    const int lane = threadIdx.x & 31;
+ #pragma unroll
+-        for (int o = 16; o > 0; o >>= 1) {
+-            const float ov = __shfl_xor(v, o, 32);
+-            const int oi = __shfl_xor(i, o, 32);
+-            if (ov > v || (ov == v && oi < i)) {
+-                v = ov;
+-                i = oi;
+-            }
++    for (int sz = 2; sz <= 32; sz <<= 1) {
++        const bool dir = ((lane & sz) == 0) ? desc : !desc;
++#pragma unroll
++        for (int st = sz >> 1; st > 0; st >>= 1) screen_shfl_swap(k, i, st, dir);
++    }
++}
++
++__device__ __forceinline__ void screen_pair_swap(uint32_t& ka, int& ia, uint32_t& kb, int& ib, bool desc) {
++    const bool a_gt = (ka > kb) || (ka == kb && ia < ib);
++    if (desc ? !a_gt : a_gt) {
++        const uint32_t tk = ka;
++        ka = kb;
++        kb = tk;
++        const int ti = ia;
++        ia = ib;
++        ib = ti;
++    }
++}
++
++__device__ __forceinline__ void screen_sort64(uint32_t& k0, int& i0, uint32_t& k1, int& i1, bool desc) {
++    screen_sort32(k0, i0, desc);
++    screen_sort32(k1, i1, !desc);
++    screen_pair_swap(k0, i0, k1, i1, desc);
++#pragma unroll
++    for (int st = 16; st > 0; st >>= 1) {
++        screen_shfl_swap(k0, i0, st, desc);
++        screen_shfl_swap(k1, i1, st, desc);
++    }
++}
++
++__device__ __forceinline__ void screen_sort128(uint32_t (&k)[4], int (&i)[4]) {
++    screen_sort64(k[0], i[0], k[1], i[1], true);
++    screen_sort64(k[2], i[2], k[3], i[3], false);
++    screen_pair_swap(k[0], i[0], k[2], i[2], true);
++    screen_pair_swap(k[1], i[1], k[3], i[3], true);
++    screen_pair_swap(k[0], i[0], k[1], i[1], true);
++    screen_pair_swap(k[2], i[2], k[3], i[3], true);
++#pragma unroll
++    for (int st = 16; st > 0; st >>= 1) {
++        screen_shfl_swap(k[0], i[0], st, true);
++        screen_shfl_swap(k[1], i[1], st, true);
++        screen_shfl_swap(k[2], i[2], st, true);
++        screen_shfl_swap(k[3], i[3], st, true);
++    }
++}
++
++// Row blockIdx.x's `hot` best blocks of bmax [M, nb] into list [M, hot], lower index first, via ballot cutoff + bitonic.
++__device__ __forceinline__ void screen_pick_body(const float* bmax, int* list, int nb, int hot) {
++    __shared__ uint32_t sm_lo[16];
++    __shared__ uint32_t sm_hi[16];
++    __shared__ uint16_t sm_cnt[16][16];
++    __shared__ uint32_t cand_k[128];
++    __shared__ int cand_i[128];
++    __shared__ uint32_t sh_meta[8];
++    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, row = blockIdx.x;
++    const float* src = bmax + (long long)row * nb;
++    const uint32_t ninf_k = 0x007fffffu;
++    uint32_t kv[4];
++    int iv[4];
++    uint32_t lmax = 0u, lmin = 0xffffffffu;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const int idx = tid + j * 512;
++        iv[j] = idx;
++        if (idx < nb) {
++            const uint32_t k = screen_ord(src[idx]);
++            kv[j] = k;
++            if (k > lmax) lmax = k;
++            if (k < lmin) lmin = k;
++        } else {
++            kv[j] = ninf_k;
++        }
++    }
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        lmax = max(lmax, __shfl_xor(lmax, o, 32));
++        lmin = min(lmin, __shfl_xor(lmin, o, 32));
++    }
++    if (lane == 0) {
++        sm_hi[wave] = lmax;
++        sm_lo[wave] = lmin;
++    }
++    lds_barrier();
++    if (wave == 0) {
++        uint32_t gmax = (lane < 16) ? sm_hi[lane] : 0u;
++        uint32_t gmin = (lane < 16) ? sm_lo[lane] : 0xffffffffu;
++#pragma unroll
++        for (int o = 8; o > 0; o >>= 1) {
++            gmax = max(gmax, __shfl_xor(gmax, o, 32));
++            gmin = min(gmin, __shfl_xor(gmin, o, 32));
+         }
+         if (lane == 0) {
+-            bv[wave] = v;
+-            bi[wave] = i;
++            sh_meta[0] = gmax;
++            sh_meta[1] = gmin;
+         }
+-        __syncthreads();
+-        if (wave == 0) {
+-            v = bv[lane];
+-            i = bi[lane];
++    }
++    lds_barrier();
++    uint32_t hi = sh_meta[0], lo = sh_meta[1];
++    int n_gt = 0;
++    for (int iter = 0; iter < 8 && hi > lo; ++iter) {
++        const uint32_t step = ((hi - lo) >> 4) + 1u;
++        uint8_t my_b[4];
+ #pragma unroll
+-            for (int o = 16; o > 0; o >>= 1) {
+-                const float ov = __shfl_xor(v, o, 32);
+-                const int oi = __shfl_xor(i, o, 32);
+-                if (ov > v || (ov == v && oi < i)) {
+-                    v = ov;
+-                    i = oi;
+-                }
++        for (int j = 0; j < 4; ++j) {
++            my_b[j] = (iv[j] < nb && kv[j] >= lo && kv[j] <= hi) ? static_cast<uint8_t>((hi - kv[j]) / step) : 255u;
++        }
++        uint32_t b_cnt[16];
++#pragma unroll
++        for (int b = 0; b < 16; ++b) {
++            b_cnt[b] = __popc(__ballot(my_b[0] == b)) + __popc(__ballot(my_b[1] == b)) +
++                       __popc(__ballot(my_b[2] == b)) + __popc(__ballot(my_b[3] == b));
++        }
++        if (lane < 16) sm_cnt[wave][lane] = static_cast<uint16_t>(b_cnt[lane]);
++        lds_barrier();
++        if (wave == 0) {
++            int tot = 0;
++            if (lane < 16) {
++#pragma unroll
++                for (int w = 0; w < 16; ++w) tot += sm_cnt[w][lane];
+             }
+-            if (lane == 0) {
+-                // fewer finite blocks than picks: the best block again (the same bits written twice)
+-                win = (i < nb) ? i : 0;
+-                list[row * hot + h] = win;
++            int inc = tot;
++#pragma unroll
++            for (int o = 1; o < 16; o <<= 1) {
++                const int p = __shfl_up(inc, o, 32);
++                if (lane >= o) inc += p;
++            }
++            const int exc = inc - tot;
++            const unsigned int ge = __ballot(lane < 16 && inc >= (hot - n_gt));
++            const int cut_b = ge ? __ffs(ge) - 1 : 15;
++            if (lane == cut_b) {
++                sh_meta[2] = static_cast<uint32_t>(cut_b);
++                sh_meta[3] = static_cast<uint32_t>(n_gt + exc);
++                sh_meta[4] = static_cast<uint32_t>(n_gt + inc);
+             }
+         }
+-        __syncthreads();
+-        if (win == tid) v0 = ninf;
+-        if (win == tid + 1024) v1 = ninf;
++        lds_barrier();
++        const uint32_t cut_b = sh_meta[2];
++        const uint32_t new_hi = hi - cut_b * step;
++        const uint32_t new_lo = (hi >= (cut_b + 1u) * step) ? (hi - (cut_b + 1u) * step + 1u) : 0u;
++        const uint32_t clamped_lo = (new_lo > lo) ? new_lo : lo;
++        if (static_cast<int>(sh_meta[4]) <= 128) {
++            lo = clamped_lo;
++            break;
++        }
++        n_gt = static_cast<int>(sh_meta[3]);
++        hi = new_hi;
++        lo = clamped_lo;
++    }
++    const uint32_t cut_k = lo;
++    const uint32_t lmask = (1u << lane) - 1u;
++    uint32_t gt_mask[4], eq_mask[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        gt_mask[j] = __ballot(iv[j] < nb && kv[j] > cut_k);
++        eq_mask[j] = __ballot(iv[j] < nb && kv[j] == cut_k);
++    }
++    if (lane == 0) sm_hi[wave] = static_cast<uint32_t>(__popc(gt_mask[0]) + __popc(gt_mask[1]) + __popc(gt_mask[2]) + __popc(gt_mask[3]));
++    lds_barrier();
++    if (wave == 0) {
++        const int c = (lane < 16) ? static_cast<int>(sm_hi[lane]) : 0;
++        int inc = c;
++#pragma unroll
++        for (int o = 1; o < 16; o <<= 1) {
++            const int p = __shfl_up(inc, o, 32);
++            if (lane >= o) inc += p;
++        }
++        if (lane < 16) sm_lo[lane] = static_cast<uint32_t>(inc - c);
++        if (lane == 15) sh_meta[5] = static_cast<uint32_t>(inc);
++    }
++    lds_barrier();
++    const int total_gt = static_cast<int>(sh_meta[5]);
++    {
++        int base = static_cast<int>(sm_lo[wave]);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            if (iv[j] < nb && kv[j] > cut_k) {
++                const int pos = base + __popc(gt_mask[j] & lmask);
++                cand_k[pos] = kv[j];
++                cand_i[pos] = iv[j];
++            }
++            base += __popc(gt_mask[j]);
++        }
++    }
++    if (lane == 0) sm_hi[wave] = static_cast<uint32_t>(__popc(eq_mask[0]) + __popc(eq_mask[1]) + __popc(eq_mask[2]) + __popc(eq_mask[3]));
++    lds_barrier();
++    if (wave == 0) {
++        const int c = (lane < 16) ? static_cast<int>(sm_hi[lane]) : 0;
++        int inc = c;
++#pragma unroll
++        for (int o = 1; o < 16; o <<= 1) {
++            const int p = __shfl_up(inc, o, 32);
++            if (lane >= o) inc += p;
++        }
++        if (lane < 16) sm_lo[lane] = static_cast<uint32_t>(inc - c);
++        if (lane == 15) sh_meta[6] = static_cast<uint32_t>(inc);
++    }
++    lds_barrier();
++    const int total = total_gt + static_cast<int>(sh_meta[6]);
++    int n_cand = total;
++    if (total <= 128) {
++        int base = total_gt + static_cast<int>(sm_lo[wave]);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            if (iv[j] < nb && kv[j] == cut_k) {
++                const int pos = base + __popc(eq_mask[j] & lmask);
++                cand_k[pos] = kv[j];
++                cand_i[pos] = iv[j];
++            }
++            base += __popc(eq_mask[j]);
++        }
++    } else {
++        n_cand = hot;
++        const int need_eq = hot - total_gt;
++        if (cut_k == ninf_k) {
++            if (tid < need_eq) {
++                cand_k[total_gt + tid] = ninf_k;
++                cand_i[total_gt + tid] = 0;
++            }
++        } else {
++            int written = 0;
++            for (int j = 0; j < 4 && written < need_eq; ++j) {
++                if (lane == 0) sm_hi[wave] = static_cast<uint32_t>(__popc(eq_mask[j]));
++                lds_barrier();
++                if (wave == 0) {
++                    const int c = (lane < 16) ? static_cast<int>(sm_hi[lane]) : 0;
++                    int inc = c;
++#pragma unroll
++                    for (int o = 1; o < 16; o <<= 1) {
++                        const int p = __shfl_up(inc, o, 32);
++                        if (lane >= o) inc += p;
++                    }
++                    if (lane < 16) sm_lo[lane] = static_cast<uint32_t>(inc - c);
++                    if (lane == 15) sh_meta[7] = static_cast<uint32_t>(inc);
++                }
++                lds_barrier();
++                if (iv[j] < nb && kv[j] == cut_k) {
++                    const int pos = written + static_cast<int>(sm_lo[wave]) + __popc(eq_mask[j] & lmask);
++                    if (pos < need_eq) {
++                        cand_k[total_gt + pos] = cut_k;
++                        cand_i[total_gt + pos] = iv[j];
++                    }
++                }
++                written += static_cast<int>(sh_meta[7]);
++                lds_barrier();
++            }
++        }
++    }
++    lds_barrier();
++    if (wave == 0) {
++        if (n_cand <= 32 && hot <= 32) {
++            uint32_t k = (lane < n_cand) ? cand_k[lane] : 0u;
++            int idx = (lane < n_cand) ? cand_i[lane] : 0x7fffffff;
++            screen_sort32(k, idx, true);
++            if (lane < hot) list[row * hot + lane] = (idx < nb && k != ninf_k) ? idx : 0;
++        } else if (n_cand <= 64) {
++            uint32_t k0 = (lane < n_cand) ? cand_k[lane] : 0u;
++            int i0 = (lane < n_cand) ? cand_i[lane] : 0x7fffffff;
++            uint32_t k1 = (lane + 32 < n_cand) ? cand_k[lane + 32] : 0u;
++            int i1 = (lane + 32 < n_cand) ? cand_i[lane + 32] : 0x7fffffff;
++            screen_sort64(k0, i0, k1, i1, true);
++            if (lane < hot) list[row * hot + lane] = (i0 < nb && k0 != ninf_k) ? i0 : 0;
++            if (lane + 32 < hot) list[row * hot + lane + 32] = (i1 < nb && k1 != ninf_k) ? i1 : 0;
++        } else {
++            uint32_t k[4];
++            int idx[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int p = lane + j * 32;
++                k[j] = (p < n_cand) ? cand_k[p] : 0u;
++                idx[j] = (p < n_cand) ? cand_i[p] : 0x7fffffff;
++            }
++            screen_sort128(k, idx);
++            if (lane < hot) list[row * hot + lane] = (idx[0] < nb && k[0] != ninf_k) ? idx[0] : 0;
++            if (lane + 32 < hot) list[row * hot + lane + 32] = (idx[1] < nb && k[1] != ninf_k) ? idx[1] : 0;
++        }
+     }
+ }
+ #endif
+@@ -251,7 +495,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_m8(const t
+     TF_EXL3_SCREEN_BODY(8, 2)
+ }
+ #undef TF_EXL3_SCREEN_BODY
+-extern "C" __global__ void __launch_bounds__(1024)
++extern "C" __global__ void __launch_bounds__(512)
+     tf_exl3_head_screen_pick(const float* __restrict__ bmax, int* __restrict__ list, int nb, int hot) {
+ #if TF_DEVICE_WMMA_GFX12
+     tf_exl3::screen_pick_body(bmax, list, nb, hot);
+diff --git a/zig/kernels/hip/exl3/plain_hc_fuse_i8.hpp b/zig/kernels/hip/exl3/plain_hc_fuse_i8.hpp
+new file mode 100644
+index 000000000..78a559b29
+--- /dev/null
++++ b/zig/kernels/hip/exl3/plain_hc_fuse_i8.hpp
+@@ -0,0 +1,322 @@
++#pragma once
++
++// Zero-spin-wait one-launch M=1 fused hc_norm_gates_i8 + hc_mix_i8 (dims=2048, streams=4, low=256):
++//   - Grid (16, 2, 1) x 1024T (32 WGs): p = blockIdx.x in 0..15 owns 16 act cols [16p..16p+15]
++//     and 16 cols of W_up; q = blockIdx.y in 0..1 owns 1024 dims [1024q..1024q+1023].
++//   - Phase 1: all 1024T norm all 4 streams in parallel (256T/stream, exact tf_fn_hc_norm order).
++//   - Phase 2: 8 teams of 128T x 2 cols/team compute W_down with dot_i8x8 streaming (exact M=1/M=16 order).
++//   - Phase 3: W_up stride-256B burst stores fp32 partials into work+128; non-blocking ACQ_REL atomicAdd
++//     on flags[q] (work+0) selects the 16th (last-arriving) WG per half q — early 15 WGs exit immediately.
++//   - Phase 4: last arriver clears flags[q]=0 and runs single-round-trip float4 16-way butterfly reduction
++//     (exact off=8,4,2,1 hc_mix_i8 order) + sigmoid mix into mixed[1024q..1024q+1023].
++//   - Zero spin-wait, zero scratch spills, 0-ULP bit-exact M=1 == 2-launch M=1 == M=16, replay-safe.
++
++namespace tf_exl3 {
++
++struct HcNormGatesMixArgs {
++    const void* h_in;
++    const void* branch;
++    const void* inj_in;
++    void* h_out;
++    void* x_out;
++    const float* scale;
++    const int8_t* dn_q;
++    const float* dn_sc;
++    const int8_t* up_q;
++    const float* up_sc;
++    void* act;
++    void* inj_out;
++    void* mixed;
++    void* work;      // [0..127]: zeroed u32 flags[2] (self-cleared); [128..]: fp32 up_part[2][16][4128]
++    float eps;
++    int n_down;      // 256 or 260
++};
++
++template <int Kind>
++__device__ __forceinline__ void hc_fuse_unpack8(u32x4 v, float (&out)[8]) {
++    if constexpr (Kind == 2) {
++        unpack_bf16x8(v, out);
++    } else {
++        unpack_f16x8(v, out);
++    }
++}
++
++template <int Kind>
++__device__ __forceinline__ u32x4 hc_fuse_pack8(const float (&v)[8]) {
++    u32x4 po;
++    if constexpr (Kind == 2) {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            po[j] = static_cast<uint32_t>(float_to_bf16(v[2 * j])) |
++                    (static_cast<uint32_t>(float_to_bf16(v[2 * j + 1])) << 16);
++        }
++    } else {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            po[j] = __builtin_bit_cast(uint32_t, __float22half2_rn(make_float2(v[2 * j], v[2 * j + 1])));
++        }
++    }
++    return po;
++}
++
++template <int Kind>
++__device__ __forceinline__ float hc_fuse_from_u16(uint16_t b) {
++    if constexpr (Kind == 2) return bf16_to_float(b);
++    return __half2float(__builtin_bit_cast(__half, b));
++}
++
++template <int Kind>
++__device__ __forceinline__ uint16_t hc_fuse_to_u16(float v) {
++    if constexpr (Kind == 2) return float_to_bf16(v);
++    return __builtin_bit_cast(uint16_t, __float2half_rn(v));
++}
++
++__device__ __forceinline__ float4 hc_fuse_add4(float4 a, float4 b) {
++    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
++}
++
++template <int Kind>
++__device__ __forceinline__ uint16_t hc_fuse_mix_one(float g0, float g1, float g2, float g3,
++                                                    uint16_t x0, uint16_t x1, uint16_t x2, uint16_t x3) {
++    auto term = [](float gv, uint16_t xb) -> float {
++        const float g_r = round_k<Kind>(gv);
++        const float gate = round_k<Kind>(sigmoid(g_r));
++        return round_k<Kind>(gate * hc_fuse_from_u16<Kind>(xb));
++    };
++    float total = 0.f;
++    total += term(g0, x0);
++    total += term(g1, x1);
++    total += term(g2, x2);
++    total += term(g3, x3);
++    return hc_fuse_to_u16<Kind>(total * 0.25f);
++}
++
++template <int Kind>
++__device__ __forceinline__ void hc_norm_gates_mix_i8_impl(const HcNormGatesMixArgs& a) {
++    constexpr int DIMS = 2048;
++    constexpr int STREAMS = 4;
++    constexpr int K = DIMS * STREAMS;
++    constexpr int N_KB = K >> 7;
++    constexpr int DIMS_PER_Q = 1024;
++    constexpr int ROWS_PER_Q = DIMS_PER_Q * STREAMS;
++    constexpr int STRIDE_P = ROWS_PER_Q + 32;  // 16B-aligned non-power-of-2 stride
++    constexpr int STRIDE_P4 = STRIDE_P / 4;
++
++    const int tid = threadIdx.x;
++    const int p = blockIdx.x;
++    const int q = blockIdx.y;
++    const int d_base = q * DIMS_PER_Q;
++    const bool write_hx = (p == 0 && q == 0);
++
++    unsigned int* flags = static_cast<unsigned int*>(a.work);
++    float* up_part = reinterpret_cast<float*>(static_cast<uint8_t*>(a.work) + 128);
++
++    __shared__ __attribute__((aligned(16))) uint16_t sm_x[STREAMS][DIMS];
++    __shared__ union {
++        float sq[STREAMS][8];
++        float acc[8][4][3];
++        float g[STREAMS][DIMS_PER_Q];
++    } sm_u;
++    __shared__ float sm_act[16];
++    __shared__ int sm_last;
++
++    // 1) All 1024T norm all 4 streams in parallel (256T/stream = 8 elems/thread, exact tf_fn_hc_norm order).
++    {
++        const int s = tid >> 8;
++        const int nt = tid & 255;
++        const int nw = nt >> 5;
++        const int nlane = nt & 31;
++        const int dn = nt * 8;
++        const long long base = (long long)s * DIMS + dn;
++        const u32x4 h_v = *gl(reinterpret_cast<const u32x4*>(static_cast<const uint16_t*>(a.h_in) + base));
++        float v[8];
++        hc_fuse_unpack8<Kind>(h_v, v);
++        if (a.branch != nullptr) {
++            const u32x4 b_v = *gl(reinterpret_cast<const u32x4*>(static_cast<const uint16_t*>(a.branch) + dn));
++            const float inj = load(a.inj_in, Kind, s);
++            float bv[8];
++            hc_fuse_unpack8<Kind>(b_v, bv);
++#pragma unroll
++            for (int j = 0; j < 8; ++j) v[j] = round_k<Kind>(v[j] + round_k<Kind>(bv[j] * inj));
++            if (write_hx && a.h_out != nullptr) {
++                *reinterpret_cast<u32x4*>(static_cast<uint16_t*>(a.h_out) + base) = hc_fuse_pack8<Kind>(v);
++            }
++        }
++        float sq = 0.f;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) sq += v[2 * k] * v[2 * k] + v[2 * k + 1] * v[2 * k + 1];
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor(sq, off, 32);
++        if (nlane == 0) sm_u.sq[s][nw] = sq;
++        const float4 sc0 = *gl(reinterpret_cast<const float4*>(a.scale + base));
++        const float4 sc1 = *gl(reinterpret_cast<const float4*>(a.scale + base + 4));
++        __syncthreads();
++        float total_sq = 0.f;
++#pragma unroll
++        for (int w = 0; w < 8; ++w) total_sq += sm_u.sq[s][w];
++        const float rinv = rsqrtf(total_sq / static_cast<float>(DIMS) + a.eps);
++        const float sc[8] = {sc0.x, sc0.y, sc0.z, sc0.w, sc1.x, sc1.y, sc1.z, sc1.w};
++        float xf[8];
++#pragma unroll
++        for (int j = 0; j < 8; ++j) xf[j] = round_k<Kind>((v[j] * rinv) * sc[j]);
++        const u32x4 po = hc_fuse_pack8<Kind>(xf);
++        *reinterpret_cast<u32x4*>(&sm_x[s][dn]) = po;
++        if (write_hx) *reinterpret_cast<u32x4*>(static_cast<uint16_t*>(a.x_out) + base) = po;
++    }
++
++    // 2) W_down: 8 teams of 128T x 2 cols/team, stream-0 prefetch before sm_x barrier, dot_i8x8 streaming.
++    const int team = tid >> 7;
++    const int ltid = tid & 127;
++    const int lwave = ltid >> 5;
++    const int lane = ltid & 31;
++    const int d0 = ltid * 16;
++    const int cbase = p * 16 + team * 2;
++    const int8_t* w0 = a.dn_q + (long long)(cbase + 0) * K;
++    const int8_t* w1 = a.dn_q + (long long)(cbase + 1) * K;
++    const float* s0 = a.dn_sc + (long long)(cbase + 0) * N_KB;
++    const float* s1 = a.dn_sc + (long long)(cbase + 1) * N_KB;
++    u32x4 pf0 = *gl(reinterpret_cast<const u32x4*>(w0 + d0));
++    float sp0 = s0[d0 >> 7];
++    u32x4 pf1 = *gl(reinterpret_cast<const u32x4*>(w1 + d0));
++    float sp1 = s1[d0 >> 7];
++    __syncthreads();
++
++    {
++        float a0 = 0.f, a1 = 0.f;
++#pragma unroll 1
++        for (int s = 0; s < STREAMS; ++s) {
++            const u32x4 v0 = pf0, v1 = pf1;
++            const float sc0 = sp0, sc1 = sp1;
++            if (s + 1 < STREAMS) {
++                const int noff = (s + 1) * DIMS + d0;
++                const int nkb = noff >> 7;
++                pf0 = *gl(reinterpret_cast<const u32x4*>(w0 + noff));
++                sp0 = s0[nkb];
++                pf1 = *gl(reinterpret_cast<const u32x4*>(w1 + noff));
++                sp1 = s1[nkb];
++            }
++            float x8[8];
++            hc_fuse_unpack8<Kind>(*reinterpret_cast<const u32x4*>(&sm_x[s][d0]), x8);
++            const float d0p = dot_i8x8(v0[0], v0[1], x8, 0.f);
++            const float d1p = dot_i8x8(v1[0], v1[1], x8, 0.f);
++            hc_fuse_unpack8<Kind>(*reinterpret_cast<const u32x4*>(&sm_x[s][d0 + 8]), x8);
++            a0 = fmaf(dot_i8x8(v0[2], v0[3], x8, d0p), sc0, a0);
++            a1 = fmaf(dot_i8x8(v1[2], v1[3], x8, d1p), sc1, a1);
++        }
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++            a0 += __shfl_xor(a0, off, 32);
++            a1 += __shfl_xor(a1, off, 32);
++        }
++        if (lane == 0) {
++            sm_u.acc[team][lwave][0] = a0;
++            sm_u.acc[team][lwave][1] = a1;
++        }
++        if (q == 0 && p < 4 && team == 0 && a.n_down == 260 && a.inj_out != nullptr) {
++            const int8_t* wi = a.dn_q + (long long)(256 + p) * K;
++            const float* si = a.dn_sc + (long long)(256 + p) * N_KB;
++            float ai = 0.f;
++#pragma unroll 1
++            for (int s = 0; s < STREAMS; ++s) {
++                const int off = s * DIMS + d0;
++                const u32x4 vi = *gl(reinterpret_cast<const u32x4*>(wi + off));
++                const float sci = si[off >> 7];
++                float x8[8];
++                hc_fuse_unpack8<Kind>(*reinterpret_cast<const u32x4*>(&sm_x[s][d0]), x8);
++                const float dp = dot_i8x8(vi[0], vi[1], x8, 0.f);
++                hc_fuse_unpack8<Kind>(*reinterpret_cast<const u32x4*>(&sm_x[s][d0 + 8]), x8);
++                ai = fmaf(dot_i8x8(vi[2], vi[3], x8, dp), sci, ai);
++            }
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) ai += __shfl_xor(ai, off, 32);
++            if (lane == 0) sm_u.acc[0][lwave][2] = ai;
++        }
++        __syncthreads();
++        if (tid < 16) {
++            const int tm = tid >> 1, c = tid & 1;
++            const float sum = (sm_u.acc[tm][0][c] + sm_u.acc[tm][1][c]) + (sm_u.acc[tm][2][c] + sm_u.acc[tm][3][c]);
++            const float v = round_k<Kind>(round_k<Kind>(sum) * 0.25f);
++            const uint16_t b = hc_fuse_to_u16<Kind>(silu(v));
++            sm_act[tid] = hc_fuse_from_u16<Kind>(b);
++            if (q == 0 && a.act != nullptr) static_cast<uint16_t*>(a.act)[p * 16 + tid] = b;
++        } else if (tid == 16 && q == 0 && p < 4 && a.n_down == 260 && a.inj_out != nullptr) {
++            const float sum = (sm_u.acc[0][0][2] + sm_u.acc[0][1][2]) + (sm_u.acc[0][2][2] + sm_u.acc[0][3][2]);
++            const float v = round_k<Kind>(round_k<Kind>(sum) * 0.25f);
++            store(a.inj_out, Kind, p, 2.f * round_k<Kind>(sigmoid(v)));
++        }
++    }
++    __syncthreads();
++
++    // 3) W_up stride-256B burst into up_part[q][p][s * 1024 + tid], then non-blocking last-arriver atomic.
++    float act16[16];
++#pragma unroll
++    for (int j = 0; j < 16; ++j) act16[j] = sm_act[j];
++    const int kb_up = p >> 3;
++    float* dst_p = up_part + ((long long)q * 16 + p) * STRIDE_P;
++
++    const long long r0 = (long long)0 * DIMS + d_base + tid;
++    const long long r1 = (long long)1 * DIMS + d_base + tid;
++    const long long r2 = (long long)2 * DIMS + d_base + tid;
++    const long long r3 = (long long)3 * DIMS + d_base + tid;
++    const u32x4 u0 = *gl(reinterpret_cast<const u32x4*>(a.up_q + r0 * 256 + p * 16));
++    const float us0 = a.up_sc[r0 * 2 + kb_up];
++    const u32x4 u1 = *gl(reinterpret_cast<const u32x4*>(a.up_q + r1 * 256 + p * 16));
++    const float us1 = a.up_sc[r1 * 2 + kb_up];
++    const u32x4 u2 = *gl(reinterpret_cast<const u32x4*>(a.up_q + r2 * 256 + p * 16));
++    const float us2 = a.up_sc[r2 * 2 + kb_up];
++    const u32x4 u3 = *gl(reinterpret_cast<const u32x4*>(a.up_q + r3 * 256 + p * 16));
++    const float us3 = a.up_sc[r3 * 2 + kb_up];
++
++    __scoped_atomic_store_n(dst_p + 0 * DIMS_PER_Q + tid, fmaf(dot_i8x16(u0, act16), us0, 0.f), __ATOMIC_RELAXED,
++                            __MEMORY_SCOPE_DEVICE);
++    __scoped_atomic_store_n(dst_p + 1 * DIMS_PER_Q + tid, fmaf(dot_i8x16(u1, act16), us1, 0.f), __ATOMIC_RELAXED,
++                            __MEMORY_SCOPE_DEVICE);
++    __scoped_atomic_store_n(dst_p + 2 * DIMS_PER_Q + tid, fmaf(dot_i8x16(u2, act16), us2, 0.f), __ATOMIC_RELAXED,
++                            __MEMORY_SCOPE_DEVICE);
++    __scoped_atomic_store_n(dst_p + 3 * DIMS_PER_Q + tid, fmaf(dot_i8x16(u3, act16), us3, 0.f), __ATOMIC_RELAXED,
++                            __MEMORY_SCOPE_DEVICE);
++
++    __syncthreads();
++    if (tid == 0) {
++        const unsigned int prev = __scoped_atomic_fetch_add(flags + q, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
++        sm_last = (prev == 15u) ? 1 : 0;
++        if (sm_last) __scoped_atomic_store_n(flags + q, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
++    }
++    __syncthreads();
++    if (!sm_last) return;
++
++    // 4) Last arriver for half q: single-round-trip float4 16-way butterfly reduction + sigmoid mix.
++    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
++    const float4* base_q4 = reinterpret_cast<const float4*>(up_part + (long long)q * 16 * STRIDE_P);
++    float4 vals[16];
++#pragma unroll
++    for (int pp = 0; pp < 16; ++pp) vals[pp] = *gl(base_q4 + (long long)pp * STRIDE_P4 + tid);
++    float4 a8[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) a8[i] = hc_fuse_add4(vals[i], vals[i + 8]);
++    float4 b4[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) b4[i] = hc_fuse_add4(a8[i], a8[i + 4]);
++    const float4 g4 = hc_fuse_add4(hc_fuse_add4(b4[0], b4[2]), hc_fuse_add4(b4[1], b4[3]));
++
++    const int s_out = tid >> 8;
++    const int dl4 = tid & 255;
++    *reinterpret_cast<float4*>(&sm_u.g[s_out][dl4 * 4]) = g4;
++    __syncthreads();
++
++    static_cast<uint16_t*>(a.mixed)[d_base + tid] = hc_fuse_mix_one<Kind>(
++        sm_u.g[0][tid], sm_u.g[1][tid], sm_u.g[2][tid], sm_u.g[3][tid], sm_x[0][d_base + tid], sm_x[1][d_base + tid],
++        sm_x[2][d_base + tid], sm_x[3][d_base + tid]);
++}
++
++}  // namespace tf_exl3
++
++extern "C" __global__ void __launch_bounds__(1024)
++tf_exl3_hc_norm_gates_mix_i8_m1_h(const tf_exl3::HcNormGatesMixArgs a) {
++    tf_exl3::hc_norm_gates_mix_i8_impl<1>(a);
++}
++
++extern "C" __global__ void __launch_bounds__(1024)
++tf_exl3_hc_norm_gates_mix_i8_m1_b(const tf_exl3::HcNormGatesMixArgs a) {
++    tf_exl3::hc_norm_gates_mix_i8_impl<2>(a);
++}
+diff --git a/zig/kernels/hip/exl3/plain_hc_norm_i8.hpp b/zig/kernels/hip/exl3/plain_hc_norm_i8.hpp
+index f59ade419..1c86972e2 100644
+--- a/zig/kernels/hip/exl3/plain_hc_norm_i8.hpp
++++ b/zig/kernels/hip/exl3/plain_hc_norm_i8.hpp
+@@ -345,3 +345,5 @@ __device__ __forceinline__ void hc_norm_gates_i8_body(const void* h_in, const vo
+ }
+ 
+ }  // namespace tf_exl3
++
++#include "exl3/plain_hc_fuse_i8.hpp"
+diff --git a/zig/kernels/hip/ops/draw.hpp b/zig/kernels/hip/ops/draw.hpp
+index 8389d9bcc..d75cc6008 100644
+--- a/zig/kernels/hip/ops/draw.hpp
++++ b/zig/kernels/hip/ops/draw.hpp
+@@ -121,16 +121,69 @@ __device__ __forceinline__ uint32_t order_key(uint16_t bits) {
+ }
+ 
+ // Row r's ks[r] largest by (value desc, id asc): two histograms of the k-th key, then one ordered compaction.
+-extern "C" __global__ void tf_topk(const uint16_t* logits, int n, const int* ks, int stride, int* ids, uint16_t* values) {
+-    const int r = blockIdx.x, k = ks[r];
+-    if (k <= 0) return;
+-    const uint16_t* row = logits + static_cast<long long>(r) * n;
++// Each thread takes V consecutive ids (V = 8: one 16-byte load), a wave adds equal keys to the histogram as one atomic,
++// and the compaction skips any stretch of ids with no pick after a single block vote.
++
++// One wave's buckets b (where `valid`) into hist, one LDS atomic for each distinct bucket.
++__device__ __forceinline__ void topk_hist_add(int* hist, uint32_t b, bool valid, int lane) {
++    unsigned long long act = __ballot(valid);
++    while (act) {
++        const int leader = __ffsll(act) - 1;
++        const uint32_t lb = __shfl(b, leader, 32);
++        const unsigned long long same = __ballot(valid && b == lb) & act;
++        if (lane == leader) atomicAdd(&hist[lb], __popcll(same));
++        act &= ~same;
++    }
++}
++
++template <int V>
++__device__ __forceinline__ void topk_load(const uint16_t* row, long long i0, int n, uint16_t (&bits)[V],
++                                          bool (&ok)[V]) {
++    if constexpr (V == 8) {
++        const bool in = i0 < n;
++        uint4 w = make_uint4(0, 0, 0, 0);
++        if (in) w = *reinterpret_cast<const uint4*>(row + i0);
++        const uint32_t u[4] = {w.x, w.y, w.z, w.w};
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            bits[j] = static_cast<uint16_t>((u[j >> 1] >> (16 * (j & 1))) & 0xffffu);
++            ok[j] = in;
++        }
++    } else {
++#pragma unroll
++        for (int j = 0; j < V; ++j) {
++            ok[j] = i0 + j < n;
++            bits[j] = ok[j] ? row[i0 + j] : 0;
++        }
++    }
++}
++
++// Inclusive scan of x over the wave's lanes.
++__device__ __forceinline__ int topk_wave_scan(int x, int lane) {
++#pragma unroll
++    for (int d = 1; d < 32; d <<= 1) {
++        const int y = __shfl_up(x, d, 32);
++        if (lane >= d) x += y;
++    }
++    return x;
++}
++
++template <int V>
++__device__ __forceinline__ void topk_row(const uint16_t* row, int n, int k, int* ids, uint16_t* values) {
+     __shared__ int hist[256];
+     __shared__ int pick[4];  // high byte, low byte, count above, count of the k-th key to take
+     __shared__ int wave_gt[kWaves], wave_eq[kWaves];
++    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
++    const int span = kThreads * V;
+     for (int i = threadIdx.x; i < 256; i += kThreads) hist[i] = 0;
+     __syncthreads();
+-    for (int i = threadIdx.x; i < n; i += kThreads) atomicAdd(&hist[order_key(row[i]) >> 8], 1);
++    for (int base = 0; base < n; base += span) {
++        uint16_t bits[V];
++        bool ok[V];
++        topk_load<V>(row, base + static_cast<long long>(threadIdx.x) * V, n, bits, ok);
++#pragma unroll
++        for (int j = 0; j < V; ++j) topk_hist_add(hist, order_key(bits[j]) >> 8, ok[j], lane);
++    }
+     __syncthreads();
+     if (threadIdx.x == 0) {
+         int above = 0, b = 255;
+@@ -142,50 +195,65 @@ extern "C" __global__ void tf_topk(const uint16_t* logits, int n, const int* ks,
+     for (int i = threadIdx.x; i < 256; i += kThreads) hist[i] = 0;
+     __syncthreads();
+     const uint32_t high = pick[0];
+-    for (int i = threadIdx.x; i < n; i += kThreads) {
+-        uint32_t key = order_key(row[i]);
+-        if ((key >> 8) == high) atomicAdd(&hist[key & 255u], 1);
++    for (int base = 0; base < n; base += span) {
++        uint16_t bits[V];
++        bool ok[V];
++        topk_load<V>(row, base + static_cast<long long>(threadIdx.x) * V, n, bits, ok);
++#pragma unroll
++        for (int j = 0; j < V; ++j) {
++            const uint32_t key = order_key(bits[j]);
++            topk_hist_add(hist, key & 255u, ok[j] && (key >> 8) == high, lane);
++        }
+     }
+     __syncthreads();
+     if (threadIdx.x == 0) {
+         int above = pick[2], b = 255;
+         for (; b > 0 && above + hist[b] < k; --b) above += hist[b];
+         pick[1] = b;
+-        pick[2] = above;       // the keys above the k-th
+-        pick[3] = k - above;   // how many of the k-th's to take, lowest ids first
++        pick[2] = above;      // the keys above the k-th
++        pick[3] = k - above;  // how many of the k-th's to take, lowest ids first
+     }
+     __syncthreads();
+     const uint32_t kth = (high << 8) | static_cast<uint32_t>(pick[1]);
+     const int above = pick[2], take = pick[3];
+     int seen_gt = 0, seen_eq = 0;
+-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+-    for (int base = 0; base < n; base += kThreads) {
+-        int i = base + threadIdx.x;
+-        uint16_t bits = i < n ? row[i] : 0;
+-        uint32_t key = order_key(bits);
+-        bool gt = i < n && key > kth, eq = i < n && key == kth;
+-        unsigned long long mg = __ballot(gt), me = __ballot(eq);
+-        unsigned long long below = (1ull << lane) - 1;
+-        if (lane == 0) {
+-            wave_gt[wave] = __popcll(mg);
+-            wave_eq[wave] = __popcll(me);
++    for (int base = 0; base < n; base += span) {
++        const long long i0 = base + static_cast<long long>(threadIdx.x) * V;
++        uint16_t bits[V];
++        bool ok[V];
++        topk_load<V>(row, i0, n, bits, ok);
++        int n_gt = 0, n_eq = 0;
++#pragma unroll
++        for (int j = 0; j < V; ++j) {
++            const uint32_t key = order_key(bits[j]);
++            n_gt += ok[j] && key > kth;
++            n_eq += ok[j] && key == kth;
++        }
++        if (!__syncthreads_or(n_gt | n_eq)) continue;  // no pick in these ids: nothing to place
++        const int s_gt = topk_wave_scan(n_gt, lane), s_eq = topk_wave_scan(n_eq, lane);
++        if (lane == 31) {
++            wave_gt[wave] = s_gt;
++            wave_eq[wave] = s_eq;
+         }
+         __syncthreads();
+-        int gt_before = seen_gt, eq_before = seen_eq;
++        int gt_at = seen_gt + s_gt - n_gt, eq_at = seen_eq + s_eq - n_eq;
+         for (int w = 0; w < wave; ++w) {
+-            gt_before += wave_gt[w];
+-            eq_before += wave_eq[w];
++            gt_at += wave_gt[w];
++            eq_at += wave_eq[w];
+         }
+-        if (gt) {
+-            int slot = gt_before + __popcll(mg & below);
+-            ids[r * stride + slot] = i;
+-            values[r * stride + slot] = bits;
+-        }
+-        if (eq) {
+-            int rank = eq_before + __popcll(me & below);
+-            if (rank < take) {
+-                ids[r * stride + above + rank] = i;
+-                values[r * stride + above + rank] = bits;
++#pragma unroll
++        for (int j = 0; j < V; ++j) {
++            const uint32_t key = order_key(bits[j]);
++            if (ok[j] && key > kth) {
++                ids[gt_at] = static_cast<int>(i0 + j);
++                values[gt_at] = bits[j];
++                ++gt_at;
++            } else if (ok[j] && key == kth) {
++                if (eq_at < take) {
++                    ids[above + eq_at] = static_cast<int>(i0 + j);
++                    values[above + eq_at] = bits[j];
++                }
++                ++eq_at;
+             }
+         }
+         for (int w = 0; w < kWaves; ++w) {
+@@ -197,4 +265,15 @@ extern "C" __global__ void tf_topk(const uint16_t* logits, int n, const int* ks,
+     }
+ }
+ 
++extern "C" __global__ void __launch_bounds__(kThreads)
++    tf_topk(const uint16_t* logits, int n, const int* ks, int stride, int* ids, uint16_t* values) {
++    const int r = blockIdx.x, k = ks[r];
++    if (k <= 0) return;
++    const uint16_t* row = logits + static_cast<long long>(r) * n;
++    int* out_ids = ids + static_cast<long long>(r) * stride;
++    uint16_t* out_vals = values + static_cast<long long>(r) * stride;
++    if (n % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) topk_row<8>(row, n, k, out_ids, out_vals);
++    else topk_row<1>(row, n, k, out_ids, out_vals);
++}
++
+ }  // namespace
+diff --git a/zig/src/core/contract/hip_records_draft.zig b/zig/src/core/contract/hip_records_draft.zig
+index 14273aeb3..359fbd1d0 100644
+--- a/zig/src/core/contract/hip_records_draft.zig
++++ b/zig/src/core/contract/hip_records_draft.zig
+@@ -17,6 +17,6 @@ pub const records = [_]Record{
+     drafter("ring_put", 256, .{ .{ 12, 23, 0 }, .{ 11, 23, 0 }, .{ 11, 23, 0 }, .{ 11, 27, 0 } }),
+     drafter("dyn_conv", 256, .{ .{ 12, 38, 0 }, .{ 11, 38, 0 }, .{ 11, 38, 0 }, .{ 11, 38, 0 } }),
+     drafter("mask_rows", 256, .{ .{ 5, 24, 0 }, .{ 6, 24, 0 }, .{ 6, 24, 0 }, .{ 6, 28, 0 } }),
+-    drafter("attn_partial", 128, .{ .{ 213, 51, 3616 }, .{ 213, 51, 3616 }, .{ 213, 51, 3616 }, .{ 212, 56, 3616 } }),
++    drafter("attn_partial", 128, .{ .{ 102, 55, 28928 }, .{ 102, 55, 28928 }, .{ 102, 55, 28928 }, .{ 101, 57, 28928 } }),
+     drafter("attn_merge", 32, .{ .{ 21, 19, 0 }, .{ 21, 19, 0 }, .{ 19, 20, 0 }, .{ 19, 20, 0 } }),
+ };
+diff --git a/zig/src/core/contract/hip_records_exl3.zig b/zig/src/core/contract/hip_records_exl3.zig
+index 1eda0896c..7cb131888 100644
+--- a/zig/src/core/contract/hip_records_exl3.zig
++++ b/zig/src/core/contract/hip_records_exl3.zig
+@@ -68,6 +68,8 @@ pub const records = [_]Record{
+     launch("tf_exl3_hc_gates_i8_m16", 128, 0, .{ .{ 165, 96, 1024 }, .{ 165, 96, 1024 }, .{ 165, 96, 1024 }, .{ 165, 96, 1024 } }),
+     launch("tf_exl3_hc_norm_gates_i8_m1", 128, 0, .{ .{ 118, 58, 224 }, .{ 117, 58, 224 }, .{ 117, 58, 224 }, .{ 117, 58, 224 } }),
+     launch("tf_exl3_hc_norm_gates_i8_m16", 128, 0, .{ .{ 165, 51, 256 }, .{ 128, 51, 256 }, .{ 128, 51, 256 }, .{ 128, 53, 256 } }),
++    launch("tf_exl3_hc_norm_gates_mix_i8_m1_h", 1024, 0, .{ .{ 62, 32, 32836 }, .{ 94, 34, 32836 }, .{ 94, 32, 32836 }, .{ 89, 30, 32836 } }),
++    launch("tf_exl3_hc_norm_gates_mix_i8_m1_b", 1024, 0, .{ .{ 62, 34, 32836 }, .{ 94, 34, 32836 }, .{ 94, 32, 32836 }, .{ 89, 30, 32836 } }),
+     launch("tf_exl3_hc_mix_i8_m1", 256, 0, .{ .{ 57, 30, 0 }, .{ 57, 30, 0 }, .{ 57, 30, 0 }, .{ 57, 32, 0 } }),
+     launch("tf_exl3_hc_mix_i8_m16", 256, 0, .{ .{ 61, 38, 8192 }, .{ 61, 38, 8192 }, .{ 61, 38, 8192 }, .{ 61, 38, 8192 } }),
+     launch("tf_exl3_plain_col_i8_m1", 128, 0, .{ .{ 42, 28, 16 }, .{ 43, 28, 16 }, .{ 43, 28, 16 }, .{ 42, 26, 16 } }),
+@@ -153,18 +155,19 @@ pub const records = [_]Record{
+     launch("tf_exl3_experts_gateup_m16", 128, 0, .{ .{ 216, 47, 8192 }, .{ 215, 47, 8192 }, .{ 215, 47, 8192 }, .{ 213, 46, 8192 } }),
+     launch("tf_exl3_experts_down_m16", 128, 0, .{ .{ 217, 49, 8192 }, .{ 216, 51, 8192 }, .{ 216, 51, 8192 }, .{ 214, 51, 8192 } }),
+     launch("tf_exl3_experts_gateup_epilogue", 128, 0, .{ .{ 43, 27, 0 }, .{ 38, 28, 0 }, .{ 38, 28, 0 }, .{ 38, 28, 0 } }),
+-    launch("tf_exl3_moe_gateup_fused_m1", 256, 0, .{ .{ 57, 66, 4104 }, .{ 56, 66, 4104 }, .{ 56, 66, 4104 }, .{ 56, 66, 4104 } }),
++    launch("tf_exl3_moe_gateup_fused_m1", 256, 0, .{ .{ 57, 66, 4100 }, .{ 56, 66, 4100 }, .{ 56, 66, 4100 }, .{ 56, 66, 4100 } }),
+     launch("tf_exl3_moe_down_fused_m1", 128, 0, .{ .{ 75, 52, 2048 }, .{ 75, 54, 2048 }, .{ 75, 54, 2048 }, .{ 73, 54, 2048 } }),
+     launch("tf_exl3_moe_down_sk2_m1", 128, 0, .{ .{ 55, 28, 1024 }, .{ 54, 28, 1024 }, .{ 54, 28, 1024 }, .{ 54, 27, 1024 } }),
+-    launch("tf_exl3_moe_down_sk2_combine_m1", 128, 0, .{ .{ 55, 37, 2052 }, .{ 54, 37, 2052 }, .{ 54, 38, 2052 }, .{ 54, 36, 2052 } }),
++    launch("tf_exl3_moe_down_sk2_combine_m1", 128, 0, .{ .{ 61, 38, 2052 }, .{ 59, 38, 2052 }, .{ 59, 38, 2052 }, .{ 59, 40, 2052 } }),
+     launch("tf_exl3_dense_rot_sk_gnorm_k8_m1", 256, 0, .{ .{ 48, 49, 8196 }, .{ 47, 51, 8196 }, .{ 47, 51, 8196 }, .{ 47, 50, 8196 } }),
+     launch("tf_exl3_dense_rot_sk_gnorm_k12_m1", 256, 0, .{ .{ 79, 48, 8196 }, .{ 81, 50, 8196 }, .{ 81, 50, 8196 }, .{ 81, 49, 8196 } }),
+     launch("tf_exl3_dense_rot_sk_gnorm_k16_m1", 256, 0, .{ .{ 51, 49, 8196 }, .{ 50, 51, 8196 }, .{ 50, 51, 8196 }, .{ 50, 50, 8196 } }),
+     launch("tf_exl3_moe_finish_combine_m1", 512, 0, .{ .{ 17, 22, 8192 }, .{ 16, 18, 8192 }, .{ 16, 21, 8192 }, .{ 16, 20, 8192 } }),
+     launch("tf_exl3_moe_combine_m1", 128, 0, .{ .{ 12, 14, 0 }, .{ 12, 18, 0 }, .{ 12, 12, 0 }, .{ 12, 12, 0 } }),
+-    launch("tf_exl3_moe_gateup_fused_m4", 128, 0, .{ .{ 204, 90, 16384 }, .{ 203, 90, 16384 }, .{ 201, 91, 16384 }, .{ 199, 93, 16384 } }),
+-    launch("tf_exl3_moe_down_fused_m4", 128, 0, .{ .{ 205, 99, 8192 }, .{ 202, 98, 8192 }, .{ 201, 99, 8192 }, .{ 199, 100, 8192 } }),
+-    launch("tf_exl3_moe_gateup_fused_m16", 128, 0, .{ .{ 221, 68, 8192 }, .{ 215, 70, 8192 }, .{ 215, 72, 8192 }, .{ 217, 71, 8192 } }),
++    launch("tf_exl3_moe_gateup_fused_m4", 256, 16384, .{ .{ 237, 102, 0 }, .{ 188, 106, 0 }, .{ 187, 106, 0 }, .{ 187, 106, 0 } }),
++    launch("tf_exl3_moe_down_fused_m4", 256, 16384, .{ .{ 212, 107, 0 }, .{ 189, 107, 0 }, .{ 189, 107, 0 }, .{ 189, 107, 0 } }),
++    launch("tf_exl3_moe_gateup_fused_m16", 512, 16384, .{ .{ 221, 107, 0 }, .{ 187, 107, 0 }, .{ 187, 107, 0 }, .{ 187, 107, 0 } }),
++    launch("tf_exl3_moe_down_fused_m16", 512, 16384, .{ .{ 222, 107, 0 }, .{ 189, 107, 0 }, .{ 189, 107, 0 }, .{ 189, 107, 0 } }),
+     gfx12("tf_exl3_mm16_k12_w4", 256, .{ 83, 48, 20740 }),
+     gfx12("tf_exl3_mm16_rot_k12_w4", 256, .{ 84, 59, 20740 }),
+     gfx12("tf_exl3_mm16_k16_w4", 256, .{ 83, 48, 20740 }),
+@@ -179,7 +182,7 @@ pub const records = [_]Record{
+     gfx12("tf_exl3_head_screen_m1", 128, .{ 29, 34, 144 }),
+     gfx12("tf_exl3_head_screen_m4", 128, .{ 44, 62, 576 }),
+     gfx12("tf_exl3_head_screen_m8", 128, .{ 81, 102, 1152 }),
+-    gfx12("tf_exl3_head_screen_pick", 1024, .{ 17, 14, 260 }),
++    gfx12("tf_exl3_head_screen_pick", 512, .{ 33, 85, 1696 }),
+     gfx12("tf_exl3_router16_f32_h", 512, .{ 54, 65, 16400 }),
+     gfx12("tf_exl3_router16_f32_b", 512, .{ 56, 65, 16400 }),
+     gfx12("tf_exl3_router16_f16_h", 512, .{ 54, 65, 16400 }),
+diff --git a/zig/src/families/flashnext/hip/anchor.zig b/zig/src/families/flashnext/hip/anchor.zig
+index 32c2480cf..ce0ad684a 100644
+--- a/zig/src/families/flashnext/hip/anchor.zig
++++ b/zig/src/families/flashnext/hip/anchor.zig
+@@ -37,7 +37,7 @@ pub const StreamBuf = struct {
+     kept: [2]hip.DeviceBuffer,
+     samples: hip.DeviceBuffer,
+     pending_kept: usize = 0,
+-    pending_idx: [max_window]u32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 },
++    pending_idx: [max_window]u32 = std.simd.iota(u32, max_window),
+     last_rows: usize = 0,
+     write_buf: u1 = 0,
+ 
+diff --git a/zig/src/families/flashnext/hip/cache.zig b/zig/src/families/flashnext/hip/cache.zig
+index 1ad5cae27..82db6336f 100644
+--- a/zig/src/families/flashnext/hip/cache.zig
++++ b/zig/src/families/flashnext/hip/cache.zig
+@@ -6,8 +6,8 @@ const kv_tier = @import("../kv_tier_store.zig");
+ 
+ const Dims = model.Dims;
+ 
+-/// Most rows a verified window holds: the pending token and up to seven drafts (copies use the width; MTP drafts 3).
+-pub const max_window = 8;
++/// Most rows a verified window holds: the pending token and up to 15 drafts (copies use the width; MTP drafts 3).
++pub const max_window = 16;
+ 
+ /// Ring slots kept for unpooled raw indexer keys: holds any open block prefix plus a full verify window.
+ pub fn rawCap(ratio: usize) usize {
+@@ -404,7 +404,7 @@ test "a stream's bytes at tp 4: 12 sparse layers' caches, 36 DeltaNet states and
+     try std.testing.expectEqual(@as(usize, 12 * per_layer + 36 * linear + 9 * 10240 * 2), l.bytes());
+ }
+ 
+-test "a window's snapshots hold eight rows at tp 4: the pending token and seven copied or drafted ones" {
++test "a window's snapshots hold max_window rows at tp 4: the pending token and its copied or drafted ones" {
+     const config = @import("../config.zig");
+     var c = try config.parse(std.testing.allocator, @embedFile("../fixtures/config.json"));
+     defer c.deinit();
+@@ -413,8 +413,8 @@ test "a window's snapshots hold eight rows at tp 4: the pending token and seven
+     for (&kinds, 0..) |*k, i| k.* = (try c.kind(i)) == .linear_attention;
+     const l = Layout.of(d, &kinds, 4096, .f16);
+     const linear = 3 * 2560 * 4 + 12 * 128 * 128 * 4;
+-    try std.testing.expectEqual(@as(usize, 8 * 36 * linear), l.windowBytes());
+-    try std.testing.expectEqual(l.tail_bytes + 8 * (l.tail_bytes / l.tail_rows), l.cinBytes());
++    try std.testing.expectEqual(@as(usize, max_window * 36 * linear), l.windowBytes());
++    try std.testing.expectEqual(l.tail_bytes + max_window * (l.tail_bytes / l.tail_rows), l.cinBytes());
+ }
+ 
+ test "fp16 DeltaNet state halves state_bytes when policy selects gdn_state=f16" {
+diff --git a/zig/src/families/flashnext/hip/engine.zig b/zig/src/families/flashnext/hip/engine.zig
+index 48a083e44..ca01fcd36 100644
+--- a/zig/src/families/flashnext/hip/engine.zig
++++ b/zig/src/families/flashnext/hip/engine.zig
+@@ -198,10 +198,12 @@ pub const Engine = struct {
+         e.qk = w;
+         errdefer for (&e.qk) |*b| b.free();
+         e.weights.model.qk = .{ .q = e.qk[0].base(), .k = e.qk[1].base(), .eps = c.eps };
+-        e.idx_work = try hip.DeviceBuffer.alloc(&e.driver, mixers.slice_rows * hip.Launcher.fn_idx_sel_work_bytes);
++        const hc_work_off = std.mem.alignForward(usize, mixers.slice_rows * hip.Launcher.fn_idx_sel_work_bytes, 128);
++        e.idx_work = try hip.DeviceBuffer.alloc(&e.driver, hc_work_off + hip.exl3.hc_plain.hc_fuse_work_bytes);
+         errdefer e.idx_work.free();
+         try e.idx_work.fill8(0);
+         e.weights.model.idx_work = e.idx_work.base();
++        e.weights.model.hc_work = e.idx_work.base() + hc_work_off;
+         e.host = .{ .gpa = gpa, .d = &e.driver, .staging = try hip.HostBuffer.alloc(&e.driver, staging_bytes), .tables = &e.tables };
+         errdefer e.host.staging.free();
+         e.eos = e.tables.hasher.ref.eos;
+diff --git a/zig/src/families/flashnext/hip/facts.zig b/zig/src/families/flashnext/hip/facts.zig
+index e635fd8dd..cafeaee25 100644
+--- a/zig/src/families/flashnext/hip/facts.zig
++++ b/zig/src/families/flashnext/hip/facts.zig
+@@ -4,8 +4,15 @@ const lanes = @import("lanes");
+ const hip = @import("hip");
+ const cache = @import("cache.zig");
+ 
+-/// MTP drafts the HIP head takes at most: the window's rows less its pending token.
+-pub const mtp_max_drafts: u32 = cache.max_window - 1;
++/// MTP drafts the HIP head chains at most; copies alone fill the rest of a 16-row window.
++pub const mtp_max_drafts: u32 = 7;
++
++/// A stream's rows in a shared round at most: its pending row and three copies or head drafts fit with room.
++const shared_window = 8;
++
++comptime {
++    if (mtp_max_drafts >= cache.max_window) @compileError("the head's drafts and the pending token must fit a window");
++}
+ 
+ /// The policy's `--mtp-drafts` capped at the head's.
+ pub fn capDrafts(asked: u8) u32 {
+@@ -18,9 +25,9 @@ const shared_copy_rows = 4;
+ /// Most head drafts a stream chains in a shared round; a lone stream chains the policy's drafts.
+ pub const shared_chain_drafts = 3;
+ 
+-/// A shared forward's rows at most: EXL3 rounds stay on the 1..128-row decode kernels, so x16 rounds as x1 does.
++/// A shared forward's rows: a lone window, else shared_window a stream; EXL3 stays on the 1..128-row decode kernels.
+ pub fn sharedRows(exact_width: u32, streams: usize, exl3: bool) u32 {
+-    const all: u32 = @intCast(exact_width * streams);
++    const all: u32 = @max(exact_width, @as(u32, @intCast(@min(exact_width, shared_window) * streams)));
+     if (!exl3) return all;
+     return @intCast(@max(streams, @min(all, hip.ops.exl3.decode_max_rows)));
+ }
+@@ -51,7 +58,7 @@ test "the shared round's copy window: the lane core takes three copies, a lone s
+     var cfg = try lanes.Config.init(a, cfg_facts, cache.max_window, cache.max_window - 1);
+     defer cfg.deinit(a);
+     try std.testing.expectEqual(@as(u32, 3), cfg.first_copy);
+-    try std.testing.expectEqual(@as(u32, 7), cfg.max_copy);
++    try std.testing.expectEqual(@as(u32, cache.max_window - 1), cfg.max_copy);
+     try std.testing.expectEqual(@as(u32, 4), cfg.base_width);
+ }
+ 
+@@ -81,7 +88,8 @@ test "EXL3 shared rounds stay on the decode kernels' rows; other formats take ev
+     try std.testing.expectEqual(@as(u32, 128), sharedRows(cache.max_window, 16, false));
+     try std.testing.expectEqual(@as(u32, 128), sharedRows(cache.max_window, 16, true));
+     try std.testing.expectEqual(@as(u32, 16), sharedRows(cache.max_window, 2, true));
+-    try std.testing.expectEqual(@as(u32, 8), sharedRows(cache.max_window, 1, true));
++    try std.testing.expectEqual(@as(u32, 16), sharedRows(cache.max_window, 1, true));
++    try std.testing.expectEqual(@as(u32, 64), sharedRows(cache.max_window, 8, false));
+     try std.testing.expectEqual(@as(u32, 128), sharedRows(cache.max_window, 24, true));
+ }
+ 
+diff --git a/zig/src/families/flashnext/hip/hc.zig b/zig/src/families/flashnext/hip/hc.zig
+index 598e3a2e1..4058a21a7 100644
+--- a/zig/src/families/flashnext/hip/hc.zig
++++ b/zig/src/families/flashnext/hip/hc.zig
+@@ -296,6 +296,34 @@ pub fn hcPreNorm(
+ ) !void {
+     const d = m.dims;
+     const kind = @backingInt(m.act);
++    if (rows == 1 and m.hc_work != 0 and hc.i8.down_hi == 0 and hc.i8.up_hi == 0 and
++        d.hidden == 2048 and d.streams == 4 and d.low == 256 and hc.up.k == 256 and
++        (hc.down.n == 256 or hc.down.n == 260) and (inj_out == null or hc.down.n == 260) and
++        (kind == 1 or kind == 2))
++    {
++        try hip.exl3.hc_plain.hcNormGatesMixI8(
++            o.l,
++            h_in.ptr,
++            if (branch) |b| b.ptr else 0,
++            if (inj_in) |i| i.ptr else 0,
++            if (branch != null) h_out.ptr else 0,
++            x.ptr,
++            hc.scale,
++            d.eps,
++            hc.i8.down_q,
++            hc.i8.down_sc,
++            hc.i8.up_q,
++            hc.i8.up_sc,
++            act.ptr,
++            if (inj_out) |i| i.ptr else 0,
++            mixed.ptr,
++            m.hc_work,
++            kind,
++            hc.down.n,
++            o.stream,
++        );
++        return;
++    }
+     if (hc.i8.down_hi != 0) {
+         try hip.exl3.hcNormGatesQ6(
+             o.l,
+diff --git a/zig/src/families/flashnext/hip/model.zig b/zig/src/families/flashnext/hip/model.zig
+index 1f7fce292..6eff849d5 100644
+--- a/zig/src/families/flashnext/hip/model.zig
++++ b/zig/src/families/flashnext/hip/model.zig
+@@ -159,6 +159,8 @@ pub const Model = struct {
+     anchor: ?*@import("anchor.zig").State = null,
+     /// Zeroed multi-WG indexer select scratch (`slice_rows * idx_sel_work_bytes`), self-cleared on each select.
+     idx_work: u64 = 0,
++    /// Zeroed workspace (128B flags + 516 KiB fp32 partials) for zero-spin-wait M=1 HC fusion.
++    hc_work: u64 = 0,
+     /// Load-time sparse KV placement (`device`: flat device KV, zero overhead; `host`/`nvme`: tiered).
+     kv_tier: hip.Policy.KvTier = .device,
+     /// Load-time DeltaNet recurrent state dtype (true: fp16 state, false: fp32 state).
+diff --git a/zig/src/families/flashnext/hip/state_test.zig b/zig/src/families/flashnext/hip/state_test.zig
+index 4863acd54..dc8abd420 100644
+--- a/zig/src/families/flashnext/hip/state_test.zig
++++ b/zig/src/families/flashnext/hip/state_test.zig
+@@ -382,7 +382,7 @@ test "anchor keepWindows records pending chain/tree paths, toggles ping-pong, an
+         },
+         .samples = .{ .r = undefined, .ptr = @ptrFromInt(0x3000), .len = 0 },
+     }};
+-    var host_mem: [4096]u8 align(16) = @splat(0);
++    var host_mem: [8192]u8 align(16) = @splat(0);
+     var st: anchor.State = undefined;
+     st.slots = &slots;
+     st.host = .{ .r = undefined, .bytes = &host_mem };
+diff --git a/zig/src/hip/kernel_tests.zig b/zig/src/hip/kernel_tests.zig
+index c1c33e932..96499ea03 100644
+--- a/zig/src/hip/kernel_tests.zig
++++ b/zig/src/hip/kernel_tests.zig
+@@ -81,10 +81,12 @@ test {
+     _ = @import("kernel_tests/exl3_verify.zig");
+     _ = @import("kernel_tests/exl3_head_screen.zig");
+     _ = @import("kernel_tests/lane_n_cuts.zig");
++    _ = @import("kernel_tests/hc_nowait.zig");
+     _ = @import("kernel_tests/lane_n_rc2.zig");
+     _ = @import("kernel_tests/lane_b2_hc_verify.zig");
+     _ = @import("kernel_tests/lane_a2_mm16.zig");
+     _ = @import("kernel_tests/router_verify.zig");
++    _ = @import("kernel_tests/lane_k2_moe_verify.zig");
+     _ = @import("kernel_tests/dsv41.zig");
+     _ = @import("kernel_tests/ops.zig");
+     _ = @import("kernel_tests/conv_split.zig");
+diff --git a/zig/src/hip/kernel_tests/hc_nowait.zig b/zig/src/hip/kernel_tests/hc_nowait.zig
+new file mode 100644
+index 000000000..f8059fde4
+--- /dev/null
++++ b/zig/src/hip/kernel_tests/hc_nowait.zig
+@@ -0,0 +1,258 @@
++//! Zero-spin-wait one-launch M=1 HC fusion (`hcNormGatesMixI8`): 0-ULP bit-exact vs 2-launch M=1 and M=16.
++const std = @import("std");
++const rig = @import("rig.zig");
++const exl3 = @import("../launches/exl3_plain.zig");
++
++const Rig = rig.Rig;
++const gpa = rig.gpa;
++const at = rig.at;
++
++fn fillU16(n: usize, kind: c_int, seed: u64) ![]u16 {
++    const out = try gpa.alloc(u16, n);
++    var rng = rig.Rng{ .state = seed };
++    for (out) |*v| {
++        const x: f32 = (rng.unit() * 2.0 - 1.0) * 0.6;
++        v.* = if (kind == 2) rig.bf16Bits(x) else rig.f16Bits(x);
++    }
++    return out;
++}
++
++fn fillF32(n: usize, lo: f32, hi: f32, seed: u64) ![]f32 {
++    const out = try gpa.alloc(f32, n);
++    var rng = rig.Rng{ .state = seed };
++    for (out) |*v| v.* = lo + rng.unit() * (hi - lo);
++    return out;
++}
++
++fn fillI8(n: usize, seed: u64) ![]i8 {
++    const out = try gpa.alloc(i8, n);
++    var rng = rig.Rng{ .state = seed };
++    for (out) |*v| {
++        const r = @as(i32, @intFromFloat(@round((rng.unit() * 2.0 - 1.0) * 125.0)));
++        v.* = @intCast(std.math.clamp(r, -125, 125));
++    }
++    return out;
++}
++
++fn checkCase(t: *Rig, kind: c_int, has_branch: bool, n_down: usize, seed: u64) !void {
++    const dims: usize = 2048;
++    const streams: usize = 4;
++    const k_wide: usize = dims * streams;
++    const low: usize = 256;
++    const rows16: usize = 16;
++    const eps: f32 = 1e-6;
++    const has_inj = (n_down == 260);
++
++    const h_in = try fillU16(rows16 * k_wide, kind, seed + 1);
++    defer gpa.free(h_in);
++    const branch = try fillU16(rows16 * dims, kind, seed + 2);
++    defer gpa.free(branch);
++    const inj_in = try fillU16(rows16 * streams, kind, seed + 3);
++    defer gpa.free(inj_in);
++    const scale = try fillF32(k_wide, 0.5, 1.5, seed + 4);
++    defer gpa.free(scale);
++    const dn_q = try fillI8(n_down * k_wide, seed + 5);
++    defer gpa.free(dn_q);
++    const dn_sc = try fillF32(n_down * (k_wide / 128), 0.001, 0.005, seed + 6);
++    defer gpa.free(dn_sc);
++    const up_q = try fillI8(k_wide * low, seed + 7);
++    defer gpa.free(up_q);
++    const up_sc = try fillF32(k_wide * (low / 128), 0.001, 0.005, seed + 8);
++    defer gpa.free(up_sc);
++
++    var dh = try t.upload(h_in);
++    defer dh.free();
++    var db = try t.upload(branch);
++    defer db.free();
++    var dinj_in = try t.upload(inj_in);
++    defer dinj_in.free();
++    var dsc = try t.upload(scale);
++    defer dsc.free();
++    var ddn_q = try t.upload(dn_q);
++    defer ddn_q.free();
++    var ddn_sc = try t.upload(dn_sc);
++    defer ddn_sc.free();
++    var dup_q = try t.upload(up_q);
++    defer dup_q.free();
++    var dup_sc = try t.upload(up_sc);
++    defer dup_sc.free();
++
++    var dwork = try t.alloc(exl3.hc_fuse_work_bytes);
++    defer dwork.free();
++    try dwork.fill8(0);
++
++    // 1) Reference 2-launch M=1
++    var dh1 = try t.alloc(k_wide * 2);
++    defer dh1.free();
++    var dx1 = try t.alloc(k_wide * 2);
++    defer dx1.free();
++    var dact1 = try t.alloc(low * 2);
++    defer dact1.free();
++    var dinj1 = try t.alloc(streams * 2);
++    defer dinj1.free();
++    var dmix1 = try t.alloc(dims * 2);
++    defer dmix1.free();
++    try dh1.fill8(0);
++    try dinj1.fill8(0);
++
++    try exl3.hcNormGatesI8(
++        &t.on,
++        at(dh),
++        if (has_branch) at(db) else 0,
++        if (has_branch) at(dinj_in) else 0,
++        if (has_branch) at(dh1) else 0,
++        at(dx1),
++        at(dsc),
++        eps,
++        at(ddn_q),
++        at(ddn_sc),
++        at(dact1),
++        if (has_inj) at(dinj1) else 0,
++        kind,
++        1,
++        n_down,
++        low,
++        t.stream.handle,
++    );
++    try exl3.hcMixI8(&t.on, at(dact1), kind, at(dup_q), at(dup_sc), at(dx1), at(dmix1), kind, 1, streams, dims, low, t.stream.handle);
++
++    // 2) Reference 2-launch M=16 (verify row 0 invariance M=1 == M=16)
++    var dh16 = try t.alloc(rows16 * k_wide * 2);
++    defer dh16.free();
++    var dx16 = try t.alloc(rows16 * k_wide * 2);
++    defer dx16.free();
++    var dact16 = try t.alloc(rows16 * low * 2);
++    defer dact16.free();
++    var dinj16 = try t.alloc(rows16 * streams * 2);
++    defer dinj16.free();
++    var dmix16 = try t.alloc(rows16 * dims * 2);
++    defer dmix16.free();
++    try dh16.fill8(0);
++    try dinj16.fill8(0);
++
++    try exl3.hcNormGatesI8(
++        &t.on,
++        at(dh),
++        if (has_branch) at(db) else 0,
++        if (has_branch) at(dinj_in) else 0,
++        if (has_branch) at(dh16) else 0,
++        at(dx16),
++        at(dsc),
++        eps,
++        at(ddn_q),
++        at(ddn_sc),
++        at(dact16),
++        if (has_inj) at(dinj16) else 0,
++        kind,
++        rows16,
++        n_down,
++        low,
++        t.stream.handle,
++    );
++    try exl3.hcMixI8(&t.on, at(dact16), kind, at(dup_q), at(dup_sc), at(dx16), at(dmix16), kind, rows16, streams, dims, low, t.stream.handle);
++
++    // 3) Zero-spin-wait fused M=1 (3 back-to-back launches proving replay safety & self-cleared flags)
++    var dhf = try t.alloc(k_wide * 2);
++    defer dhf.free();
++    var dxf = try t.alloc(k_wide * 2);
++    defer dxf.free();
++    var dactf = try t.alloc(low * 2);
++    defer dactf.free();
++    var dinjf = try t.alloc(streams * 2);
++    defer dinjf.free();
++    var dmixf = try t.alloc(dims * 2);
++    defer dmixf.free();
++    try dhf.fill8(0);
++    try dinjf.fill8(0);
++
++    for (0..3) |_| {
++        try exl3.hcNormGatesMixI8(
++            &t.on,
++            at(dh),
++            if (has_branch) at(db) else 0,
++            if (has_branch) at(dinj_in) else 0,
++            if (has_branch) at(dhf) else 0,
++            at(dxf),
++            at(dsc),
++            eps,
++            at(ddn_q),
++            at(ddn_sc),
++            at(dup_q),
++            at(dup_sc),
++            at(dactf),
++            if (has_inj) at(dinjf) else 0,
++            at(dmixf),
++            at(dwork),
++            kind,
++            n_down,
++            t.stream.handle,
++        );
++    }
++    try t.stream.synchronize();
++
++    const h1 = try rig.download(u16, dh1);
++    defer gpa.free(h1);
++    const x1 = try rig.download(u16, dx1);
++    defer gpa.free(x1);
++    const a1 = try rig.download(u16, dact1);
++    defer gpa.free(a1);
++    const inj1 = try rig.download(u16, dinj1);
++    defer gpa.free(inj1);
++    const m1 = try rig.download(u16, dmix1);
++    defer gpa.free(m1);
++
++    const h16 = try rig.download(u16, dh16);
++    defer gpa.free(h16);
++    const x16 = try rig.download(u16, dx16);
++    defer gpa.free(x16);
++    const a16 = try rig.download(u16, dact16);
++    defer gpa.free(a16);
++    const inj16 = try rig.download(u16, dinj16);
++    defer gpa.free(inj16);
++    const m16 = try rig.download(u16, dmix16);
++    defer gpa.free(m16);
++
++    const hf = try rig.download(u16, dhf);
++    defer gpa.free(hf);
++    const xf = try rig.download(u16, dxf);
++    defer gpa.free(xf);
++    const af = try rig.download(u16, dactf);
++    defer gpa.free(af);
++    const injf = try rig.download(u16, dinjf);
++    defer gpa.free(injf);
++    const mf = try rig.download(u16, dmixf);
++    defer gpa.free(mf);
++
++    if (has_branch) {
++        try std.testing.expectEqualSlices(u16, h1, hf);
++        try std.testing.expectEqualSlices(u16, h16[0..k_wide], hf);
++    }
++    try std.testing.expectEqualSlices(u16, x1, xf);
++    try std.testing.expectEqualSlices(u16, x16[0..k_wide], xf);
++    try std.testing.expectEqualSlices(u16, a1, af);
++    try std.testing.expectEqualSlices(u16, a16[0..low], af);
++    if (has_inj) {
++        try std.testing.expectEqualSlices(u16, inj1, injf);
++        try std.testing.expectEqualSlices(u16, inj16[0..streams], injf);
++    }
++    try std.testing.expectEqualSlices(u16, m1, mf);
++    try std.testing.expectEqualSlices(u16, m16[0..dims], mf);
++
++    const work_u32 = try rig.download(u32, dwork);
++    defer gpa.free(work_u32);
++    try std.testing.expectEqual(@as(u32, 0), work_u32[0]);
++    try std.testing.expectEqual(@as(u32, 0), work_u32[1]);
++}
++
++test "exl3 hc_nowait: zero-spin-wait M=1 fused HC matches 2-launch M=1 and M=16 bit-exact (bf16 & f16)" {
++    const t = try Rig.open(1 << 20);
++    defer t.close();
++    if (!t.on.hc_i8) return;
++
++    try checkCase(t, 2, true, 260, 0x1111);
++    try checkCase(t, 2, false, 260, 0x2222);
++    try checkCase(t, 2, true, 256, 0x3333);
++    try checkCase(t, 2, false, 256, 0x4444);
++    try checkCase(t, 1, true, 260, 0x5555);
++    try checkCase(t, 1, false, 256, 0x6666);
++}
+diff --git a/zig/src/hip/kernel_tests/lane_k2_moe_verify.zig b/zig/src/hip/kernel_tests/lane_k2_moe_verify.zig
+new file mode 100644
+index 000000000..2791db862
+--- /dev/null
++++ b/zig/src/hip/kernel_tests/lane_k2_moe_verify.zig
+@@ -0,0 +1,274 @@
++//! Lane K2 GPU check: single-stream multi-row verify MoE (M = 2..16) matches M = 1 bit-for-bit across all widths.
++const std = @import("std");
++const core = @import("core");
++const rig = @import("rig.zig");
++const exl3_test = @import("exl3.zig");
++const exl3 = @import("../launches/exl3.zig");
++const moe = @import("../launches/exl3_moe.zig");
++
++const fmt = core.exl3_format;
++const Rig = rig.Rig;
++const DeviceBuffer = @import("../memory.zig").DeviceBuffer;
++const gpa = rig.gpa;
++const at = rig.at;
++
++const Fixture = struct {
++    e_routed: usize,
++    top_k: usize,
++    d: usize,
++    inter: usize,
++    sk: usize,
++    limit: f32,
++    bufs: std.ArrayList(DeviceBuffer) = .empty,
++    suh_g: u64 = 0,
++    suh_u: u64 = 0,
++    svh_g: u64 = 0,
++    svh_u: u64 = 0,
++    suh_d: u64 = 0,
++    svh_d: u64 = 0,
++    tp_g: u64 = 0,
++    tp_u: u64 = 0,
++    tp_d: u64 = 0,
++    k2_d: u64 = 0,
++
++    fn keep(f: *Fixture, b: DeviceBuffer) !u64 {
++        try f.bufs.append(gpa, b);
++        return at(b);
++    }
++
++    fn deinit(f: *Fixture) void {
++        for (f.bufs.items) |*b| b.free();
++        f.bufs.deinit(gpa);
++    }
++
++    fn init(t: *Rig, rng: *rig.Rng, e_routed: usize, top_k: usize, d: usize, inter: usize, sk: usize, limit: f32, widths: []const u32) !Fixture {
++        var f: Fixture = .{ .e_routed = e_routed, .top_k = top_k, .d = d, .inter = inter, .sk = sk, .limit = limit };
++        errdefer f.deinit();
++        const e_tot = e_routed + 1;
++        for ([_]struct { ptr: *u64, len: usize }{
++            .{ .ptr = &f.suh_g, .len = d },
++            .{ .ptr = &f.suh_u, .len = d },
++            .{ .ptr = &f.svh_g, .len = inter },
++            .{ .ptr = &f.svh_u, .len = inter },
++            .{ .ptr = &f.suh_d, .len = inter },
++            .{ .ptr = &f.svh_d, .len = d },
++        }) |item| {
++            const h = try exl3_test.randomHalves(rng, e_tot * item.len);
++            defer gpa.free(h);
++            item.ptr.* = try f.keep(try t.upload(h));
++        }
++        const tp_g = try gpa.alloc(u64, e_tot);
++        defer gpa.free(tp_g);
++        const tp_u = try gpa.alloc(u64, e_tot);
++        defer gpa.free(tp_u);
++        const tp_d = try gpa.alloc(u64, e_tot);
++        defer gpa.free(tp_d);
++        const k2s = try gpa.alloc(i32, e_tot);
++        defer gpa.free(k2s);
++        for (0..e_tot) |e| {
++            const k2: u32 = widths[e];
++            const w = fmt.Width{ .halves = @intCast(k2) };
++            const wg = try exl3_test.randomTrellis(rng, w, d, inter);
++            defer gpa.free(wg);
++            const wu = try exl3_test.randomTrellis(rng, w, d, inter);
++            defer gpa.free(wu);
++            const wd = try exl3_test.randomTrellis(rng, w, inter, d);
++            defer gpa.free(wd);
++            tp_g[e] = try f.keep(try t.upload(wg));
++            tp_u[e] = try f.keep(try t.upload(wu));
++            tp_d[e] = try f.keep(try t.upload(wd));
++            k2s[e] = @intCast(k2);
++        }
++        f.tp_g = try f.keep(try t.upload(tp_g));
++        f.tp_u = try f.keep(try t.upload(tp_u));
++        f.tp_d = try f.keep(try t.upload(tp_d));
++        f.k2_d = try f.keep(try t.upload(k2s));
++        return f;
++    }
++
++    fn runM1(f: *const Fixture, t: *Rig, dx: u64, dlogits: u64, use_wts: bool) ![]f32 {
++        const slots = f.top_k + 1;
++        var dpick = try t.alloc(slots * 4);
++        defer dpick.free();
++        var dwts = try t.alloc(slots * 4);
++        defer dwts.free();
++        var dz = try t.alloc(2 * f.sk * slots * f.inter * 4);
++        defer dz.free();
++        var dy = try t.alloc(slots * f.d * 4);
++        defer dy.free();
++        try exl3.moeGateUpFusedM1(&t.on, .{
++            .logits = dlogits,
++            .x = dx,
++            .suh_g = f.suh_g,
++            .suh_u = f.suh_u,
++            .tp_g = f.tp_g,
++            .tp_u = f.tp_u,
++            .k2_g = f.k2_d,
++            .k2_u = f.k2_d,
++            .pick = at(dpick),
++            .wts = at(dwts),
++            .z_gu = at(dz),
++            .x_kind = 2,
++            .e = @intCast(f.e_routed),
++            .top_k = @intCast(f.top_k),
++            .include_shared = 1,
++            .k = @intCast(f.d),
++            .n = @intCast(f.inter),
++            .sk = @intCast(f.sk),
++            .strips = 0,
++        }, t.stream.handle);
++        try exl3.moeDownFusedM1(&t.on, .{
++            .z_gu = at(dz),
++            .svh_g = f.svh_g,
++            .svh_u = f.svh_u,
++            .suh_d = f.suh_d,
++            .tp_d = f.tp_d,
++            .k2_d = f.k2_d,
++            .svh_d = f.svh_d,
++            .pick = at(dpick),
++            .wts = if (use_wts) at(dwts) else 0,
++            .y_out = at(dy),
++            .i = @intCast(f.inter),
++            .d = @intCast(f.d),
++            .slots = @intCast(slots),
++            .sk_gu = @intCast(f.sk),
++            .strips = 0,
++            .limit = f.limit,
++        }, t.stream.handle);
++        try t.stream.synchronize();
++        return rig.download(f32, dy);
++    }
++
++    fn runVerify(f: *const Fixture, t: *Rig, dx: u64, dlogits: u64, rows: usize, use_wts: bool) ![]f32 {
++        const e_tot = f.e_routed + 1;
++        const slots = f.top_k + 1;
++        const pairs = rows * slots;
++        const max_u = @min(e_tot, pairs);
++        var dpick = try t.alloc(pairs * 4);
++        defer dpick.free();
++        var dwts = try t.alloc(pairs * 4);
++        defer dwts.free();
++        var duids = try t.alloc(e_tot * 4);
++        defer duids.free();
++        var ducount = try t.alloc(4);
++        defer ducount.free();
++        var dmembers = try t.alloc(e_tot * rows * 4);
++        defer dmembers.free();
++        var dz = try t.alloc(2 * f.sk * pairs * f.inter * 4);
++        defer dz.free();
++        var dy = try t.alloc(pairs * f.d * 4);
++        defer dy.free();
++        try exl3.moeSelectGroup(&t.on, dlogits, at(dpick), at(dwts), at(duids), at(ducount), at(dmembers), rows, f.e_routed, f.top_k, true, rows, t.stream.handle);
++        const gu_arg: moe.FusedGateUpVerifyArgs = .{
++            .x = dx,
++            .suh_g = f.suh_g,
++            .suh_u = f.suh_u,
++            .tp_g = f.tp_g,
++            .tp_u = f.tp_u,
++            .k2_g = f.k2_d,
++            .k2_u = f.k2_d,
++            .uids = at(duids),
++            .ucount = at(ducount),
++            .members = at(dmembers),
++            .z_gu = at(dz),
++            .x_kind = 2,
++            .k = @intCast(f.d),
++            .n = @intCast(f.inter),
++            .p = @intCast(pairs),
++            .sk = @intCast(f.sk),
++            .maxm = @intCast(rows),
++            .slots = @intCast(slots),
++            .strips = 0,
++        };
++        const dn_arg: moe.FusedDownVerifyArgs = .{
++            .z_gu = at(dz),
++            .svh_g = f.svh_g,
++            .svh_u = f.svh_u,
++            .suh_d = f.suh_d,
++            .tp_d = f.tp_d,
++            .k2_d = f.k2_d,
++            .svh_d = f.svh_d,
++            .wts = if (use_wts) at(dwts) else 0,
++            .uids = at(duids),
++            .ucount = at(ducount),
++            .members = at(dmembers),
++            .y_out = at(dy),
++            .i = @intCast(f.inter),
++            .d = @intCast(f.d),
++            .p = @intCast(pairs),
++            .sk_gu = @intCast(f.sk),
++            .maxm = @intCast(rows),
++            .strips = 0,
++            .limit = f.limit,
++        };
++        if (rows <= 8) {
++            try exl3.moeGateUpFusedM4(&t.on, gu_arg, max_u, t.stream.handle);
++            try exl3.moeDownFusedM4(&t.on, dn_arg, max_u, t.stream.handle);
++        } else {
++            try exl3.moeGateUpFusedM16(&t.on, gu_arg, max_u, t.stream.handle);
++            try moe.moeDownFusedM16(&t.on, dn_arg, max_u, t.stream.handle);
++        }
++        try t.stream.synchronize();
++        return rig.download(f32, dy);
++    }
++};
++
++fn checkCase(t: *Rig, rng: *rig.Rng, e_routed: usize, top_k: usize, d: usize, inter: usize, sk: usize, limit: f32, widths: []const u32, row_list: []const usize, use_wts: bool) !void {
++    var f = try Fixture.init(t, rng, e_routed, top_k, d, inter, sk, limit, widths);
++    defer f.deinit();
++    const max_r: usize = 16;
++    const slots = top_k + 1;
++    const logits = try gpa.alloc(f32, max_r * (e_routed + 1));
++    defer gpa.free(logits);
++    // Bias expert 0 hot so routed experts hit nmem = 1, 2, 4, 5..8, and 9..16 alongside shared expert.
++    for (0..max_r) |r| {
++        for (0..e_routed + 1) |e| {
++            var v = rng.unit() * 2.0;
++            if (e == 0) v += 5.0;
++            if (e == 1 and r % 2 == 0) v += 4.5;
++            if (e == 2 and r < 5) v += 4.5;
++            logits[r * (e_routed + 1) + e] = v;
++        }
++    }
++    const x = try gpa.alloc(u16, max_r * d);
++    defer gpa.free(x);
++    for (x) |*v| v.* = rig.bf16Bits(rng.unit() * 0.5);
++    var dlogits = try t.upload(logits);
++    defer dlogits.free();
++    var dx = try t.upload(x);
++    defer dx.free();
++
++    const per_row = slots * d;
++    var ref_rows: [max_r][]f32 = undefined;
++    var got_ref: usize = 0;
++    defer for (0..got_ref) |i| gpa.free(ref_rows[i]);
++    for (0..max_r) |r| {
++        ref_rows[r] = try f.runM1(t, at(dx) + r * d * 2, at(dlogits) + r * (e_routed + 1) * 4, use_wts);
++        got_ref += 1;
++    }
++
++    for (row_list) |rows| {
++        const y = try f.runVerify(t, at(dx), at(dlogits), rows, use_wts);
++        defer gpa.free(y);
++        for (0..rows) |r| {
++            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_rows[r]), std.mem.sliceAsBytes(y[r * per_row ..][0..per_row]));
++        }
++    }
++}
++
++test "lane K2 multi-row MoE verify: 0-ULP bit-exact M=1 == M=2..16 for Qwen4 shape (k8+k12) and all widths" {
++    const t = try Rig.open(128 * 1024 * 1024);
++    defer t.close();
++    var rng: rig.Rng = .{ .state = 0xCA20_2016 };
++
++    // 1. Qwen4-35B-A3B exact shape: D=2048, I=512, SK=4, top_k=8, slots=9, k2=8 routed + k2=12 shared.
++    var w_q4: [25]u32 = undefined;
++    for (0..24) |i| w_q4[i] = 8;
++    w_q4[24] = 12;
++    try checkCase(t, &rng, 24, 8, 2048, 512, 4, 0.0, &w_q4, &.{ 2, 3, 4, 5, 6, 7, 8, 9, 12, 16 }, false);
++    try checkCase(t, &rng, 24, 8, 2048, 512, 4, 7.0, &w_q4, &.{ 4, 8, 16 }, true);
++
++    // 2. All 6 EXL3 widths (k2 in {4, 6, 8, 10, 12, 16}) and k_slice=1024 (I=1024) at M=2..16.
++    const w_all = [_]u32{ 4, 6, 8, 10, 12, 16, 8, 10, 16 };
++    try checkCase(t, &rng, 8, 4, 1024, 512, 1, 0.0, &w_all, &.{ 2, 5, 8, 9, 16 }, false);
++}
+diff --git a/zig/src/hip/launches/draft.zig b/zig/src/hip/launches/draft.zig
+index 434c9061c..d59398288 100644
+--- a/zig/src/hip/launches/draft.zig
++++ b/zig/src/hip/launches/draft.zig
+@@ -16,6 +16,8 @@ const invalid = util.invalid;
+ pub const head = 128;
+ pub const chunk = 256;
+ pub const chunks = 9;
++/// Query heads of one key head a partial block scores (draft.hip kGroup).
++pub const head_group = 8;
+ /// The most rows a gather takes by value, and the most block rows a mask's bits reach.
+ pub const most_rows = 64;
+ pub const mask_rows = 32;
+@@ -182,7 +184,9 @@ pub fn attention(l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segmen
+     try a.add(p.m);
+     try a.add(p.l);
+     try a.add(p.o);
+-    try l.go(l.draft.attn_partial, dim(at.rows, at.heads, chunks), dim(128, 1, 1), 0, s, &a);
++    // a block scores up to `group` query heads of one key head, reading each key and value once for them
++    const groups = std.math.divCeil(usize, at.heads / at.kv_heads, head_group) catch unreachable;
++    try l.go(l.draft.attn_partial, dim(at.rows, at.kv_heads * groups, chunks), dim(128, 1, 1), 0, s, &a);
+     var b: Args = .{};
+     try b.add(p.m);
+     try b.add(p.l);
+diff --git a/zig/src/hip/launches/exl3.zig b/zig/src/hip/launches/exl3.zig
+index d15681c31..cc0b2c49d 100644
+--- a/zig/src/hip/launches/exl3.zig
++++ b/zig/src/hip/launches/exl3.zig
+@@ -34,6 +34,7 @@ pub const usePlainW12 = fp16.usePlainW12;
+ pub const plainHcGates = moe.plainHcGates;
+ pub const plainHcMix = moe.plainHcMix;
+ pub const hcGatesI8 = fp16.hcGatesI8;
++pub const hc_plain = fp16;
+ pub const hcNormGatesI8 = fp16.hcNormGatesI8;
+ pub const hcMixI8 = fp16.hcMixI8;
+ pub const plainColI8 = fp16.plainColI8;
+diff --git a/zig/src/hip/launches/exl3_head_screen.zig b/zig/src/hip/launches/exl3_head_screen.zig
+index 93bbec32e..5c0a76c9a 100644
+--- a/zig/src/hip/launches/exl3_head_screen.zig
++++ b/zig/src/hip/launches/exl3_head_screen.zig
+@@ -117,7 +117,7 @@ pub fn pick(l: *const Launcher, bmax: u64, list: u64, rows: usize, nb: usize, ho
+     try a.add(list);
+     try a.add(@as(c_int, @intCast(nb)));
+     try a.add(@as(c_int, @intCast(hot)));
+-    try l.go(l.exl3.mm16.screen.pick, dim(rows, 1, 1), dim(1024, 1, 1), 0, s, &a);
++    try l.go(l.exl3.mm16.screen.pick, dim(rows, 1, 1), dim(512, 1, 1), 0, s, &a);
+ }
+ 
+ /// mm16's unsplit product from rotated xh on the `blocks` 128-column blocks named at `list`, with mm16's bits.
+diff --git a/zig/src/hip/launches/exl3_m5.zig b/zig/src/hip/launches/exl3_m5.zig
+index 4d78ffc0b..909709dfd 100644
+--- a/zig/src/hip/launches/exl3_m5.zig
++++ b/zig/src/hip/launches/exl3_m5.zig
+@@ -57,6 +57,7 @@ pub const DenseGnormM1Args = extern struct {
+ 
+ pub const Fns = struct {
+     moe_down_sk2_combine_m1: Function,
++    moe_down_fused_m16: Function,
+     dense_rot_sk_gnorm_m1: [exl3.group_widths.len]Function,
+     /// Non-blocking auxiliary stream and fork/join events for parallel HIP-graph branches (PLE kv, QSA indexer).
+     aux_stream: abi.Stream = null,
+@@ -66,6 +67,7 @@ pub const Fns = struct {
+     pub fn load(m: Module) Error!Fns {
+         var f: Fns = .{
+             .moe_down_sk2_combine_m1 = try m.function("tf_exl3_moe_down_sk2_combine_m1"),
++            .moe_down_fused_m16 = try m.function("tf_exl3_moe_down_fused_m16"),
+             .dense_rot_sk_gnorm_m1 = undefined,
+         };
+         inline for (exl3.group_widths, 0..) |k2, i| {
+diff --git a/zig/src/hip/launches/exl3_moe.zig b/zig/src/hip/launches/exl3_moe.zig
+index 4fe8bb9b9..5922b04c7 100644
+--- a/zig/src/hip/launches/exl3_moe.zig
++++ b/zig/src/hip/launches/exl3_moe.zig
+@@ -342,50 +342,51 @@ pub fn moeCombineM1(l: *const Launcher, y_in: u64, out: u64, y_kind: c_int, d: u
+     try l.go(l.exl3.moe_combine_m1, dim(cdiv(d / 4, 128), 1, 1), dim(128, 1, 1), 0, s, &a);
+ }
+ 
+-/// Fused M=2..4 MoE Launch 2: rot_in(LDS) + mixed-width gate/up EXL3 (K/SK <= 2048, 128T WK=4).
+-pub fn moeGateUpFusedM4(l: *const Launcher, arg: FusedGateUpVerifyArgs, max_u: usize, s: S) Error!void {
+-    if (max_u == 0 or arg.sk <= 0 or arg.maxm <= 0 or arg.maxm > 8 or arg.slots <= 0) {
+-        return invalid("exl3 moe_gateup_fused_m4");
+-    }
+-    if (arg.x_kind < 0 or arg.x_kind > 2 or !exl3.fits(@intCast(arg.p), @intCast(arg.k), @intCast(arg.n))) {
+-        return invalid("exl3 moe_gateup_fused_m4");
+-    }
+-    if (@rem(arg.k, arg.sk * 128) != 0 or @divExact(arg.k, arg.sk) > 2048) {
+-        return invalid("exl3 moe_gateup_fused_m4 slice");
+-    }
+-    var a: Args = .{};
+-    try a.add(arg);
+-    const n_blocks: usize = @intCast(@divExact(arg.n, 128));
+-    try l.go(l.exl3.moe_gateup_fused_m4, dim(n_blocks, max_u, @as(usize, @intCast(arg.sk)) * 2), dim(128, 1, 1), 0, s, &a);
++fn verifyLds(slice: usize, maxm: usize, max_grp: usize, max_red: usize) u32 {
++    const grp = @min(max_grp, @min(maxm, 8192 / slice));
++    return @intCast(@max(@max(grp, 1) * slice * 2, 4 * @min(max_red, maxm) * 128 * 4));
+ }
+ 
+-/// Fused M=2..4 MoE Launch 3: SK-sum + SwiGLU + rot_d(LDS) + down EXL3 + fwht128 + svh_d * wts (I <= 1024, 128T WK=4).
++/// Fused M=2..8 MoE Launch 2: 256T single-stream rot_in(LDS) + gate/up EXL3 (K/SK <= 2048).
++pub fn moeGateUpFusedM4(l: *const Launcher, arg: FusedGateUpVerifyArgs, max_u: usize, s: S) Error!void {
++    if (max_u == 0 or arg.sk <= 0 or arg.maxm <= 0 or arg.maxm > 8 or arg.slots <= 0) return invalid("exl3 moe_gateup_fused_m4");
++    if (arg.x_kind < 0 or arg.x_kind > 2 or !exl3.fits(@intCast(arg.p), @intCast(arg.k), @intCast(arg.n))) return invalid("exl3 moe_gateup_fused_m4");
++    if (@rem(arg.k, arg.sk * 128) != 0 or @divExact(arg.k, arg.sk) > 2048) return invalid("exl3 moe_gateup_fused_m4 slice");
++    var a: Args = .{};
++    try a.add(arg);
++    const lds = verifyLds(@intCast(@divExact(arg.k, arg.sk)), @intCast(arg.maxm), 8, 4);
++    try l.go(l.exl3.moe_gateup_fused_m4, dim(@as(usize, @intCast(@divExact(arg.n, 128))), max_u, @as(usize, @intCast(arg.sk)) * 2), dim(256, 1, 1), lds, s, &a);
++}
++
++/// Fused M=2..8 MoE Launch 3: 256T single-stream SwiGLU + rot_d(LDS) + down EXL3 (I <= 1024).
+ pub fn moeDownFusedM4(l: *const Launcher, arg: FusedDownVerifyArgs, max_u: usize, s: S) Error!void {
+-    if (max_u == 0 or arg.sk_gu <= 0 or arg.maxm <= 0 or arg.maxm > 8 or arg.i <= 0 or arg.i > 1024) {
+-        return invalid("exl3 moe_down_fused_m4");
+-    }
++    if (max_u == 0 or arg.sk_gu <= 0 or arg.maxm <= 0 or arg.maxm > 8 or arg.i <= 0 or arg.i > 1024) return invalid("exl3 moe_down_fused_m4");
+     if (!exl3.fits(@intCast(arg.p), @intCast(arg.i), @intCast(arg.d))) return invalid("exl3 moe_down_fused_m4");
+     var a: Args = .{};
+     try a.add(arg);
+-    const n_blocks: usize = @intCast(@divExact(arg.d, 128));
+-    try l.go(l.exl3.moe_down_fused_m4, dim(n_blocks, max_u, 1), dim(128, 1, 1), 0, s, &a);
++    const lds = verifyLds(@intCast(arg.i), @intCast(arg.maxm), 8, 4);
++    try l.go(l.exl3.moe_down_fused_m4, dim(@as(usize, @intCast(@divExact(arg.d, 128))), max_u, 1), dim(256, 1, 1), lds, s, &a);
+ }
+ 
+-/// Fused M=5..128 MoE Launch 2: rot_in(LDS) + mixed-width gate/up EXL3 (K/SK <= 1024, 128T WK=4), 4 members a pass.
++/// Fused M=9..128 MoE Launch 2: 512T single-stream (up to 16 rows) rot_in(LDS) + gate/up EXL3 (K/SK <= 1024).
+ pub fn moeGateUpFusedM16(l: *const Launcher, arg: FusedGateUpVerifyArgs, max_u: usize, s: S) Error!void {
+-    if (max_u == 0 or arg.sk <= 0 or arg.maxm <= 0 or arg.maxm > verify_most_rows or arg.slots <= 0) {
+-        return invalid("exl3 moe_gateup_fused_m16");
+-    }
+-    if (arg.x_kind < 0 or arg.x_kind > 2 or !exl3.fits(@intCast(arg.p), @intCast(arg.k), @intCast(arg.n))) {
+-        return invalid("exl3 moe_gateup_fused_m16");
+-    }
+-    if (@rem(arg.k, arg.sk * 128) != 0 or @divExact(arg.k, arg.sk) > 1024) {
+-        return invalid("exl3 moe_gateup_fused_m16 slice");
+-    }
++    if (max_u == 0 or arg.sk <= 0 or arg.maxm <= 0 or arg.maxm > verify_most_rows or arg.slots <= 0) return invalid("exl3 moe_gateup_fused_m16");
++    if (arg.x_kind < 0 or arg.x_kind > 2 or !exl3.fits(@intCast(arg.p), @intCast(arg.k), @intCast(arg.n))) return invalid("exl3 moe_gateup_fused_m16");
++    if (@rem(arg.k, arg.sk * 128) != 0 or @divExact(arg.k, arg.sk) > 1024) return invalid("exl3 moe_gateup_fused_m16 slice");
+     var a: Args = .{};
+     try a.add(arg);
+-    const n_blocks: usize = @intCast(@divExact(arg.n, 128));
+-    try l.go(l.exl3.moe_gateup_fused_m16, dim(n_blocks, max_u, @as(usize, @intCast(arg.sk)) * 2), dim(128, 1, 1), 0, s, &a);
++    const lds = verifyLds(@intCast(@divExact(arg.k, arg.sk)), @intCast(arg.maxm), 16, 8);
++    try l.go(l.exl3.moe_gateup_fused_m16, dim(@as(usize, @intCast(@divExact(arg.n, 128))), max_u, @as(usize, @intCast(arg.sk)) * 2), dim(512, 1, 1), lds, s, &a);
++}
++
++/// Fused M=9..16 MoE Launch 3: 512T single-stream (up to 16 rows) SwiGLU + rot_d(LDS) + down EXL3 (I <= 1024).
++pub fn moeDownFusedM16(l: *const Launcher, arg: FusedDownVerifyArgs, max_u: usize, s: S) Error!void {
++    if (max_u == 0 or arg.sk_gu <= 0 or arg.maxm <= 0 or arg.maxm > 16 or arg.i <= 0 or arg.i > 1024) return invalid("exl3 moe_down_fused_m16");
++    if (!exl3.fits(@intCast(arg.p), @intCast(arg.i), @intCast(arg.d))) return invalid("exl3 moe_down_fused_m16");
++    var a: Args = .{};
++    try a.add(arg);
++    const lds = verifyLds(@intCast(arg.i), @intCast(arg.maxm), 16, 8);
++    try l.go(l.exl3.m5.moe_down_fused_m16, dim(@as(usize, @intCast(@divExact(arg.d, 128))), max_u, 1), dim(512, 1, 1), lds, s, &a);
+ }
+ 
+ /// A checkpoint's trellis as stored, [K/16, N/16, tile words]: its strides in 32-bit words.
+diff --git a/zig/src/hip/launches/exl3_plain.zig b/zig/src/hip/launches/exl3_plain.zig
+index 9f27947b6..40191a685 100644
+--- a/zig/src/hip/launches/exl3_plain.zig
++++ b/zig/src/hip/launches/exl3_plain.zig
+@@ -17,6 +17,7 @@ const invalid = util.invalid;
+ pub const HcFns = struct {
+     gates_i8: [2]Function,
+     norm_gates_i8: [2]Function,
++    norm_gates_mix_i8_m1: [2]Function,
+     mix_i8: [2]Function,
+     plain_col_i8: [2]Function,
+     gates_q6: [2]Function,
+@@ -35,6 +36,10 @@ pub const HcFns = struct {
+             f.norm_gates_q6[j] = try m.function(std.fmt.comptimePrint("tf_exl3_hc_norm_gates_q6_m{d}", .{rm}));
+             f.mix_q6[j] = try m.function(std.fmt.comptimePrint("tf_exl3_hc_mix_q6_m{d}", .{rm}));
+         }
++        f.norm_gates_mix_i8_m1 = .{
++            try m.function("tf_exl3_hc_norm_gates_mix_i8_m1_h"),
++            try m.function("tf_exl3_hc_norm_gates_mix_i8_m1_b"),
++        };
+         return f;
+     }
+ };
+@@ -390,6 +395,83 @@ pub fn hcMixQ6(
+     try l.go(l.exl3.hc.mix_q6[rb], dim(cdiv(dims, 16), ry, 1), dim(256, 1, 1), 0, s, &a);
+ }
+ 
++/// Zeroed device workspace bytes for zero-spin-wait M=1 hcNormGatesMixI8: 128B flags + 2*16*4128 fp32 partials.
++pub const hc_fuse_work_bytes: usize = 128 + 2 * 16 * (4096 + 32) * @sizeOf(f32);
++
++/// Matches HcNormGatesMixArgs in plain_hc_fuse_i8.hpp.
++pub const HcNormGatesMixArgs = extern struct {
++    h_in: u64,
++    branch: u64,
++    inj_in: u64,
++    h_out: u64,
++    x_out: u64,
++    scale: u64,
++    dn_q: u64,
++    dn_sc: u64,
++    up_q: u64,
++    up_sc: u64,
++    act: u64,
++    inj_out: u64,
++    mixed: u64,
++    work: u64,
++    eps: f32,
++    n_down: c_int,
++};
++
++/// Zero-spin-wait one-launch M=1 fused hc_norm_gates_i8 + hc_mix_i8 (dims=2048, streams=4, low=256, 0-ULP bit-exact).
++pub fn hcNormGatesMixI8(
++    l: *const Launcher,
++    h_in: u64,
++    branch: u64,
++    inj_in: u64,
++    h_out: u64,
++    x_out: u64,
++    scale: u64,
++    eps: f32,
++    dn_q: u64,
++    dn_sc: u64,
++    up_q: u64,
++    up_sc: u64,
++    act: u64,
++    inj_out: u64,
++    mixed: u64,
++    work: u64,
++    kind: c_int,
++    n_down: usize,
++    s: S,
++) Error!void {
++    if (!l.hc_i8) return invalid("exl3 hc_norm_gates_mix_i8 arch");
++    if ((kind != 1 and kind != 2) or (n_down != 256 and n_down != 260)) return invalid("exl3 hc_norm_gates_mix_i8");
++    if (h_in % 16 != 0 or x_out % 16 != 0 or scale % 16 != 0 or dn_q % 16 != 0 or dn_sc % 4 != 0 or
++        up_q % 16 != 0 or up_sc % 4 != 0 or mixed % 16 != 0 or work == 0 or work % 128 != 0)
++        return invalid("exl3 hc_norm_gates_mix_i8 align");
++    if ((branch != 0 and (branch % 16 != 0 or inj_in == 0)) or (h_out != 0 and h_out % 16 != 0) or
++        (act != 0 and act % 16 != 0) or (inj_out != 0 and n_down != 260))
++        return invalid("exl3 hc_norm_gates_mix_i8 opt");
++    const arg: HcNormGatesMixArgs = .{
++        .h_in = h_in,
++        .branch = branch,
++        .inj_in = inj_in,
++        .h_out = h_out,
++        .x_out = x_out,
++        .scale = scale,
++        .dn_q = dn_q,
++        .dn_sc = dn_sc,
++        .up_q = up_q,
++        .up_sc = up_sc,
++        .act = act,
++        .inj_out = inj_out,
++        .mixed = mixed,
++        .work = work,
++        .eps = eps,
++        .n_down = @intCast(n_down),
++    };
++    var a: Args = .{};
++    try a.add(arg);
++    const ki: usize = @intCast(kind - 1);
++    try l.go(l.exl3.hc.norm_gates_mix_i8_m1[ki], dim(16, 2, 1), dim(1024, 1, 1), 0, s, &a);
++}
++
+ test "exl3 plain: the WMMA tile takes wide prompt products only" {
+     try std.testing.expect(usePlainW12(true, 0x1000, 0x2000, 1024, 10240, 2048));
+     try std.testing.expect(usePlainW12(true, 0x1000, 0x2000, 16, 128, 64));
+diff --git a/zig/src/hip/moe_exl3_decode.zig b/zig/src/hip/moe_exl3_decode.zig
+index bb8f7b7c9..21f93b94d 100644
+--- a/zig/src/hip/moe_exl3_decode.zig
++++ b/zig/src/hip/moe_exl3_decode.zig
+@@ -1,6 +1,7 @@
+-//! Routed EXL3 MoE decode at 1..128 rows (2-launch M=1, 3-launch M=2..4, 4-launch M=5..128), one order at every M.
++//! Routed EXL3 MoE decode at 1..128 rows (2-launch M=1, 3-launch M=2..16, 4-launch M=17..128), one order at every M.
+ const ops = @import("ops/ops.zig");
+ const launch = @import("launches/exl3.zig");
++const moe_launch = @import("launches/exl3_moe.zig");
+ const Routed = @import("moe.zig").Routed;
+ 
+ const Ops = ops.Ops;
+@@ -235,6 +236,53 @@ fn runFast(
+         return out;
+     }
+ 
++    if (rows <= 16) {
++        try launch.moeGateUpFusedM16(o.l, .{
++            .x = x.ptr,
++            .suh_g = tbl.suh_g,
++            .suh_u = tbl.suh_u,
++            .tp_g = tbl.tp_g,
++            .tp_u = tbl.tp_u,
++            .k2_g = tbl.k2_g,
++            .k2_u = tbl.k2_u,
++            .uids = uids,
++            .ucount = ucount,
++            .members = members,
++            .z_gu = z_gu,
++            .x_kind = @backingInt(x.kind),
++            .k = @intCast(d),
++            .n = @intCast(inter),
++            .p = @intCast(pairs),
++            .sk = @intCast(sk_gu),
++            .maxm = @intCast(rows),
++            .slots = @intCast(slots),
++            .strips = 0,
++        }, max_u, o.stream);
++        try moe_launch.moeDownFusedM16(o.l, .{
++            .z_gu = z_gu,
++            .svh_g = tbl.svh_g,
++            .svh_u = tbl.svh_u,
++            .suh_d = tbl.suh_d,
++            .tp_d = tbl.tp_d,
++            .k2_d = tbl.k2_d,
++            .svh_d = tbl.svh_d,
++            .wts = 0,
++            .uids = uids,
++            .ucount = ucount,
++            .members = members,
++            .y_out = y_out,
++            .i = @intCast(inter),
++            .d = @intCast(d),
++            .p = @intCast(pairs),
++            .sk_gu = @intCast(sk_gu),
++            .maxm = @intCast(rows),
++            .strips = 0,
++            .limit = r.experts.limit,
++        }, max_u, o.stream);
++        try o.moeCombine(y_out, wts, out, rows, slots, d);
++        return out;
++    }
++
+     const xd = try o.arena.take(pairs * inter * 2);
+     try launch.moeGateUpFusedM16(o.l, .{
+         .x = x.ptr,

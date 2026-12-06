@@ -16,7 +16,7 @@ exact upstream TensorFold commit, engine patches, model weights (by SHA-256), bu
 
 | Hardware | Folder | Quant | Default Serve | Headline Speed | Quality (KL vs HF BF16) | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| **AMD Radeon AI PRO R9700 (32 GB)** | [`r9700/`](r9700/) | EXL3 4.36 bpw (`v3`) | DFlash2 (`128K` ctx, vision, xgrammar) | **284.9** code / **380.9** edit / **587.5** x16 / **11.52K** 8K PF | `0.0206` / `95.91%` top-1 | **Ready** |
+| **AMD Radeon AI PRO R9700 (32 GB)** | [`r9700/`](r9700/) | EXL3 4.36 bpw (`v3`) | DFlash2 (`128K` ctx, vision, xgrammar); `400K` on NVMe KV | **335.7** code / **520.9** edit / **620.0** x16 distinct / **11.10K** 8K PF | `0.0206` / `95.91%` top-1 | **Ready** |
 | **Apple Silicon (Metal, M5 Ultra 96 GiB)** | [`mac/`](mac/) | EXL3 4.08 bpw | MTP-3 (`32K` ctx, vision) | **185.9** MTP code / **109.3** plain (`188.5` via LocalRouter + DFlash2) | `0.0213` / `95.78%` top-1 | **Ready** |
 | **NVIDIA DGX Spark (GB10)** | `spark/` | Mixed FP8/NVFP4 | — | — | — | In progress |
 
@@ -30,16 +30,17 @@ DFlash2 speculative decoding by default (`--mtp-drafts 3` available with no extr
 
 ### Measured Stats (`r9700/`)
 
-| Metric | `v3` (4.36 bpw, shipped) | `4.08 bpw` (reference) |
-| --- | ---: | ---: |
-| Decode — code, 1 stream, DFlash2 (default) | **284.9 tok/s** | 305.4 tok/s |
-| Decode — edit, 1 stream, DFlash2 (default) | **380.9 tok/s** | 368.5 tok/s |
-| Decode — code / edit, 1 stream, `--mtp-drafts 3` | 208.8 / 319.1 tok/s | 221.4 / 348.8 tok/s |
-| Decode — plain (no drafts), 1 stream | 138.1 tok/s | 165.5 tok/s |
-| Decode — 16 concurrent streams (`x16`, total) | **587.5 tok/s** | 601.3 tok/s |
-| Prefill — 8K / 32K-token prompt | **11.52K / 10.79K tok/s** | 11.54K / 10.80K tok/s |
-| Quality — KL / top-1 vs HF BF16 | **0.0206 / 95.91%** | 0.0231 / 95.78% |
-| Parity & soak | Drafts == plain, x1 == x16, **806/806** soak (`0` errors), **3/3** OpenCode tasks (`25/25` tool calls, `175.6 tok/s` median), `0` GPU faults | — |
+| Metric | `v3` (4.36 bpw, shipped) |
+| --- | ---: |
+| Decode — code, 1 stream, DFlash2 (default) | **335.7 tok/s** |
+| Decode — edit, 1 stream, DFlash2 (default) | **520.9 tok/s** |
+| Decode — code / edit, 1 stream, `--mtp-drafts 3` | 220.7 / 399.1 tok/s |
+| Decode — plain (no drafts), 1 stream | 143.8 tok/s |
+| Decode — 16 concurrent streams, same / distinct prompts (total) | **921.6 / 620.0 tok/s** |
+| Prefill — 8K / 32K-token prompt | **11.10K / 10.38K tok/s** |
+| Long context — 400K-token prompt, KV on NVMe (`recipe serve long`) | **5,433 tok/s** prefill, 189.8 tok/s decode |
+| Quality — KL / top-1 vs HF BF16 | **0.0206 / 95.91%** |
+| Parity & soak | Drafts == plain, x1 == x16, **851/851** soak (`0` errors), `0` GPU faults |
 
 ### Quick Start (`r9700/`)
 
