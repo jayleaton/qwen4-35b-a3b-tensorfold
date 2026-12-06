@@ -24,7 +24,10 @@ if [ ! -e "$engine/.git" ]; then
 fi
 engine=$(cd "$engine" && pwd -P)
 g=(git -C "$engine")
-[ -z "$("${g[@]}" status --porcelain --untracked-files=no)" ] || die "$engine has local changes: commit or discard them first"
+# A --no-checkout clone has an empty index, so every file reads as deleted: there is nothing to keep, so skip the check.
+if [ -n "$("${g[@]}" ls-files | head -1)" ]; then
+  [ -z "$("${g[@]}" status --porcelain --untracked-files=no)" ] || die "$engine has local changes: commit or discard them first"
+fi
 "${g[@]}" cat-file -e "$rev^{commit}" 2> /dev/null || "${g[@]}" fetch --filter=blob:none "$repo" "$rev"
 [ "$("${g[@]}" rev-parse "$rev^{tree}")" = "$tree" ] || die "$rev's tree is not the pinned $tree"
 "${g[@]}" -c advice.detachedHead=false checkout -q --detach "$rev"
