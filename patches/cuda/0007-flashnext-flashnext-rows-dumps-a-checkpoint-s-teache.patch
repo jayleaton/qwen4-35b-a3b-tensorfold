@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 15:31:33 +0700
-Subject: [PATCH 7/7] flashnext: flashnext-rows dumps a checkpoint's
+Subject: [PATCH 07/33] flashnext: flashnext-rows dumps a checkpoint's
  teacher-forced rows for KL between formats
 
 ---

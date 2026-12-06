@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 07:48:32 +0700
+Subject: [PATCH 20/33] flashnext: DFlash2 prices its windows by calibrated
+ draft chances and timed holds
+
+Each held draft keeps its selector log-chance; verified windows calibrate them
+(draft_tree.Landing) and the drafter reports cumulative chances, so the depth
+rule trims a window by expected tokens a ms. Holds are timed at load for 1, 2, 4
+and 8 streams and published as hold costs; a grant holds the whole block.
+---
+ zig/src/families/flashnext/cuda_dflash.zig    | 74 ++++++++++++++++---
+ .../families/flashnext/cuda_dflash_frame.zig  |  6 +-
+ 2 files changed, 70 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index ac9bdd0c8..5ceceb3b3 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -105,6 +105,10 @@ pub const Draft = struct {
+     /// Hold frames replayed as CUDA graphs (TF_FLASHNEXT_WINDOW_GRAPH, as the target's windows).
+     graphs: frame.Graphs = .{},
+     graphed: bool = false,
++    /// Held drafts landed by their own log-chance: the chances a verify window is priced by.
++    landing: lanes.draft_tree.Landing = .{},
++    /// A hold frame's ms by streams (timed at load at the block's depth): what a granted hold pays.
++    holds: [4]lanes.depth.HoldCost = undefined,
+ 
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *prompt.Engine, glue: *const Glue, c: Config, dir: []const u8, tap_rows: usize, costs: []const lanes.config.Cost) !*Draft {
+         const d = try gpa.create(Draft);
+@@ -136,15 +140,21 @@ pub const Draft = struct {
+         // the first context, and a hold timed on it (the quickest of several: the first ones pay the driver's stalls)
+         const ctx = try d.create();
+         errdefer d.drop(ctx);
+-        var quickest: f64 = std.math.inf(f64);
+-        for (0..8) |_| {
+-            ctx.end = 1;
+-            ctx.begin = 0;
+-            const t0 = std.Io.Clock.awake.now(io);
+-            try frame.hold(d, &.{.{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(c.block - 1) }}, &.{ctx});
+-            quickest = @min(quickest, @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6);
++        const item: dr.Hold = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(c.block - 1) };
++        for (&d.holds, [_]u32{ 1, 2, 4, frame.max_streams }) |*h, n| {
++            const items: [frame.max_streams]dr.Hold = @splat(item);
++            const contexts: [frame.max_streams]*Ctx = @splat(ctx);
++            var quickest: f64 = std.math.inf(f64);
++            for (0..8) |_| {
++                ctx.end = 1;
++                ctx.begin = 0;
++                const t0 = std.Io.Clock.awake.now(io);
++                try frame.hold(d, items[0..n], contexts[0..n]);
++                quickest = @min(quickest, @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6);
++            }
++            h.* = .{ .streams = n, .depth = @intCast(c.block - 1), .ms = quickest };
+         }
+-        d.step_ms = quickest / @as(f64, @floatFromInt(c.block - 1));
++        d.step_ms = d.holds[0].ms / @as(f64, @floatFromInt(c.block - 1));
+         ctx.* = .{ .ring = ctx.ring };
+         try d.pool.append(gpa, ctx);
+         return d;
+@@ -218,7 +228,7 @@ pub const Draft = struct {
+     }
+ 
+     // the Drafter contract
+-    const drafter_vtable: dr.Drafter.VTable = .{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn };
++    const drafter_vtable: dr.Drafter.VTable = .{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn, .chances = chancesFn };
+     pub fn drafter(d: *Draft) dr.Drafter {
+         return .{ .kind = "DFlash2", .ptr = d, .vtable = &drafter_vtable };
+     }
+@@ -243,6 +253,10 @@ pub const Draft = struct {
+             .draft_kv = .{ .bytes = c.ringBytes(), .dtype = .bf16 },
+             .stream_bytes = c.ringBytes(),
+             .window_costs = d.costs[0..d.n_costs],
++            // a hold costs the same at any depth: it holds the whole block, and the verify window keeps what pays
++            .chances = true,
++            .slack = @intCast(c.block - 1),
++            .hold_costs = &d.holds,
+         };
+     }
+ 
+@@ -267,6 +281,7 @@ pub const Draft = struct {
+             const f = it.features;
+             if (f.space != .device or f.dtype != .bf16 or f.offset != it.start) return error.UnsupportedFeatures;
+             if (it.rows != null) return error.TreesNotBuilt; // chains only: the kept rows are a window's first ones
++            if (!it.prompt and ctx.offered > 0) d.observe(it.stream.sampling != null, ctx, it.follow.len -| 1);
+             if (f.rows == 0) continue;
+             try frame.absorb(d, ctx, f.buffer, it.start, f.rows);
+         }
+@@ -294,9 +309,29 @@ pub const Draft = struct {
+             const ctx = d.streams.get(s) orelse return error.UnknownStream;
+             if (o.len > ctx.held_n) return error.TooFewDrafts;
+             @memcpy(o, ctx.held[0..o.len]);
++            ctx.offered = o.len;
+         }
+     }
+ 
++    /// The verified window's drafts against the `accepted` it kept: each landed, or the first that missed.
++    fn observe(d: *Draft, sampled: bool, ctx: *Ctx, accepted: usize) void {
++        for (ctx.own[0..@min(ctx.offered, accepted + 1)], 0..) |own, i| d.landing.observe(sampled, own, i < accepted);
++        ctx.offered = 0;
++    }
++
++    /// Each held draft's chance of landing, those before it included.
++    fn chancesFn(p: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
++        const d = cast(p);
++        const ctx = d.streams.get(s) orelse return false;
++        if (out.len > ctx.held_n) return false;
++        var reach: f64 = 1;
++        for (out, ctx.own[0..out.len]) |*o, own| {
++            reach *= d.landing.chance(s.sampling != null, own);
++            o.* = reach;
++        }
++        return true;
++    }
++
+     fn releaseFn(p: *anyopaque, s: *Stream) void {
+         const d = cast(p);
+         if (d.streams.fetchRemove(s)) |kv| d.pool.append(d.gpa, kv.value) catch d.drop(kv.value);
+@@ -323,6 +358,7 @@ test "the facts price a round by the timed windows, and the prior's chain keeps
+     const f = d.facts();
+     try std.testing.expectEqual(@as(usize, 8), f.window_costs.len);
+     try std.testing.expectEqual(@as(u32, 7), f.depth);
++    try std.testing.expect(f.chances and f.slack == 7);
+     var al: f64 = 1;
+     var run: f64 = 1;
+     for (f.prior) |p| {
+@@ -331,3 +367,23 @@ test "the facts price a round by the timed windows, and the prior's chain keeps
+     }
+     try std.testing.expectApproxEqAbs(@as(f64, 4.64), al, 0.02);
+ }
++
++test "a verified window's drafts land up to the first miss; the ones past it go unobserved" {
++    var d: Draft = undefined;
++    d.landing = .{};
++    var ctx: Ctx = .{ .ring = undefined, .held_n = 7, .offered = 5 };
++    ctx.own = .{ -0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, 0 };
++    d.observe(false, &ctx, 2);
++    try std.testing.expectEqual(@as(usize, 0), ctx.offered);
++    var seen: f64 = 0;
++    var landed: f64 = 0;
++    for (d.landing.counts[0]) |x| {
++        seen += x[0];
++        landed += x[1];
++    }
++    try std.testing.expectEqual(@as(f64, 3), seen); // two landed, the third missed, the last two never tried
++    try std.testing.expectEqual(@as(f64, 2), landed);
++    ctx.offered = 3;
++    d.observe(false, &ctx, 3); // every offered draft landed
++    try std.testing.expectEqual(@as(f64, 6), d.landing.counts[0][0][0] + d.landing.counts[0][1][0]);
++}
+diff --git a/zig/src/families/flashnext/cuda_dflash_frame.zig b/zig/src/families/flashnext/cuda_dflash_frame.zig
+index af0ca566c..1697c3266 100644
+--- a/zig/src/families/flashnext/cuda_dflash_frame.zig
++++ b/zig/src/families/flashnext/cuda_dflash_frame.zig
+@@ -30,6 +30,9 @@ pub const Ctx = struct {
+     end: u64 = 0,
+     held: [8]u32 = @splat(0),
+     held_n: usize = 0,
++    /// Each held draft's own log-chance after the one before (draft_tree.chainChances), and how many a verify carried.
++    own: [8]f64 = @splat(0),
++    offered: usize = 0,
+ };
+ 
+ /// The pinned staging: a frame's ids and segments up, its words and selector rows down.
+@@ -173,8 +176,9 @@ pub fn hold(d: anytype, items: []const dr.Hold, contexts: []const *Ctx) !void {
+             .sampling = it.sampling,
+             .position = it.position,
+         };
+-        lanes.draft_tree.chain(cand, it.pending, ctx.held[0..per]);
++        lanes.draft_tree.chainChances(cand, it.pending, ctx.held[0..per], ctx.own[0..per]);
+         ctx.held_n = @min(it.depth, per);
++        ctx.offered = 0;
+     }
+ }
+ 

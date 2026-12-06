@@ -1,0 +1,1993 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:43:40 +0700
+Subject: [PATCH 09/33] flashnext: TF_FLASHNEXT_KV_TIER keeps CUDA attention
+ caches in device rings over a host or NVMe tier
+
+The R9700 path's block tier ported to CUDA: each attention layer's
+keys, values and indexer keys live in a wrapping device ring of recent
+positions; older blocks are copied to mapped host memory (host) or to an
+O_DIRECT file behind a bounded host LRU with io_uring reads, extent coalescing
+and prefetch of the previous step's picks (nvme). Each attention block resolves
+its picked blocks and gathers them into compact rows in the indexer's order, so
+the attention sums are unchanged whichever tier served them.
+
+Unset is the device tier: the same buffers and launches as before, and the
+same logits hash at every step as a binary without the tier. On GB10 the host
+and nvme tiers give the device tier's logits hash at every decode step at 128K
+and 450K. TF_FLASHNEXT_KV_TIER_CORRUPT damages one evicted block for the gate
+that a fault changes the hash. One GPU, our own glue, no pages; kept prompt
+states are refused under the tier. The MTP head's cache stays whole.
+---
+ docs/environment-names.md                     |   5 +
+ docs/environment.md                           |   5 +
+ docs/kernel-contract.md                       |   6 +
+ docs/profiles.md                              |   3 +-
+ zig/kernels/cuda/flashnext_attn.cu            |   1 +
+ zig/kernels/cuda/flashnext_kv_tier.cuh        |  85 +++
+ zig/src/core/profile.zig                      |  10 +
+ zig/src/families/flashnext/cuda_batch.zig     |  10 +-
+ .../families/flashnext/cuda_batch_lanes.zig   |   2 +-
+ .../families/flashnext/cuda_batch_state.zig   |   4 +-
+ .../families/flashnext/cuda_images_test.zig   |   2 +
+ zig/src/families/flashnext/cuda_kv_tier.zig   | 266 +++++++++
+ .../families/flashnext/cuda_kv_tier_pass.zig  | 102 ++++
+ zig/src/families/flashnext/cuda_lanes.zig     |   5 +-
+ .../flashnext/cuda_lanes_admission_test.zig   |   1 +
+ .../families/flashnext/cuda_lanes_load.zig    |  12 +-
+ .../families/flashnext/cuda_lanes_snap.zig    |   5 +-
+ zig/src/families/flashnext/cuda_launch.zig    |   1 +
+ .../flashnext/cuda_mtp_prefill_test.zig       |   1 +
+ .../flashnext/cuda_paging_batch_test.zig      |   1 +
+ zig/src/families/flashnext/cuda_prompt.zig    |   7 +-
+ zig/src/families/flashnext/kv_tier_io.zig     | 559 ++++++++++++++++++
+ zig/src/families/flashnext/kv_tier_store.zig  | 509 ++++++++++++++++
+ 23 files changed, 1586 insertions(+), 16 deletions(-)
+ create mode 100644 zig/kernels/cuda/flashnext_kv_tier.cuh
+ create mode 100644 zig/src/families/flashnext/cuda_kv_tier.zig
+ create mode 100644 zig/src/families/flashnext/cuda_kv_tier_pass.zig
+ create mode 100644 zig/src/families/flashnext/kv_tier_io.zig
+ create mode 100644 zig/src/families/flashnext/kv_tier_store.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index b3d4efdd5..f9ac7a2dc 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -551,6 +551,11 @@ reports the setting's own value, does not count as logging.
+ | `TF_FLASHNEXT_KV_PAGES` | release, tool, test | other |
+ | `TF_FLASHNEXT_KV_PAGES_ALL` | release, tool, test | other |
+ | `TF_FLASHNEXT_KV_PAGE_TEST` | release, tool, test | other |
++| `TF_FLASHNEXT_KV_TIER` | release, tool, test | writes-content |
++| `TF_FLASHNEXT_KV_TIER_CORRUPT` | release, tool, test | other |
++| `TF_FLASHNEXT_KV_TIER_DIR` | release, tool, test | writes-content |
++| `TF_FLASHNEXT_KV_TIER_HOST_MIB` | release, tool, test | other |
++| `TF_FLASHNEXT_KV_TIER_WINDOW` | release, tool, test | other |
+ | `TF_FLASHNEXT_LANE_PARTS` | release, tool, test | other |
+ | `TF_FLASHNEXT_LOAD_THREADS` | release, tool, test | other |
+ | `TF_FLASHNEXT_LOGITS` | release, tool, test | writes-content |
+diff --git a/docs/environment.md b/docs/environment.md
+index 02e674e23..750eb522b 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -281,6 +281,11 @@ stops the start with the variable, the supplied text and the accepted forms.
+ | `TF_FLASHNEXT_CHUNK_SOLO` | Whole prompt rows a pass with no stream decoding, from the chunk `TF_FLASHNEXT_CHUNK` resolves to through 16384; unset or blank is the larger of that chunk and 8192 on a server of one stream, and that chunk elsewhere |
+ | `TF_FLASHNEXT_FACT_ROWS` | Whole row count; default 64; `0` never takes the tiles |
+ | `TF_FLASHNEXT_KV_PAGE_TEST` | Whole page size the kernels take: whole blocks of the indexer's ratio up to the window; unset or blank leaves the plain caches |
++| `TF_FLASHNEXT_KV_TIER` | Exactly `device`, `host` or `nvme`; unset or blank is `device`, whole caches. `host` and `nvme` keep each attention layer's keys, values and indexer keys in a device ring of recent positions and copy older blocks to pinned host memory (`host`: every block) or to an O_DIRECT file behind a bounded host LRU (`nvme`); one GPU, our own glue, no pages; kept prompt states are refused |
++| `TF_FLASHNEXT_KV_TIER_CORRUPT` | Whole block number; with the tier on, that block's evicted bytes are damaged in every layer so a gate can see the hash change; unset is none |
++| `TF_FLASHNEXT_KV_TIER_WINDOW` | Whole positions, a multiple of 4 from 2052 to the window; default 4096: recent positions each ring keeps past an eviction |
++| `TF_FLASHNEXT_KV_TIER_HOST_MIB` | Whole MiB of a stream's host LRU under `nvme`; unset, blank or `0` is 256, never under one row's 514 blocks a layer |
++| `TF_FLASHNEXT_KV_TIER_DIR` | Directory of the per-stream block files under `nvme` (unlinked at release); default `/tmp` |
+ | `TF_FLASHNEXT_CONFIDENCE` | Finite number, negative values included; default -0.4, the chain's own stop |
+ | `TF_FLASHNEXT_PROMPT` | Exactly `rows` for the rows path; unset or blank keeps the plain path |
+ | `TF_FLASHNEXT_DRAFT_HEAD` | Exactly `bf16` or `affine4`; unset or blank is `affine4`, a bf16 language head's draft rows held as 4-bit affine groups of 32. `bf16` keeps the rows as stored. Drafts only, so replies are unchanged |
+diff --git a/docs/kernel-contract.md b/docs/kernel-contract.md
+index e1ede1e60..f7ac20949 100644
+--- a/docs/kernel-contract.md
++++ b/docs/kernel-contract.md
+@@ -881,6 +881,12 @@ prompt rows (`pattn_kernel<64, 8, 4, 8>`), head by head within `attention_ref`'s
+ decode reading its values from the neighbouring lane's dims, the prompt from the neighbouring 8 dims).
+ CUDA also checks the affine-3 experts' split decode pair, bit-equal to the pair kernel it replaces (two controls,
+ one dropping a last round of K groups short of the warps, one chaining the groups in reverse).
++Flash Next's tiered KV kernels (`flashnext_kv_tier.cuh` in the `flashnext_attn` image, `TF_FLASHNEXT_KV_TIER`) copy
++bytes and do no arithmetic: `fn_kv_tier_resolve` lists a slice's picked host-tier blocks and the ones only the NVMe file
++holds, and `fn_kv_tier_gather` copies each host-tier key and value row unchanged into a compact row at its list place
++(ring keys keep their position), so `fn_attn_chunks` and `fn_attn_merge` sum the same bytes in the same order. Their
++contract is byte equality of the gathered rows with the source rows and of attention's output with the device tier's;
++their launch records and a contract runner case are pending (no NaN, accumulation or rounding gate applies to a copy).
+ CUDA also checks Flash Next's NVFP4 experts on prompt tiles with the decode form's sums (SwiGLU gate-up and fp32
+ down, each bit-equal to the decode instance it replaces; the scaled-code prompt tile is the planted control).
+ CUDA also checks Flash Next's GPTQ int4 experts and head (`fn_int4.cu`, `zig/tests/cuda/contract_int4.zig`) at the
+diff --git a/docs/profiles.md b/docs/profiles.md
+index ebf47c55b..471fc2398 100644
+--- a/docs/profiles.md
++++ b/docs/profiles.md
+@@ -54,7 +54,8 @@ Coverage includes:
+   dense/MoE, Flash Next, Kolibri-1, Gemma 4, Spark2.5, Dory, LFM2.5-24B-A2B, Muse Spark Open, Ripple,
+   Inkling 2 Mini):
+   `TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS`, exact `1` only.
+-- Flash Next on CUDA: `TF_FLASHNEXT_KV_PAGES`, `TF_FLASHNEXT_KV_PAGES_ALL`.
++- Flash Next on CUDA: `TF_FLASHNEXT_KV_PAGES`, `TF_FLASHNEXT_KV_PAGES_ALL`; `TF_FLASHNEXT_KV_TIER` (`host` or `nvme`)
++  with `TF_FLASHNEXT_KV_TIER_WINDOW`, `TF_FLASHNEXT_KV_TIER_HOST_MIB` and `TF_FLASHNEXT_KV_TIER_DIR`.
+ - Dory on CUDA: `TENSORFOLD_DORY_KV_PAGES`, full-attention caches in pool pages unless it is exactly `0`; unset,
+   every stream's caches are contiguous and made at open.
+ - Gemma 4 on CUDA: `TENSORFOLD_GEMMA4_KV_PAGES`, global caches in pool pages by default, where `0` keeps them linear.
+diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
+index 3d9f7bb7f..46b75306f 100644
+--- a/zig/kernels/cuda/flashnext_attn.cu
++++ b/zig/kernels/cuda/flashnext_attn.cu
+@@ -582,3 +582,4 @@ extern "C" __global__ void __launch_bounds__(256)
+ }
+ 
+ #include "flashnext_attn_lanes.cuh"
++#include "flashnext_kv_tier.cuh"
+diff --git a/zig/kernels/cuda/flashnext_kv_tier.cuh b/zig/kernels/cuda/flashnext_kv_tier.cuh
+new file mode 100644
+index 000000000..d3d080903
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_kv_tier.cuh
+@@ -0,0 +1,85 @@
++// Flash Next's tiered sparse KV (TF_FLASHNEXT_KV_TIER), copies only: blocks below META[0] left the device ring.
++
++// Grid (rows), block 512: slice row r's picked host-tier blocks, and the misses (table -1: NVMe only) among them.
++extern "C" __global__ void __launch_bounds__(512)
++    fn_kv_tier_resolve(const int* __restrict__ IDS, const int* __restrict__ SPR, int R0, int IDW, int TOP, int RATIO,
++                       const int* __restrict__ TABLE, int* __restrict__ META, int* __restrict__ MISS,
++                       int* __restrict__ MISS_N, int* __restrict__ PICK, int* __restrict__ PICK_N, int ROW_CAP) {
++    __shared__ int s_miss, s_pick;
++    const int r = blockIdx.x, g = R0 + r;
++    if (threadIdx.x == 0) {
++        s_miss = 0;
++        s_pick = 0;
++        if (r == 0) META[2] = gridDim.x;
++    }
++    __syncthreads();
++    const int evicted = META[0];
++    if (SPR[g] != 0) {
++        for (int i = threadIdx.x; i < TOP; i += blockDim.x) {
++            const int tok = IDS[static_cast<long long>(g) * IDW + static_cast<long long>(i) * RATIO];
++            if (tok < 0) continue;
++            const int b = tok / RATIO;
++            if (b >= evicted) continue;
++            const int p = atomicAdd(&s_pick, 1);
++            if (p < ROW_CAP) PICK[r * ROW_CAP + p] = b;
++            if (TABLE[b] == -1) {
++                const int m = atomicAdd(&s_miss, 1);
++                if (m < ROW_CAP) MISS[r * ROW_CAP + m] = b;
++            }
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        PICK_N[r] = min(s_pick, ROW_CAP);
++        MISS_N[r] = min(s_miss, ROW_CAP);
++    }
++}
++
++// Grid (cdiv(IDW, 8), rows), block 256: a warp a listed key; a host block (table -(slot + 2)) to compact row j.
++extern "C" __global__ void __launch_bounds__(256)
++    fn_kv_tier_gather(const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
++                      const int* __restrict__ POS0, int R0, int IDW, int RATIO, uint4* __restrict__ KC,
++                      uint4* __restrict__ VC, const uint4* __restrict__ HOST, const int* __restrict__ TABLE,
++                      int* __restrict__ META, int ROW, long long COMP, int HOST_SLOTS, int* __restrict__ OIDS,
++                      int* __restrict__ ONK, int* __restrict__ OSP, int* __restrict__ OPOS) {
++    const int r = blockIdx.y, g = R0 + r, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    // a dense row reads the cache itself: only its count, flag and position move into the slice's own lists
++    const int sparse = SPR[g];
++    if (blockIdx.x == 0 && threadIdx.x == 0) {
++        ONK[r] = NKR[g];
++        OSP[r] = sparse;
++        if (r == 0) OPOS[0] = POS0[0] + R0;
++    }
++    if (sparse == 0) return;
++    const int j = blockIdx.x * 8 + warp;
++    if (j >= NKR[g]) return;
++    const int tok = IDS[static_cast<long long>(g) * IDW + j];
++    int* out = OIDS + static_cast<long long>(r) * IDW + j;
++    const int b = tok >= 0 ? tok / RATIO : -1;
++    // a key still in the ring keeps its position; a host block holds its keys, then its values (ROW bf16 each)
++    if (tok < 0 || b >= META[0]) {
++        if (lane == 0) *out = tok;
++        return;
++    }
++    const long long dst = COMP + static_cast<long long>(r) * IDW + j;
++    if (lane == 0) *out = static_cast<int>(dst);
++    const int vecs = ROW / 8;
++    uint4* dk = KC + dst * vecs;
++    uint4* dv = VC + dst * vecs;
++    const int entry = TABLE[b];
++    const int slot = -entry - 2;
++    if (entry > -2 || slot >= HOST_SLOTS) {
++        // an unfilled block: zeros and the error flag, which the host reports before the next pass
++        if (lane == 0) META[1] = 1;
++        for (int c = lane; c < vecs; c += 32) {
++            dk[c] = make_uint4(0, 0, 0, 0);
++            dv[c] = make_uint4(0, 0, 0, 0);
++        }
++        return;
++    }
++    const uint4* src = HOST + (static_cast<long long>(slot) * 2 * RATIO + (tok - b * RATIO)) * vecs;
++    for (int c = lane; c < vecs; c += 32) {
++        dk[c] = src[c];
++        dv[c] = src[RATIO * vecs + c];
++    }
++}
+diff --git a/zig/src/core/profile.zig b/zig/src/core/profile.zig
+index 071faba2f..9c2015ee5 100644
+--- a/zig/src/core/profile.zig
++++ b/zig/src/core/profile.zig
+@@ -25,6 +25,11 @@ pub const Switch = enum {
+     TF_KV_PAGE_DISK,
+     TF_FLASHNEXT_KV_PAGES,
+     TF_FLASHNEXT_KV_PAGES_ALL,
++    TF_FLASHNEXT_KV_TIER,
++    TF_FLASHNEXT_KV_TIER_CORRUPT,
++    TF_FLASHNEXT_KV_TIER_WINDOW,
++    TF_FLASHNEXT_KV_TIER_HOST_MIB,
++    TF_FLASHNEXT_KV_TIER_DIR,
+     TF_KV_PAGES,
+     TF_GLM_KV_HOST,
+     TF_GLM_KV_HOST_SHARED,
+@@ -180,6 +185,11 @@ pub const entries = [_]Entry{
+     .{ .id = .TF_KV_SHARE, .families = &.{ "gemma4", "gemma4_unified", "kolibri1", "spark2_5", "glm5_next", "glm_moe_dsa", "dory", "hy_v4_flash" }, .class = .identical, .effect = "Keep prompt states over the core KV pool", .evidence = "#1657" },
+     .{ .id = .TF_FLASHNEXT_KV_PAGES, .families = flash, .class = .experimental, .effect = "KV pool page size; no profile qualifies it yet", .evidence = "#1660" },
+     .{ .id = .TF_FLASHNEXT_KV_PAGES_ALL, .families = flash, .class = .debug, .syntax = .one, .effect = "Put every stream on pool pages for checks", .evidence = "#1660" },
++    .{ .id = .TF_FLASHNEXT_KV_TIER, .families = flash, .class = .experimental, .syntax = .present, .report_values = &.{ "host", "nvme" }, .effect = "Keys and values in device rings over a host or NVMe block tier; copies only, unqualified", .evidence = "Default device; GB10 logits-hash gate: host and nvme equal device at 128K and 450K, tier off equal to before" },
++    .{ .id = .TF_FLASHNEXT_KV_TIER_CORRUPT, .families = flash, .class = .debug, .effect = "Damage one evicted block's bytes in every layer, the tier gate's planted fault", .evidence = "Read only with the tier on" },
++    .{ .id = .TF_FLASHNEXT_KV_TIER_WINDOW, .families = flash, .class = .experimental, .effect = "Recent positions each ring keeps past an eviction under TF_FLASHNEXT_KV_TIER", .evidence = "Read only with the tier on" },
++    .{ .id = .TF_FLASHNEXT_KV_TIER_HOST_MIB, .families = flash, .class = .experimental, .effect = "Host LRU MiB a stream keeps under TF_FLASHNEXT_KV_TIER=nvme", .evidence = "Read only with the tier on" },
++    .{ .id = .TF_FLASHNEXT_KV_TIER_DIR, .families = flash, .class = .experimental, .syntax = .present, .redact = true, .effect = "Directory of the O_DIRECT block files under TF_FLASHNEXT_KV_TIER=nvme", .evidence = "Read only with the tier on" },
+     .{ .id = .TF_KV_PAGES, .families = glm, .class = .identical, .syntax = .auto, .effect = "GLM KV pool pages; auto from two ranks with BF16, windows with FP8", .evidence = "#1322" },
+     .{ .id = .TF_KV_PAGES, .families = &.{ "nemotron_h", "nemotron_h_omni" }, .class = .identical, .report_values = &.{ "0", "all" }, .effect = "Nemotron KV pool pages by default; exact 0 disables, exact all pages every stream", .evidence = "#781" },
+     .{ .id = .TF_GLM_KV_HOST, .families = glm, .class = .identical, .syntax = .one, .effect = "Keep the DSA layers' latent rows on pinned host pages", .evidence = "#1795" },
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 761f50acb..e5ae9bf7e 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -1,5 +1,4 @@
+ //! The batched pass: a chunk of rows through each layer at once, each row's bits those of a one-row pass.
+-
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const gdn = @import("cuda_gdn.zig");
+@@ -18,7 +17,6 @@ const moe_native = @import("cuda_moe_native.zig");
+ const zs = @import("cuda_zero_slice.zig");
+ const ops = @import("cuda_batch_ops.zig");
+ const split_lane = @import("cuda_split_lane.zig");
+-
+ const layers_n = wt.layers_n;
+ const linear_n = wt.linear_n;
+ const dims = wt.dims;
+@@ -63,7 +61,6 @@ const plan_small: usize = cuda.grouped.small;
+ pub fn cint(v: usize) c_int {
+     return @intCast(v);
+ }
+-
+ fn cdiv(a: usize, b: usize) usize {
+     return (a + b - 1) / b;
+ }
+@@ -425,13 +422,15 @@ pub fn Pass(comptime Tri: type) type {
+                     a.add(cint(top));
+                     a.add(cint(ratio));
+                     try cuda.launch.launch(self.k.select, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, self.stream, &a);
+-                    if (!fused) {
++                    if (self.seq.tier) |t| {
++                        try @import("cuda_kv_tier_pass.zig").attend(self, t, ai, ends - m, .{ .q = at.q + r0 * qr, .ao = at.ao + r0 * qr, .ids = s.qids + sel * idw * 4, .nk = s.qnk + sel * 4, .sp = s.qspr + sel * 4, .pos = pos }, m, h);
++                    } else if (!fused) {
+                         const chunks = cdiv(@min(ends, wt.dense_keys), 512);
+                         try self.tri.attnChunks(at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, m, h, chunks, true, pg);
+                         try self.tri.attnMerge(s.po, s.pm, s.pl, pos, at.ao + r0 * qr, s.qnk, s.qspr, m, h, true);
+                     }
+                 }
+-                if (fused) try self.tri.attnFused(at.q + g0 * qr, kc, vc, at.pos + (g0 / att_rows) * 16, at.ao + g0 * qr, s.qids, s.qnk, s.qspr, gm, h, pg);
++                if (fused and self.seq.tier == null) try self.tri.attnFused(at.q + g0 * qr, kc, vc, at.pos + (g0 / att_rows) * 16, at.ao + g0 * qr, s.qids, s.qnk, s.qspr, gm, h, pg);
+             }
+         }
+ 
+@@ -483,6 +482,7 @@ pub fn Pass(comptime Tri: type) type {
+             @memset(pos, 0);
+             for (0..blocks) |b| pos[4 * b] = @intCast(if (self.lanes.len > 0) self.lanes[b].pos else self.pos0 + b * att_rows);
+             try self.upload(s.pos, std.mem.sliceAsBytes(pos));
++            try @import("cuda_kv_tier_pass.zig").prepare(self, n); // TF_FLASHNEXT_KV_TIER: ring rows out before the pass
+             self.lanes_attn = batch_lanes.useAttn(self, n);
+             if (self.lanes_attn) try batch_lanes.stageAttn(self);
+             if (!self.prepared) try s.uploaded();
+diff --git a/zig/src/families/flashnext/cuda_batch_lanes.zig b/zig/src/families/flashnext/cuda_batch_lanes.zig
+index b5dfb8d74..4bf1e91cb 100644
+--- a/zig/src/families/flashnext/cuda_batch_lanes.zig
++++ b/zig/src/families/flashnext/cuda_batch_lanes.zig
+@@ -72,7 +72,7 @@ pub fn useAttn(pass: anytype, n: usize) bool {
+     // its launches take the whole layer's heads; a rank's half under the head split goes lane by lane
+     if (!pass.m.layers[0].heads.eql(.full)) return false;
+     for (pass.lanes) |l| {
+-        if (l.seq.media != null or l.seq.pg.pt != 0 or l.rows == 0 or l.rows > glue.ahead_rows) return false;
++        if (l.seq.media != null or l.seq.pg.pt != 0 or l.seq.tier != null or l.rows == 0 or l.rows > glue.ahead_rows) return false;
+         if (l.seq.kc.len > wt.layers_n / 4 or l.seq.scores != pass.lanes[0].seq.scores or l.pos + l.rows > l.seq.cap) return false;
+     }
+     return true;
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index 67ad1d8ed..d8a86b727 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -1,5 +1,4 @@
+ //! The batched pass's kernels, scratch, a sequence's view, and the hooks a verify window or the MTP head passes.
+-
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const gdn = @import("cuda_gdn.zig");
+@@ -535,8 +534,9 @@ pub const SeqState = struct {
+     scores: u64,
+     /// The attention caches' pages (pt 0: kc, vc, ikc and pooled are contiguous rows).
+     pg: @import("cuda_glue.zig").Pg = .{},
++    /// The caches' rings and block tier (TF_FLASHNEXT_KV_TIER; null: whole caches, today's launches alone).
++    tier: ?*@import("cuda_kv_tier.zig").Tier = null,
+ };
+-
+ pub const scoreStride = sizes.scoreStride;
+ pub const scoreBytes = sizes.scoreBytes;
+ 
+diff --git a/zig/src/families/flashnext/cuda_images_test.zig b/zig/src/families/flashnext/cuda_images_test.zig
+index 1060f4a1f..575a413b9 100644
+--- a/zig/src/families/flashnext/cuda_images_test.zig
++++ b/zig/src/families/flashnext/cuda_images_test.zig
+@@ -60,6 +60,7 @@ fn run(comptime Cuda: type, comptime open: anytype, comptime drop: anytype, draf
+     self.engine = &engine;
+     self.stream = stream;
+     self.ranks = null;
++    self.tier = null;
+     self.head = if (drafting) &head else null;
+     self.vision = &v;
+     self.lanes = .empty;
+@@ -150,6 +151,7 @@ fn release(comptime Cuda: type, comptime open: anytype) !void {
+     self.engine = &engine;
+     self.stream = stream;
+     self.ranks = null;
++    self.tier = null;
+     self.head = null;
+     self.vision = null;
+     self.lanes = .empty;
+diff --git a/zig/src/families/flashnext/cuda_kv_tier.zig b/zig/src/families/flashnext/cuda_kv_tier.zig
+new file mode 100644
+index 000000000..e15e5ea82
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_kv_tier.zig
+@@ -0,0 +1,266 @@
++//! TF_FLASHNEXT_KV_TIER: attention caches as a wrapping device ring (CUDA VMM) over a host or NVMe block tier.
++const std = @import("std");
++const cuda = @import("cuda");
++const wt = @import("cuda_prompt_wt.zig");
++const store = @import("kv_tier_store.zig");
++const Heads = @import("cuda_heads.zig").Heads;
++
++pub const Mode = store.Mode;
++pub const StreamTier = store.StreamTier;
++const abi = cuda.abi;
++const Prop = cuda.arena.Vmm.Prop;
++const AccessDesc = extern struct { loc_type: c_int = 1, loc_id: c_int, flags: c_int = 3 }; // CUmemAccessDesc, read-write
++const HostFn = *const fn (?*anyopaque) callconv(.c) void;
++
++/// The tier's switches, read once at load (unset: the device tier, today's caches and launches).
++pub const Settings = struct {
++    mode: Mode = .device,
++    /// Recent positions every layer keeps in its ring past an eviction (at least the dense window).
++    window: usize = 4096,
++    /// The NVMe tier's host LRU in MiB (0: 256).
++    host_mib: usize = 0,
++    dir: []const u8 = "/tmp",
++    /// A block whose evicted bytes are damaged (a gate's planted fault; -1: none).
++    corrupt_block: i64 = -1,
++
++    pub fn read() !Settings {
++        const profile = @import("core").profile;
++        var s = try parse(profile.given(.TF_FLASHNEXT_KV_TIER), profile.given(.TF_FLASHNEXT_KV_TIER_WINDOW), profile.given(.TF_FLASHNEXT_KV_TIER_HOST_MIB), profile.given(.TF_FLASHNEXT_KV_TIER_DIR));
++        if (profile.given(.TF_FLASHNEXT_KV_TIER_CORRUPT)) |b| s.corrupt_block = std.fmt.parseInt(i64, b, 10) catch return error.BadFlashNextKvTier;
++        return s;
++    }
++
++    pub fn parse(mode: ?[]const u8, window: ?[]const u8, host_mib: ?[]const u8, dir: ?[]const u8) !Settings {
++        var s: Settings = .{};
++        if (mode) |m| s.mode = std.meta.stringToEnum(Mode, m) orelse return error.BadFlashNextKvTier;
++        if (window) |w| s.window = std.fmt.parseInt(usize, w, 10) catch return error.BadFlashNextKvTier;
++        if (s.window % wt.index_ratio != 0 or s.window <= wt.dense_keys or s.window > wt.window) return error.BadFlashNextKvTier;
++        if (host_mib) |h| s.host_mib = std.fmt.parseInt(usize, h, 10) catch return error.BadFlashNextKvTier;
++        if (dir) |d| s.dir = d;
++        if (s.dir.len == 0 or s.dir.len >= 160) return error.BadFlashNextKvTier;
++        return s;
++    }
++};
++
++const Api = struct {
++    reserve: *const fn (*u64, usize, usize, u64, c_ulonglong) callconv(.c) abi.Result,
++    addressFree: *const fn (u64, usize) callconv(.c) abi.Result,
++    create: *const fn (*u64, usize, *const Prop, c_ulonglong) callconv(.c) abi.Result,
++    release: *const fn (u64) callconv(.c) abi.Result,
++    map: *const fn (u64, usize, usize, u64, c_ulonglong) callconv(.c) abi.Result,
++    unmap: *const fn (u64, usize) callconv(.c) abi.Result,
++    setAccess: *const fn (u64, usize, *const AccessDesc, usize) callconv(.c) abi.Result,
++    granularity: *const fn (*usize, *const Prop, c_int) callconv(.c) abi.Result,
++    hostFunc: *const fn (abi.Stream, HostFn, ?*anyopaque) callconv(.c) abi.Result,
++};
++
++/// The engine's tier: the VMM calls, the two kernels, the compact rows every ring maps after its positions.
++pub const Shared = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    lib: std.DynLib,
++    api: Api,
++    prop: Prop,
++    access: AccessDesc,
++    granularity: usize,
++    settings: Settings,
++    heads: Heads,
++    /// Positions each ring holds before it wraps: the window, a pass's rows and a block, on the granularity.
++    ring: usize,
++    /// Bytes of the compact rows (max_slice_rows x idw positions) a layer's keys or values map after the ring.
++    comp_bytes: usize,
++    comp_k: u64,
++    comp_v: u64,
++    resolve: cuda.Function,
++    gather: cuda.Function,
++    /// The slice's own lists for attention: ids [rows, idw], counts, sparse flags, its first position (16 bytes).
++    scratch: cuda.DeviceBuffer,
++
++    pub const slice_rows = store.max_slice_rows;
++
++    pub fn kvRow(sh: *const Shared) usize {
++        return sh.heads.kvRow();
++    }
++
++    pub fn ids(sh: *const Shared) u64 {
++        return sh.scratch.ptr;
++    }
++    pub fn nk(sh: *const Shared) u64 {
++        return sh.scratch.ptr + slice_rows * wt.index_idw * 4;
++    }
++    pub fn sp(sh: *const Shared) u64 {
++        return sh.nk() + 256;
++    }
++    pub fn pos(sh: *const Shared) u64 {
++        return sh.sp() + 256;
++    }
++
++    /// The tier for passes of at most `rows` rows, its kernels from the loaded flashnext_attn image.
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, device: abi.Device, attn: cuda.Module, settings: Settings, rows: usize, heads: Heads) !*Shared {
++        if (settings.mode == .device) return error.BadFlashNextKvTier;
++        var vmm_ok: c_int = 0;
++        if (d.api.cuDeviceGetAttribute(&vmm_ok, .virtual_memory_management_supported, device) != abi.success or vmm_ok == 0) return error.FlashNextKvTierNoVmm;
++        var lib = std.DynLib.open("libcuda.so.1") catch return error.DriverUnavailable;
++        errdefer lib.close();
++        var api: Api = undefined;
++        const names = .{ .{ "reserve", "cuMemAddressReserve" }, .{ "addressFree", "cuMemAddressFree" }, .{ "create", "cuMemCreate" }, .{ "release", "cuMemRelease" }, .{ "map", "cuMemMap" }, .{ "unmap", "cuMemUnmap" }, .{ "setAccess", "cuMemSetAccess" }, .{ "granularity", "cuMemGetAllocationGranularity" }, .{ "hostFunc", "cuLaunchHostFunc" } };
++        inline for (names) |n| @field(api, n[0]) = lib.lookup(@FieldType(Api, n[0]), n[1]) orelse return error.MissingSymbol;
++        const prop: Prop = .{ .loc_id = device };
++        var g: usize = 0;
++        if (api.granularity(&g, &prop, 1) != abi.success or g == 0) return error.FlashNextKvTierNoVmm;
++        const index_row = wt.index_dim * 2;
++        // whole granules for each layer's indexer ring, so its key and value rings are whole too
++        const need = @max(settings.window, wt.dense_keys + 1) + rows + wt.index_ratio;
++        const ring = std.mem.alignForward(usize, need, std.math.divCeil(usize, g, index_row) catch unreachable);
++        if (ring * index_row % g != 0 or heads.kvRow() % index_row != 0) return error.FlashNextKvTierNoVmm;
++        const sh = try gpa.create(Shared);
++        errdefer gpa.destroy(sh);
++        sh.* = .{ .gpa = gpa, .d = d, .lib = lib, .api = api, .prop = prop, .access = .{ .loc_id = device }, .granularity = g, .settings = settings, .heads = heads, .ring = ring, .comp_bytes = 0, .comp_k = 0, .comp_v = 0, .resolve = try attn.function("fn_kv_tier_resolve"), .gather = try attn.function("fn_kv_tier_gather"), .scratch = undefined };
++        sh.comp_bytes = std.mem.alignForward(usize, slice_rows * wt.index_idw * heads.kvRow(), g);
++        try sh.check(api.create(&sh.comp_k, sh.comp_bytes, &prop, 0), "cuMemCreate");
++        errdefer _ = api.release(sh.comp_k);
++        try sh.check(api.create(&sh.comp_v, sh.comp_bytes, &prop, 0), "cuMemCreate");
++        errdefer _ = api.release(sh.comp_v);
++        sh.scratch = try cuda.DeviceBuffer.alloc(d, slice_rows * wt.index_idw * 4 + 768);
++        errdefer sh.scratch.free();
++        try sh.scratch.fill8(0, null);
++        std.log.info("flashnext kv tier {t}: rings of {d} positions, window {d}, host LRU {d} MiB, dir {s}", .{ settings.mode, ring, settings.window, if (settings.host_mib > 0) settings.host_mib else 256, settings.dir });
++        return sh;
++    }
++
++    pub fn deinit(sh: *Shared) void {
++        sh.scratch.free();
++        _ = sh.api.release(sh.comp_v);
++        _ = sh.api.release(sh.comp_k);
++        sh.lib.close();
++        sh.gpa.destroy(sh);
++    }
++
++    fn check(sh: *const Shared, rc: abi.Result, what: []const u8) !void {
++        return sh.d.check(rc, what);
++    }
++
++    /// A stream's tier bytes at `cap` positions in place of its whole keys, values and indexer keys.
++    pub fn streamBytes(sh: *const Shared, cap: usize) usize {
++        return wt.attn_n * sh.ring * (2 * sh.kvRow() + wt.index_dim * 2) + 2 * sh.comp_bytes + StreamTier.hostBytesOf(sh.storeOptions(cap, &.{}));
++    }
++
++    /// `seqBytes(cap)` with the tier's rings, compact rows and host blocks (pinned host is the GPU's pool on GB10).
++    pub fn seqBytes(sh: *const Shared, cap: usize) usize {
++        const sizes = @import("cuda_seq_bytes.zig");
++        const whole = wt.attn_n * (2 * sizes.kvBytes(cap, sh.heads) + sizes.indexBytes(cap));
++        return sizes.seqBytes(cap, sh.heads) - whole + sh.streamBytes(cap);
++    }
++
++    fn storeOptions(sh: *const Shared, cap: usize, bases: []const u64) store.Options {
++        return .{ .mode = sh.settings.mode, .layers = wt.attn_n, .ratio = wt.index_ratio, .row_bytes = sh.kvRow(), .cap = cap, .ring = sh.ring, .window = sh.settings.window, .host_mib = sh.settings.host_mib, .dir = sh.settings.dir, .bases = bases, .corrupt_block = sh.settings.corrupt_block };
++    }
++
++    /// A layer's host fill queued behind its resolve (a host node when the stream is capturing).
++    pub fn hostFill(sh: *const Shared, stream: cuda.Stream, cut: *store.LayerCut) !void {
++        return sh.check(sh.api.hostFunc(stream.handle, StreamTier.fillCut, cut), "cuLaunchHostFunc");
++    }
++};
++
++/// One stream's rings: keys, values and indexer keys of every attention layer at their positions, wrapping.
++pub const Tier = struct {
++    shared: *Shared,
++    store: *StreamTier,
++    va: u64,
++    va_len: usize,
++    /// Positions each buffer spans before its compact rows (the cap on whole rings).
++    span: usize,
++    maps: std.ArrayList(Map) = .empty,
++
++    const Map = struct { at: u64, len: usize };
++
++    /// Where buffer `part` of attention layer `layer` starts (its position 0).
++    pub fn base(t: *const Tier, part: enum { key, value, index }, layer: usize) u64 {
++        const kv = t.span * t.shared.kvRow() + t.shared.comp_bytes;
++        return t.va + switch (part) {
++            .key => layer * kv,
++            .value => (wt.attn_n + layer) * kv,
++            .index => 2 * wt.attn_n * kv + layer * t.span * wt.index_dim * 2,
++        };
++    }
++
++    /// The compact rows' first position in a key or value buffer's own numbering.
++    pub fn compact(t: *const Tier) usize {
++        return t.span;
++    }
++
++    /// Rings for a `cap`-position stream mapped and zeroed on `stream`, and its block tier.
++    pub fn init(sh: *Shared, cap: usize, stream: cuda.Stream) !*Tier {
++        const span = std.mem.alignForward(usize, cap, sh.ring);
++        const kv = span * sh.kvRow() + sh.comp_bytes;
++        const len = wt.attn_n * (2 * kv + span * wt.index_dim * 2);
++        const t = try sh.gpa.create(Tier);
++        errdefer sh.gpa.destroy(t);
++        t.* = .{ .shared = sh, .store = undefined, .va = 0, .va_len = len, .span = span };
++        try sh.check(sh.api.reserve(&t.va, len, sh.granularity, 0, 0), "cuMemAddressReserve");
++        errdefer t.unmapAll();
++        for (0..wt.attn_n) |l| {
++            try t.mapRing(t.base(.key, l), span, sh.kvRow(), sh.comp_k, stream);
++            try t.mapRing(t.base(.value, l), span, sh.kvRow(), sh.comp_v, stream);
++            try t.mapRing(t.base(.index, l), span, wt.index_dim * 2, null, stream);
++        }
++        var bases: [2 * wt.attn_n]u64 = undefined;
++        for (0..wt.attn_n) |l| {
++            bases[l] = t.base(.key, l);
++            bases[wt.attn_n + l] = t.base(.value, l);
++        }
++        t.store = try StreamTier.init(sh.gpa, sh.d, sh.storeOptions(cap, &bases));
++        return t;
++    }
++
++    /// One ring of `row`-byte positions mapped over `span` positions (then `comp`'s rows), read-write, zeroed.
++    fn mapRing(t: *Tier, at: u64, span: usize, row: usize, comp: ?u64, stream: cuda.Stream) !void {
++        const sh = t.shared;
++        const bytes = sh.ring * row;
++        var h: u64 = 0;
++        try sh.check(sh.api.create(&h, bytes, &sh.prop, 0), "cuMemCreate");
++        defer _ = sh.api.release(h); // each mapping keeps the memory until it is unmapped
++        var off: usize = 0;
++        while (off < span * row) : (off += bytes) try t.mapOne(at + off, bytes, h);
++        if (comp) |c| try t.mapOne(at + span * row, sh.comp_bytes, c);
++        const whole = span * row + if (comp != null) sh.comp_bytes else 0;
++        try sh.check(sh.api.setAccess(at, whole, &sh.access, 1), "cuMemSetAccess");
++        try sh.check(sh.d.api.cuMemsetD8Async(at, 0, bytes, stream.handle), "cuMemsetD8Async");
++    }
++
++    fn mapOne(t: *Tier, at: u64, len: usize, h: u64) !void {
++        try t.maps.ensureUnusedCapacity(t.shared.gpa, 1);
++        try t.shared.check(t.shared.api.map(at, len, 0, h, 0), "cuMemMap");
++        t.maps.appendAssumeCapacity(.{ .at = at, .len = len });
++    }
++
++    fn unmapAll(t: *Tier) void {
++        const sh = t.shared;
++        for (t.maps.items) |m| _ = sh.api.unmap(m.at, m.len);
++        t.maps.deinit(sh.gpa);
++        if (t.va != 0) _ = sh.api.addressFree(t.va, t.va_len);
++        t.va = 0;
++    }
++
++    /// After the stream drained: the block tier's line and memory, then the rings.
++    pub fn deinit(t: *Tier) void {
++        t.store.deinit();
++        t.unmapAll();
++        t.shared.gpa.destroy(t);
++    }
++};
++
++test "settings: unset is the device tier; modes, window and budget parse; a short window or unknown mode refuses" {
++    const t = std.testing;
++    try t.expectEqual(Mode.device, (try Settings.parse(null, null, null, null)).mode);
++    const s = try Settings.parse("nvme", "8192", "64", "/scratch");
++    try t.expect(s.mode == .nvme and s.window == 8192 and s.host_mib == 64 and std.mem.eql(u8, s.dir, "/scratch"));
++    try t.expectError(error.BadFlashNextKvTier, Settings.parse("tape", null, null, null));
++    try t.expectError(error.BadFlashNextKvTier, Settings.parse("host", "1024", null, null));
++    try t.expectError(error.BadFlashNextKvTier, Settings.parse("host", "4097", null, null));
++    try t.expectError(error.BadFlashNextKvTier, Settings.parse("nvme", null, "x", null));
++}
++
++test {
++    _ = store;
++}
+diff --git a/zig/src/families/flashnext/cuda_kv_tier_pass.zig b/zig/src/families/flashnext/cuda_kv_tier_pass.zig
+new file mode 100644
+index 000000000..89c862be8
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_kv_tier_pass.zig
+@@ -0,0 +1,102 @@
++//! The batched pass's tier steps (TF_FLASHNEXT_KV_TIER): evictions before its uploads, each attention block in slices.
++const cuda = @import("cuda");
++const wt = @import("cuda_prompt_wt.zig");
++const prompt = @import("cuda_prompt.zig");
++const sizes = @import("cuda_seq_bytes.zig");
++const tier = @import("cuda_kv_tier.zig");
++const store = @import("kv_tier_store.zig");
++const Heads = @import("cuda_heads.zig").Heads;
++
++const idw = wt.index_idw;
++
++fn cint(v: usize) c_int {
++    return @intCast(v);
++}
++
++/// Before a pass's uploads, outside any capture: the ring positions its rows overwrite are copied out first.
++pub fn prepare(p: anytype, n: usize) !void {
++    if (p.lanes.len > 0) {
++        for (p.lanes) |l| if (l.seq.tier) |t| try t.store.prepareWrite(p.stream, l.pos, l.rows);
++    } else if (p.seq.tier) |t| try t.store.prepareWrite(p.stream, p.pos0, n);
++}
++
++/// An attention block's buffers: queries and outputs, and its selection (ids [rows, idw], counts, flags, position).
++pub const Block = struct { q: u64, ao: u64, ids: u64, nk: u64, sp: u64, pos: u64 };
++
++/// The block's `m` rows from `start` on, a slice at a time: host keys gathered in list place, then the same attention.
++pub fn attend(p: anytype, t: *tier.Tier, ai: usize, start: usize, b: Block, m: usize, h: Heads) !void {
++    const sh = t.shared;
++    const st = t.store;
++    const s = p.s;
++    const qr = h.q * wt.head_dim * 2;
++    const kc = t.base(.key, ai);
++    const vc = t.base(.value, ai);
++    const step = st.maxSliceRows();
++    var r0: usize = 0;
++    while (r0 < m) : (r0 += step) {
++        const n = @min(step, m - r0);
++        if (st.mode == .nvme) {
++            var a: cuda.Args = .{};
++            for ([_]u64{ b.ids, b.sp }) |v| a.add(v);
++            for ([_]usize{ r0, idw, wt.index_top, wt.index_ratio }) |v| a.add(cint(v));
++            for ([_]u64{ st.tableDev(ai), st.metaDev(.head), st.metaDev(.miss), st.metaDev(.miss_n), st.metaDev(.pick), st.metaDev(.pick_n) }) |v| a.add(v);
++            a.add(cint(store.row_cap));
++            try cuda.launch.launch(sh.resolve, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 512 } }, p.stream, &a);
++            try sh.hostFill(p.stream, &st.cuts[ai]);
++        }
++        var g: cuda.Args = .{};
++        for ([_]u64{ b.ids, b.nk, b.sp, b.pos }) |v| g.add(v);
++        for ([_]usize{ r0, idw, wt.index_ratio }) |v| g.add(cint(v));
++        for ([_]u64{ kc, vc, st.host_dev, st.tableDev(ai), st.metaDev(.head) }) |v| g.add(v);
++        g.add(cint(sh.kvRow() / 2));
++        g.add(@as(i64, @intCast(t.compact())));
++        g.add(cint(st.host_slots));
++        for ([_]u64{ sh.ids(), sh.nk(), sh.sp(), sh.pos() }) |v| g.add(v);
++        try cuda.launch.launch(sh.gather, .{ .grid = .{ .x = @intCast((idw + 7) / 8), .y = @intCast(n) }, .block = .{ .x = 256 } }, p.stream, &g);
++        const chunks = (@min(start + r0 + n, wt.dense_keys) + 511) / 512;
++        try p.tri.attnChunks(b.q + r0 * qr, kc, vc, sh.pos(), s.po, s.pm, s.pl, sh.ids(), sh.nk(), sh.sp(), n, h, chunks, true, p.seq.pg);
++        try p.tri.attnMerge(s.po, s.pm, s.pl, sh.pos(), b.ao + r0 * qr, sh.nk(), sh.sp(), n, h, true);
++    }
++}
++
++/// A fresh sequence (newSeq's states, tail and pooled keys) whose keys, values and indexer keys are its tier's rings.
++pub fn newSeq(e: *prompt.Engine, cap: usize, shared: ?*tier.Shared) !prompt.Seq {
++    const sh = shared orelse return e.newSeq(cap);
++    e.round_graph.clear();
++    if (cap == 0 or cap > prompt.max_tokens) return error.UnexpectedTensor;
++    var seq: prompt.Seq = .{
++        .gen = @import("cuda_window_graph.zig").nextGen(),
++        .stream = e.stream.*,
++        .heads = e.heads,
++        .conv = &.{},
++        .state = &.{},
++        .kc = &.{},
++        .vc = &.{},
++        .ikc = &.{},
++        .pooled = &.{},
++        .tail = .{ .d = e.driver, .ptr = 0, .len = 0 },
++        .history = .{ e.eos, e.eos },
++        .fed = 0,
++        .logits = &.{},
++        .cap = cap,
++    };
++    errdefer seq.deinit(e.gpa);
++    seq.logits = try e.gpa.alloc(u8, wt.vocab * 2);
++    seq.conv = try prompt.zeros(e.gpa, e.driver, e.stream.*, wt.linear_n, sizes.convBytes(e.heads));
++    seq.state = try prompt.zeros(e.gpa, e.driver, e.stream.*, wt.linear_n, sizes.stateBytes(e.heads));
++    const t = try tier.Tier.init(sh, cap, e.stream.*);
++    seq.tier = t;
++    seq.kc = try views(e, t, .key);
++    seq.vc = try views(e, t, .value);
++    seq.ikc = try views(e, t, .index);
++    seq.pooled = try prompt.zeros(e.gpa, e.driver, e.stream.*, wt.attn_n, sizes.pooledBytes(cap));
++    seq.tail = try cuda.DeviceBuffer.alloc(e.driver, wt.ple_tail_n * wt.wide * 2);
++    try seq.tail.fill8(0, e.stream.handle);
++    return seq;
++}
++
++fn views(e: *prompt.Engine, t: *const tier.Tier, comptime part: @TypeOf(.key)) ![]cuda.DeviceBuffer {
++    const out = try e.gpa.alloc(cuda.DeviceBuffer, wt.attn_n);
++    for (out, 0..) |*b, l| b.* = .{ .d = e.driver, .ptr = t.base(part, l), .len = 0, .borrowed = true };
++    return out;
++}
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 2b152ad63..adafbda9e 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -175,6 +175,8 @@ pub fn Namespace(comptime Tri: type) type {
+             /// --slide: the pocket's layout, from config.json at load.
+             lay: living.Layout = undefined,
+             kv: kvl.State = .{},
++            /// TF_FLASHNEXT_KV_TIER: each stream's caches as rings over a host or NVMe block tier (null: whole caches).
++            tier: ?*@import("cuda_kv_tier.zig").Shared = null,
+ 
+             pub fn tri(self: *Cuda) Tri {
+                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
+@@ -292,7 +294,7 @@ pub fn Namespace(comptime Tri: type) type {
+                 // a contiguous lane's fixed-size buffers from the parts kept from an earlier stream
+                 var part_seq: ?cuda.DeviceBuffer = null;
+                 if (self.parts.on and self.ranks == null and from != .pool) part_seq = Parts.take(&self.parts.seqs, self.engine.driver, seq_parts.seqPartsBytes(self.engine.heads)) catch null;
+-                gop.value_ptr.* = .{ .seq = (if (self.ranks) |r| r.create(cap) else if (from == .pool) self.kv.pool.?.open(cap) else if (part_seq) |b| seq_parts.newSeqIn(self.engine, cap, b) else self.engine.newSeq(cap)) catch |err| {
++                gop.value_ptr.* = .{ .seq = (if (self.ranks) |r| r.create(cap) else if (from == .pool) self.kv.pool.?.open(cap) else if (part_seq) |b| seq_parts.newSeqIn(self.engine, cap, b) else @import("cuda_kv_tier_pass.zig").newSeq(self.engine, cap, self.tier)) catch |err| {
+                     if (part_seq) |b| Parts.give(&self.parts.seqs, self.gpa, b);
+                     self.lanes.removeByPtr(gop.key_ptr);
+                     return err;
+@@ -373,6 +375,7 @@ pub fn Namespace(comptime Tri: type) type {
+             if (own.vision) |v| v.deinit();
+             if (own.ranks) |r| r.deinit();
+             if (own.kv.pool) |kp| kp.deinit();
++            if (own.tier) |t| t.deinit();
+             own.engine.deinit();
+             if (own.set) |*x| x.deinit();
+             own.glue.deinit();
+diff --git a/zig/src/families/flashnext/cuda_lanes_admission_test.zig b/zig/src/families/flashnext/cuda_lanes_admission_test.zig
+index 3f3fff848..bb85f037c 100644
+--- a/zig/src/families/flashnext/cuda_lanes_admission_test.zig
++++ b/zig/src/families/flashnext/cuda_lanes_admission_test.zig
+@@ -36,6 +36,7 @@ fn Rig(comptime Cuda: type, comptime drop: anytype) type {
+             r.self.engine = &r.engine;
+             r.self.stream = r.stream;
+             r.self.ranks = null;
++            r.self.tier = null;
+             r.self.head = &r.head;
+             r.self.lanes = .empty;
+             r.self.parts = .{};
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 6fe1da8e5..24df3f77b 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -7,6 +7,7 @@ const ranks = @import("cuda_rank_engine.zig");
+ const config = @import("cuda_config.zig");
+ const Glue = @import("cuda_glue.zig").Glue;
+ const images = @import("cuda_images.zig");
++const kv_tier = @import("cuda_kv_tier.zig");
+ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, captured: ?[]const u8, o: F.Options) !F.Loaded {
+     try @import("env_validate.zig").startup();
+     if (o.vision) |v| try @import("qwen_vision").media.checkLimits(v);
+@@ -38,6 +39,10 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
+     const page_tokens = try @import("cuda_kv_lanes.zig").paging();
+     if (page_tokens > 0 and (o.tp != 1 or o.slide or captured != null)) return error.FlashNextPagesUnsupported;
++    // TF_FLASHNEXT_KV_TIER: one GPU, our own glue, contiguous caches; unset, nothing below changes
++    const tier_set = try kv_tier.Settings.read();
++    const tiered = tier_set.mode != .device;
++    if (tiered and (o.tp != 1 or o.slide or captured != null or page_tokens > 0 or try @import("cuda_pages.zig").pageTest() > 0)) return error.FlashNextKvTierUnsupported;
+     // pending DeltaNet rows run on one GPU only: TF_FLASHNEXT_KEEP_LATE=1 with tensor parallel is refused
+     const Draft = @import("cuda_mtp_draft.zig").Draft;
+     const late_fits = o.tp == 1;
+@@ -79,6 +84,11 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+         try r.afterLoad(io, ctx, own.stream);
+     }
+     const e = own.engine;
++    if (tiered) {
++        own.tier = try kv_tier.Shared.init(gpa, driver, ctx.device, own.glue.attn, tier_set, @max(@max(e.chunk, e.busy_chunk), e.admittedRows()), e.heads);
++        own.parts.on = false; // a tiered stream maps its own rings
++    }
++    errdefer if (own.tier) |t| t.deinit();
+     if (e.chunk != e.busy_chunk) std.log.info("flashnext: prompt passes of {d} rows, {d} while another stream decodes", .{ e.chunk, e.busy_chunk });
+     if (o.vision) |limits| {
+         if (own.set != null) return error.VisionCapturedSetUnsupported;
+@@ -122,7 +132,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     own.lanes = .empty;
+     own.next = 0;
+     if (o.slide) own.lay = try @import("cuda_slide.zig").layoutOf(gpa, io, dir);
+-    const own_seq_bytes = try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").pageTest(), own.engine.heads);
++    const own_seq_bytes = if (own.tier) |t| t.seqBytes(window) else try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").pageTest(), own.engine.heads);
+     var stream_bytes = own_seq_bytes;
+     if (own.head) |h| {
+         stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads);
+diff --git a/zig/src/families/flashnext/cuda_lanes_snap.zig b/zig/src/families/flashnext/cuda_lanes_snap.zig
+index 53939d353..7a1d5603c 100644
+--- a/zig/src/families/flashnext/cuda_lanes_snap.zig
++++ b/zig/src/families/flashnext/cuda_lanes_snap.zig
+@@ -23,7 +23,7 @@ pub fn Snaps(comptime Cuda: type) type {
+         pub fn cut(self: *Cuda, s: *lanes.Stream, l: anytype, ids: []const u32, at: usize, stop0: usize, marks: *[parts.max_marks]parts.Mark) struct { stop: usize, kept: usize } {
+             var n: usize = 0;
+             const forms = self.engine.batch_k.forms; // TF_FLASHNEXT_KEEP_INPASS and _GDN_FUSED as the load read them
+-            const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused;
++            const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused and l.seq.tier == null;
+             for (s.reuse.marks) |m| if (m > at and m < stop0) {
+                 if (inpass and n < parts.max_marks) {
+                     if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), l.draft != null, l.seq.heads)) |p| {
+@@ -72,6 +72,7 @@ pub fn Snaps(comptime Cuda: type) type {
+                 return x;
+             };
+             if (l.seq.fed != at) return error.NotAtMark;
++            if (l.seq.tier != null) return error.KvTierKeepsNoStates; // its rings hold only recent rows
+             // pending DeltaNet rows into the states first: a snapshot holds them as they stand
+             if (l.draft) |*d| try self.ops().flushLate(&l.seq, d);
+             if (self.ranks) |r| return try r.save(&l.seq, if (l.draft) |*d| d else null);
+@@ -82,7 +83,7 @@ pub fn Snaps(comptime Cuda: type) type {
+         pub fn resumeKept(self: *Cuda, s: *lanes.Stream, l: anytype, len: usize) !void {
+             const saved = s.reuse.saved orelse return;
+             const kept: *snap.Snap = @ptrCast(@alignCast(saved));
+-            if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= len) {
++            if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= len or l.seq.tier != null) {
+                 s.reuse_failed = true;
+             } else if (if (self.ranks) |r| r.restore(&l.seq, if (l.draft) |*d| d else null, kept) else snap.restore(self.stream, &l.seq, if (l.draft) |*d| d else null, kept)) |_| {
+                 l.filled = kept.at;
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index 46bd3b2b1..1756cc100 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -450,6 +450,7 @@ pub const Tri = struct {
+ };
+ 
+ test {
++    _ = @import("cuda_kv_tier.zig");
+     _ = @import("cuda_split_lane_test.zig");
+     _ = @import("cuda_cap_test.zig");
+     _ = @import("cuda_mtp_graphs_test.zig");
+diff --git a/zig/src/families/flashnext/cuda_mtp_prefill_test.zig b/zig/src/families/flashnext/cuda_mtp_prefill_test.zig
+index 27f96f315..1bddd2076 100644
+--- a/zig/src/families/flashnext/cuda_mtp_prefill_test.zig
++++ b/zig/src/families/flashnext/cuda_mtp_prefill_test.zig
+@@ -105,6 +105,7 @@ test "Flash Next MTP lean prefill: cache bytes match while attention output pois
+     p.pos0 = 0;
+     p.seq.cap = 4;
+     p.seq.media = null;
++    p.seq.tier = null;
+     p.seq.pg = .{};
+     p.seq.scores = 0;
+     p.seq.kc = &full_kcb;
+diff --git a/zig/src/families/flashnext/cuda_paging_batch_test.zig b/zig/src/families/flashnext/cuda_paging_batch_test.zig
+index 50ecdf7b7..4015b8964 100644
+--- a/zig/src/families/flashnext/cuda_paging_batch_test.zig
++++ b/zig/src/families/flashnext/cuda_paging_batch_test.zig
+@@ -149,6 +149,7 @@ test "paged grouped prompts: every current attention route receives the sequence
+     p.pos0 = 0;
+     p.seq.cap = 4096;
+     p.seq.media = null;
++    p.seq.tier = null;
+     p.seq.pg = .{};
+     p.seq.kc = &buffers;
+     p.seq.vc = &buffers;
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 1cfeecf7c..2feee4dd0 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -507,17 +507,17 @@ pub const Seq = struct {
+     pooled: []cuda.DeviceBuffer,
+     /// kc, vc, ikc and pooled as borrowed views of page 0 of these pages (null: each its own contiguous buffer).
+     paged: ?pages.Paged = null,
++    tier: ?*@import("cuda_kv_tier.zig").Tier = null, // kc, vc, ikc as rings over a host or NVMe tier (null: none)
+     tail: cuda.DeviceBuffer,
+     history: [2]i64,
+     fed: usize,
+     logits: []u8,
+     cap: usize,
+-    /// The model as shipped: no learned neuron acts on its rows (a lesson writer's and its judge's reads).
+-    untaught: bool = false,
++    untaught: bool = false, // the model as shipped: no learned neuron acts on its rows (a lesson writer's and judge's)
+ 
+     /// The caches a batched pass reads and leaves; `scores` the engine's block scores (Engine.reserveScores).
+     pub fn view(s: *Seq, scores: u64) batch.SeqState {
+-        return .{ .gen = s.gen, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg() };
++        return .{ .gen = s.gen, .media = if (s.media) |*m| m.view() else null, .conv = s.conv, .state = s.state, .kc = s.kc, .vc = s.vc, .ikc = s.ikc, .pooled = s.pooled, .tail = s.tail, .history = &s.history, .cap = s.cap, .scores = scores, .pg = s.pg(), .tier = s.tier };
+     }
+ 
+     /// The attention kernels' page argument (zero: contiguous caches).
+@@ -528,6 +528,7 @@ pub const Seq = struct {
+     pub fn deinit(s: *Seq, gpa: std.mem.Allocator) void {
+         if (s.stream) |stream| cuda.completion.drain(stream.d, stream, "Flash Next sequence work did not drain before release");
+         if (s.media) |*m| m.deinit();
++        if (s.tier) |t| t.deinit();
+         freeBufs(s.conv);
+         freeBufs(s.state);
+         freeBufs(s.kc);
+diff --git a/zig/src/families/flashnext/kv_tier_io.zig b/zig/src/families/flashnext/kv_tier_io.zig
+new file mode 100644
+index 000000000..f47da7f37
+--- /dev/null
++++ b/zig/src/families/flashnext/kv_tier_io.zig
+@@ -0,0 +1,559 @@
++//! Backend-neutral tiered KV primitives: O(1) doubly-linked LRU and O_DIRECT block file with buffered fallback.
++const std = @import("std");
++const builtin = @import("builtin");
++
++pub const align_io = 4096;
++pub const none_slot = std.math.maxInt(u32);
++
++pub fn monoNs() u64 {
++    if (comptime builtin.os.tag != .linux) return 0;
++    var ts: std.os.linux.timespec = undefined;
++    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
++    return @intCast(@as(i128, ts.sec) * 1_000_000_000 + ts.nsec);
++}
++
++/// Fixed-capacity O(1) doubly-linked LRU over KV block slots (shared across layers or per-layer hot cache).
++pub const Lru = struct {
++    cap: u32,
++    used: u32 = 0,
++    head: u32 = none_slot,
++    tail: u32 = none_slot,
++    prev: []u32,
++    next: []u32,
++    owner_layer: []u16,
++    owner_block: []i32,
++
++    pub const Alloc = struct { slot: u32, evicted_layer: u16 = 0, evicted_block: i32 = -1 };
++
++    pub fn init(gpa: std.mem.Allocator, cap: usize) !Lru {
++        if (cap == 0 or cap >= none_slot) return error.InvalidLruCap;
++        const prev = try gpa.alloc(u32, cap);
++        errdefer gpa.free(prev);
++        const next = try gpa.alloc(u32, cap);
++        errdefer gpa.free(next);
++        const owner_layer = try gpa.alloc(u16, cap);
++        errdefer gpa.free(owner_layer);
++        const owner_block = try gpa.alloc(i32, cap);
++        errdefer gpa.free(owner_block);
++        @memset(prev, none_slot);
++        @memset(next, none_slot);
++        @memset(owner_layer, 0);
++        @memset(owner_block, -1);
++        return .{
++            .cap = @intCast(cap),
++            .prev = prev,
++            .next = next,
++            .owner_layer = owner_layer,
++            .owner_block = owner_block,
++        };
++    }
++
++    pub fn deinit(l: *Lru, gpa: std.mem.Allocator) void {
++        gpa.free(l.owner_block);
++        gpa.free(l.owner_layer);
++        gpa.free(l.next);
++        gpa.free(l.prev);
++        l.* = undefined;
++    }
++
++    pub fn reset(l: *Lru) void {
++        l.used = 0;
++        l.head = none_slot;
++        l.tail = none_slot;
++        @memset(l.prev, none_slot);
++        @memset(l.next, none_slot);
++        @memset(l.owner_block, -1);
++    }
++
++    pub fn touch(l: *Lru, slot: u32) void {
++        if (slot == l.head) return;
++        l.unlink(slot);
++        l.pushHead(slot);
++    }
++
++    pub fn allocSlot(l: *Lru, layer: u16, block: i32) Alloc {
++        if (l.used < l.cap) {
++            const slot = l.used;
++            l.used += 1;
++            l.owner_layer[slot] = layer;
++            l.owner_block[slot] = block;
++            l.pushHead(slot);
++            return .{ .slot = slot };
++        }
++        const slot = l.tail;
++        const ev_layer = l.owner_layer[slot];
++        const ev_block = l.owner_block[slot];
++        l.unlink(slot);
++        l.owner_layer[slot] = layer;
++        l.owner_block[slot] = block;
++        l.pushHead(slot);
++        return .{ .slot = slot, .evicted_layer = ev_layer, .evicted_block = ev_block };
++    }
++
++    fn unlink(l: *Lru, slot: u32) void {
++        const p = l.prev[slot];
++        const n = l.next[slot];
++        if (p != none_slot) l.next[p] = n else l.head = n;
++        if (n != none_slot) l.prev[n] = p else l.tail = p;
++        l.prev[slot] = none_slot;
++        l.next[slot] = none_slot;
++    }
++
++    fn pushHead(l: *Lru, slot: u32) void {
++        l.prev[slot] = none_slot;
++        l.next[slot] = l.head;
++        if (l.head != none_slot) l.prev[l.head] = slot else l.tail = slot;
++        l.head = slot;
++    }
++};
++
++var file_seq: std.atomic.Value(u64) = .init(0);
++pub const batch_depth: usize = 128;
++pub const max_batch_reqs: usize = 513;
++pub const merge_gap_blocks: usize = 1;
++pub const max_extent_blocks: usize = 32;
++
++const CoalescedReq = struct { blk: usize, dst: []u8 };
++const Extent = struct { first_blk: usize, len_blks: usize, req_start: usize, req_count: usize, buf_off: usize };
++
++/// Per-stream O_DIRECT NVMe block file indexed by `(layer * max_blocks + b) * block_bytes` with io_uring batching.
++pub const BlockFile = struct {
++    fd: std.posix.fd_t = -1,
++    direct: bool = false,
++    block_bytes: usize,
++    max_blocks: usize,
++    dir: [160]u8 = @splat(0),
++    dir_len: usize = 0,
++    path_buf: [256]u8 = @splat(0),
++    has_file: bool = false,
++    io_buf: []align(align_io) u8,
++    extent_buf: []align(align_io) u8,
++    reqs: []CoalescedReq,
++    extents: []Extent,
++    inflight_extents: usize = 0,
++    inflight_layer: usize = 0,
++    ring: if (builtin.os.tag == .linux) ?std.os.linux.IoUring else void = if (builtin.os.tag == .linux) null else {},
++    reads: u64 = 0,
++    writes: u64 = 0,
++    uring_batches: u64 = 0,
++    coalesced_ops: u64 = 0,
++    coalesced_bytes: u64 = 0,
++
++    pub fn init(gpa: std.mem.Allocator, dir: []const u8, block_bytes: usize, max_blocks: usize) !BlockFile {
++        if (dir.len >= 160) return error.PathTooLong;
++        const aligned_len = std.mem.alignForward(usize, block_bytes, align_io);
++        const io_buf = try gpa.alignedAlloc(u8, .fromByteUnits(align_io), aligned_len);
++        errdefer gpa.free(io_buf);
++        @memset(io_buf, 0);
++        const ext_slots = @min(@max(max_blocks, 16), max_batch_reqs * (1 + merge_gap_blocks));
++        const extent_buf = try gpa.alignedAlloc(u8, .fromByteUnits(align_io), ext_slots * aligned_len);
++        errdefer gpa.free(extent_buf);
++        @memset(extent_buf, 0);
++        const reqs = try gpa.alloc(CoalescedReq, max_batch_reqs);
++        errdefer gpa.free(reqs);
++        const extents = try gpa.alloc(Extent, max_batch_reqs);
++        errdefer gpa.free(extents);
++        var bf: BlockFile = .{
++            .block_bytes = block_bytes,
++            .max_blocks = max_blocks,
++            .dir_len = dir.len,
++            .io_buf = io_buf,
++            .extent_buf = extent_buf,
++            .reqs = reqs,
++            .extents = extents,
++        };
++        if (comptime builtin.os.tag == .linux) {
++            bf.ring = std.os.linux.IoUring.init(256, 0) catch null;
++        }
++        @memcpy(bf.dir[0..dir.len], dir);
++        return bf;
++    }
++
++    pub fn deinit(bf: *BlockFile, gpa: std.mem.Allocator) void {
++        if (bf.inflight_extents > 0) bf.finishBatch() catch {};
++        if (comptime builtin.os.tag == .linux) {
++            if (bf.ring) |*r| r.deinit();
++        }
++        bf.closeFile();
++        gpa.free(bf.extents);
++        gpa.free(bf.reqs);
++        gpa.free(bf.extent_buf);
++        gpa.free(bf.io_buf);
++        bf.* = undefined;
++    }
++
++    pub fn reset(bf: *BlockFile) void {
++        if (bf.inflight_extents > 0) bf.finishBatch() catch {};
++        bf.reads = 0;
++        bf.writes = 0;
++        bf.uring_batches = 0;
++        bf.coalesced_ops = 0;
++        bf.coalesced_bytes = 0;
++    }
++
++    fn closeFile(bf: *BlockFile) void {
++        if (bf.fd >= 0) {
++            _ = std.c.close(bf.fd);
++            bf.fd = -1;
++        }
++        if (bf.has_file) {
++            _ = std.c.unlink(@ptrCast(&bf.path_buf));
++            bf.has_file = false;
++        }
++    }
++
++    fn ensureOpen(bf: *BlockFile) !void {
++        if (bf.fd >= 0) return;
++        const seq = file_seq.fetchAdd(1, .monotonic);
++        const pid: i32 = if (comptime builtin.os.tag == .linux) std.os.linux.getpid() else 0;
++        const base = if (bf.dir_len > 0) bf.dir[0..bf.dir_len] else "/tmp";
++        const s = try std.fmt.bufPrint(bf.path_buf[0 .. bf.path_buf.len - 1], "{s}/tf_kv_{d}_{d}.bin", .{ base, pid, seq });
++        bf.path_buf[s.len] = 0;
++        const path: [:0]const u8 = bf.path_buf[0..s.len :0];
++        const want_direct = comptime builtin.os.tag == .linux;
++        if (want_direct and bf.block_bytes % align_io == 0) {
++            const fd = std.c.open(
++                path.ptr,
++                .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true, .DIRECT = true },
++                @as(std.c.mode_t, 0o600),
++            );
++            if (fd >= 0) {
++                bf.fd = fd;
++                bf.direct = true;
++                bf.has_file = true;
++                return;
++            }
++        }
++        const fd = std.c.open(
++            path.ptr,
++            .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true },
++            @as(std.c.mode_t, 0o600),
++        );
++        if (fd < 0) return error.KvFileOpenFailed;
++        bf.fd = fd;
++        bf.direct = false;
++        bf.has_file = true;
++    }
++
++    fn clearDirect(bf: *BlockFile) !void {
++        if (comptime builtin.os.tag != .linux) return error.IoFailed;
++        const direct_flag: c_int = @bitCast(@as(u32, @bitCast(std.c.O{ .DIRECT = true })));
++        const flags = std.c.fcntl(bf.fd, std.c.F.GETFL);
++        if (flags < 0 or std.c.fcntl(bf.fd, std.c.F.SETFL, flags & ~direct_flag) < 0) return error.IoFailed;
++        bf.direct = false;
++    }
++
++    fn offsetOf(bf: *const BlockFile, layer: usize, block: usize) u64 {
++        return (@as(u64, layer) * @as(u64, bf.max_blocks) + @as(u64, block)) * @as(u64, bf.block_bytes);
++    }
++
++    pub fn writeBlock(bf: *BlockFile, layer: usize, block: usize, src: []const u8) !void {
++        if (src.len != bf.block_bytes) return error.BadBlockSize;
++        try bf.ensureOpen();
++        @memcpy(bf.io_buf[0..bf.block_bytes], src);
++        const off = bf.offsetOf(layer, block);
++        var done: usize = 0;
++        while (done < bf.block_bytes) {
++            const at: usize = if (bf.direct) std.mem.alignBackward(usize, done, align_io) else done;
++            const n = std.c.pwrite(bf.fd, bf.io_buf.ptr + at, bf.block_bytes - at, @intCast(off + at));
++            if (n < 0) {
++                const e = std.posix.errno(n);
++                if (e == .INTR) continue;
++                if (comptime builtin.os.tag == .linux) {
++                    if (e == .INVAL and bf.direct) {
++                        try bf.clearDirect();
++                        continue;
++                    }
++                }
++                return error.KvWriteFailed;
++            }
++            if (n == 0) return error.KvWriteFailed;
++            done = at + @as(usize, @intCast(n));
++        }
++        bf.writes += 1;
++    }
++
++    /// Writes a contiguous run of blocks `[first_blk .. first_blk + srcs.len)` via large O_DIRECT pwrite chunks.
++    pub fn writeRun(bf: *BlockFile, layer: usize, first_blk: usize, srcs: []const []const u8) !void {
++        if (srcs.len == 0) return;
++        if (srcs.len == 1) return bf.writeBlock(layer, first_blk, srcs[0]);
++        try bf.ensureOpen();
++        const max_chunk = @max(@as(usize, 1), bf.extent_buf.len / bf.block_bytes);
++        var at: usize = 0;
++        while (at < srcs.len) {
++            const cnt = @min(max_chunk, srcs.len - at);
++            const total = cnt * bf.block_bytes;
++            for (0..cnt) |i| {
++                if (srcs[at + i].len != bf.block_bytes) return error.BadBlockSize;
++                @memcpy(bf.extent_buf[i * bf.block_bytes ..][0..bf.block_bytes], srcs[at + i]);
++            }
++            const off = bf.offsetOf(layer, first_blk + at);
++            var done: usize = 0;
++            while (done < total) {
++                const p: usize = if (bf.direct) std.mem.alignBackward(usize, done, align_io) else done;
++                const n = std.c.pwrite(bf.fd, bf.extent_buf.ptr + p, total - p, @intCast(off + p));
++                if (n < 0) {
++                    const e = std.posix.errno(n);
++                    if (e == .INTR) continue;
++                    if (comptime builtin.os.tag == .linux) {
++                        if (e == .INVAL and bf.direct) {
++                            try bf.clearDirect();
++                            continue;
++                        }
++                    }
++                    return error.KvWriteFailed;
++                }
++                if (n == 0) return error.KvWriteFailed;
++                done = p + @as(usize, @intCast(n));
++            }
++            bf.writes += cnt;
++            at += cnt;
++        }
++    }
++
++    pub fn readBlock(bf: *BlockFile, layer: usize, block: usize, dst: []u8) !void {
++        if (dst.len != bf.block_bytes) return error.BadBlockSize;
++        if (bf.fd < 0) return error.KvReadFailed;
++        const off = bf.offsetOf(layer, block);
++        var done: usize = 0;
++        while (done < bf.block_bytes) {
++            const at: usize = if (bf.direct) std.mem.alignBackward(usize, done, align_io) else done;
++            const n = std.c.pread(bf.fd, bf.io_buf.ptr + at, bf.block_bytes - at, @intCast(off + at));
++            if (n < 0) {
++                const e = std.posix.errno(n);
++                if (e == .INTR) continue;
++                if (comptime builtin.os.tag == .linux) {
++                    if (e == .INVAL and bf.direct) {
++                        try bf.clearDirect();
++                        continue;
++                    }
++                }
++                return error.KvReadFailed;
++            }
++            if (n == 0) return error.KvReadFailed;
++            done = at + @as(usize, @intCast(n));
++        }
++        @memcpy(dst, bf.io_buf[0..bf.block_bytes]);
++        bf.reads += 1;
++    }
++
++    /// Sorts and coalesces `blocks` into contiguous extents (merging <=1 gap block) and submits async io_uring reads.
++    pub fn startBatch(bf: *BlockFile, layer: usize, blocks: []const usize, dsts: []const []u8) !void {
++        if (blocks.len != dsts.len) return error.BadBlockSize;
++        if (bf.inflight_extents > 0) try bf.finishBatch();
++        if (blocks.len == 0) return;
++        if (blocks.len > max_batch_reqs) return error.BadBlockSize;
++        if (bf.fd < 0) return error.KvReadFailed;
++        const n = blocks.len;
++        for (0..n) |i| {
++            if (dsts[i].len != bf.block_bytes) return error.BadBlockSize;
++            bf.reqs[i] = .{ .blk = blocks[i], .dst = dsts[i] };
++        }
++        std.mem.sort(CoalescedReq, bf.reqs[0..n], {}, struct {
++            fn lt(_: void, a: CoalescedReq, b: CoalescedReq) bool {
++                return a.blk < b.blk;
++            }
++        }.lt);
++        var ne: usize = 0;
++        var buf_off: usize = 0;
++        var i: usize = 0;
++        while (i < n) {
++            const first = bf.reqs[i].blk;
++            var last = first;
++            const req_start = i;
++            i += 1;
++            while (i < n) {
++                const nb = bf.reqs[i].blk;
++                const cand_len = nb - first + 1;
++                if (nb <= last + 1 + merge_gap_blocks and cand_len <= max_extent_blocks and
++                    buf_off + cand_len * bf.block_bytes <= bf.extent_buf.len)
++                {
++                    last = nb;
++                    i += 1;
++                } else break;
++            }
++            const len_blks = last - first + 1;
++            const ext_bytes = len_blks * bf.block_bytes;
++            if (buf_off + ext_bytes > bf.extent_buf.len) {
++                // Buffer full for coalesced batch: complete what we queued and finish rest synchronously.
++                break;
++            }
++            bf.extents[ne] = .{
++                .first_blk = first,
++                .len_blks = len_blks,
++                .req_start = req_start,
++                .req_count = i - req_start,
++                .buf_off = buf_off,
++            };
++            ne += 1;
++            buf_off = std.mem.alignForward(usize, buf_off + ext_bytes, align_io);
++        }
++        bf.inflight_layer = layer;
++        if (comptime builtin.os.tag == .linux) {
++            if (bf.ring) |*ring| {
++                for (0..ne) |ei| {
++                    const e = bf.extents[ei];
++                    const ext_bytes = e.len_blks * bf.block_bytes;
++                    const slice = bf.extent_buf[e.buf_off..][0..ext_bytes];
++                    _ = ring.read(@intCast(ei), bf.fd, .{ .buffer = slice }, bf.offsetOf(layer, e.first_blk)) catch blk: {
++                        _ = try ring.submit();
++                        break :blk try ring.read(@intCast(ei), bf.fd, .{ .buffer = slice }, bf.offsetOf(layer, e.first_blk));
++                    };
++                    bf.coalesced_bytes += ext_bytes;
++                }
++                _ = try ring.submit();
++                bf.inflight_extents = ne;
++                bf.coalesced_ops += ne;
++                bf.uring_batches += 1;
++                if (i < n) {
++                    try bf.finishBatch();
++                    for (bf.reqs[i..n]) |r| try bf.readBlock(layer, r.blk, r.dst);
++                }
++                return;
++            }
++        }
++        for (bf.reqs[0..n]) |r| try bf.readBlock(layer, r.blk, r.dst);
++    }
++
++    /// Reaps async io_uring extent reads started by `startBatch` and scatters blocks into caller destinations.
++    pub fn finishBatch(bf: *BlockFile) !void {
++        if (bf.inflight_extents == 0) return;
++        const ne = bf.inflight_extents;
++        const layer = bf.inflight_layer;
++        bf.inflight_extents = 0;
++        if (comptime builtin.os.tag == .linux) {
++            if (bf.ring) |*ring| {
++                var cqes: [batch_depth]std.os.linux.io_uring_cqe = undefined;
++                var got: usize = 0;
++                var retry_mask: [max_batch_reqs]bool = @splat(false);
++                var any_retry = false;
++                while (got < ne) {
++                    const want: u32 = @intCast(@min(batch_depth, ne - got));
++                    const k = try ring.copy_cqes(cqes[0..want], want);
++                    for (cqes[0..k]) |c| {
++                        const ei: usize = @intCast(c.user_data);
++                        const e = bf.extents[ei];
++                        const want_bytes: i32 = @intCast(e.len_blks * bf.block_bytes);
++                        if (c.res == want_bytes) {
++                            for (bf.reqs[e.req_start .. e.req_start + e.req_count]) |r| {
++                                const rel = (r.blk - e.first_blk) * bf.block_bytes;
++                                @memcpy(r.dst, bf.extent_buf[e.buf_off + rel ..][0..bf.block_bytes]);
++                                bf.reads += 1;
++                            }
++                        } else {
++                            retry_mask[ei] = true;
++                            any_retry = true;
++                        }
++                    }
++                    got += k;
++                }
++                if (any_retry) {
++                    for (0..ne) |ei| {
++                        if (!retry_mask[ei]) continue;
++                        const e = bf.extents[ei];
++                        for (bf.reqs[e.req_start .. e.req_start + e.req_count]) |r| {
++                            try bf.readBlock(layer, r.blk, r.dst);
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    /// Reads `blocks.len` blocks of `layer` into `dsts` via coalesced io_uring extents (chunked to `max_batch_reqs`).
++    pub fn readBlocksBatch(bf: *BlockFile, layer: usize, blocks: []const usize, dsts: []const []u8) !void {
++        if (blocks.len != dsts.len) return error.BadBlockSize;
++        var at: usize = 0;
++        while (at < blocks.len) {
++            const n = @min(max_batch_reqs, blocks.len - at);
++            try bf.startBatch(layer, blocks[at..][0..n], dsts[at..][0..n]);
++            try bf.finishBatch();
++            at += n;
++        }
++    }
++};
++
++test "Lru evicts least recently used slot in O(1) and respects touch" {
++    var lru = try Lru.init(std.testing.allocator, 3);
++    defer lru.deinit(std.testing.allocator);
++    const a0 = lru.allocSlot(0, 10);
++    const a1 = lru.allocSlot(0, 11);
++    const a2 = lru.allocSlot(1, 12);
++    try std.testing.expectEqual(@as(u32, 0), a0.slot);
++    try std.testing.expectEqual(@as(i32, -1), a0.evicted_block);
++    try std.testing.expectEqual(@as(u32, 1), a1.slot);
++    try std.testing.expectEqual(@as(u32, 2), a2.slot);
++    lru.touch(a0.slot); // order MRU..LRU: 0(10), 2(12), 1(11)
++    const a3 = lru.allocSlot(1, 13);
++    try std.testing.expectEqual(a1.slot, a3.slot);
++    try std.testing.expectEqual(@as(u16, 0), a3.evicted_layer);
++    try std.testing.expectEqual(@as(i32, 11), a3.evicted_block);
++}
++
++test "BlockFile writes and reads 8 KiB O_DIRECT blocks cleanly and unlinks on deinit" {
++    var bf = try BlockFile.init(std.testing.allocator, "/tmp", 8192, 16);
++    var saved_path: [256]u8 = undefined;
++    var has_path = false;
++    {
++        defer bf.deinit(std.testing.allocator);
++        var w0: [8192]u8 = undefined;
++        var w1: [8192]u8 = undefined;
++        for (&w0, 0..) |*b, i| b.* = @truncate(i *% 13 +% 7);
++        for (&w1, 0..) |*b, i| b.* = @truncate(i *% 29 +% 3);
++        try bf.writeBlock(0, 2, &w0);
++        try bf.writeBlock(1, 5, &w1);
++        saved_path = bf.path_buf;
++        has_path = bf.has_file;
++        var r0: [8192]u8 = undefined;
++        var r1: [8192]u8 = undefined;
++        try bf.readBlock(0, 2, &r0);
++        try bf.readBlock(1, 5, &r1);
++        try std.testing.expectEqualSlices(u8, &w0, &r0);
++        try std.testing.expectEqualSlices(u8, &w1, &r1);
++        try std.testing.expectEqual(@as(u64, 2), bf.writes);
++        try std.testing.expectEqual(@as(u64, 2), bf.reads);
++    }
++    try std.testing.expect(has_path);
++    try std.testing.expect(std.c.open(@ptrCast(&saved_path), .{ .ACCMODE = .RDONLY }) < 0);
++}
++
++test "BlockFile readBlocksBatch reads 130 random 8 KiB blocks bit for bit via io_uring or fallback" {
++    const gpa = std.testing.allocator;
++    const total = 140;
++    const batch_n = 130;
++    var bf = try BlockFile.init(gpa, "/tmp", 8192, total);
++    defer bf.deinit(gpa);
++    var blk: [8192]u8 = undefined;
++    for (0..total) |b| {
++        for (&blk, 0..) |*byte, i| byte.* = @truncate((b *% 31 +% i *% 17) ^ 0xA5);
++        try bf.writeBlock(0, b, &blk);
++    }
++    var blocks: [batch_n]usize = undefined;
++    const storage = try gpa.alloc(u8, batch_n * 8192);
++    defer gpa.free(storage);
++    var dsts: [batch_n][]u8 = undefined;
++    for (0..batch_n) |i| {
++        blocks[i] = (i * 19 + 3) % total;
++        dsts[i] = storage[i * 8192 ..][0..8192];
++    }
++    try bf.readBlocksBatch(0, &blocks, &dsts);
++    for (0..batch_n) |i| {
++        const b = blocks[i];
++        for (dsts[i], 0..) |byte, j| {
++            try std.testing.expectEqual(@as(u8, @truncate((b *% 31 +% j *% 17) ^ 0xA5)), byte);
++        }
++    }
++    try std.testing.expect(bf.reads >= batch_n);
++    // Coalescing adjacent + gap-1 blocks into larger extents reduces NVMe IOPS vs individual reads.
++    const adj = [_]usize{ 10, 11, 12, 14, 15, 40, 41, 42, 44 };
++    try bf.startBatch(0, &adj, dsts[0..adj.len]);
++    try bf.finishBatch();
++    for (adj, 0..) |b, i| {
++        for (dsts[i], 0..) |byte, j| {
++            try std.testing.expectEqual(@as(u8, @truncate((b *% 31 +% j *% 17) ^ 0xA5)), byte);
++        }
++    }
++    if (comptime builtin.os.tag == .linux) {
++        if (bf.ring != null) try std.testing.expect(bf.coalesced_ops < bf.reads);
++    }
++}
+diff --git a/zig/src/families/flashnext/kv_tier_store.zig b/zig/src/families/flashnext/kv_tier_store.zig
+new file mode 100644
+index 000000000..d5008da8d
+--- /dev/null
++++ b/zig/src/families/flashnext/kv_tier_store.zig
+@@ -0,0 +1,509 @@
++//! A stream's sparse KV blocks past its device ring: mapped host LRU, block table, NVMe fills and prefetch (CUDA).
++const std = @import("std");
++const cuda = @import("cuda");
++const io_mod = @import("kv_tier_io.zig");
++
++pub const Lru = io_mod.Lru;
++pub const BlockFile = io_mod.BlockFile;
++pub const monoNs = io_mod.monoNs;
++
++/// Where the blocks the device ring lets go of live: nowhere (the default, no tier), mapped host RAM, or an NVMe file.
++pub const Mode = enum { device, host, nvme };
++
++/// Host LRU slots one row's sparse pick needs at least: 512 blocks, the open block and one spare.
++pub const min_host_slots_per_row: usize = 514;
++/// Rows a slice resolves, fills and gathers at once (the compact rows: 16 x 2052 positions).
++pub const max_slice_rows: usize = 16;
++/// Picked or missed blocks one row lists at most: 512 and the open block.
++pub const row_cap: usize = io_mod.max_batch_reqs;
++const max_misses: usize = max_slice_rows * row_cap;
++/// Blocks one eviction copy moves a layer: the staging buffer's keys and values.
++const stage_blocks: usize = 256;
++
++/// Mapped meta words: [0] the evicted bound in blocks, [1] the gather's error flag, [2] rows resolved; then lists.
++const head_words = 16;
++const off_miss_n = head_words;
++const off_pick_n = off_miss_n + max_slice_rows;
++const off_miss = off_pick_n + max_slice_rows;
++const off_pick = off_miss + max_misses;
++const meta_words = off_pick + max_misses;
++
++/// A layer's host callback context, at a stable address for graph replays.
++pub const LayerCut = struct { tier: *StreamTier, layer: usize };
++
++pub const Options = struct {
++    mode: Mode,
++    layers: usize,
++    ratio: usize,
++    /// Bytes one position's keys (or values) take in a layer.
++    row_bytes: usize,
++    cap: usize,
++    /// Positions the device ring holds before it wraps, and the recent ones kept past each eviction.
++    ring: usize,
++    window: usize,
++    host_mib: usize,
++    dir: []const u8,
++    /// Each layer's key buffer, then each layer's value buffer (device addresses, position-major).
++    bases: []const u64,
++    /// A block whose evicted bytes are damaged in every layer (a gate's planted fault; -1: none).
++    corrupt_block: i64 = -1,
++};
++
++pub const StreamTier = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    mode: Mode,
++    layers: usize,
++    ratio: usize,
++    row_bytes: usize,
++    block_bytes: usize,
++    cap: usize,
++    max_blocks: usize,
++    ring: usize,
++    window: usize,
++    host_slots: usize,
++    corrupt_block: i64,
++    bases: []u64,
++    host_blocks: cuda.HostBuffer,
++    host_dev: u64,
++    table_buf: cuda.HostBuffer,
++    table_dev: u64,
++    meta_buf: cuda.HostBuffer,
++    meta_dev: u64,
++    stage: cuda.HostBuffer,
++    prev_picked: []i32,
++    prev_picked_cnt: []usize,
++    batch_blocks: []usize,
++    batch_dsts: [][]u8,
++    prefetch_blocks: []usize,
++    prefetch_slots: []u32,
++    prefetch_dsts: [][]u8,
++    prefetch_layer: ?usize = null,
++    prefetch_n: usize = 0,
++    prefetch_min: usize = 0,
++    prefetch_max: usize = 0,
++    /// Blocks below this were copied out of the ring (every one to the file too in NVMe mode).
++    evicted_hi: usize = 0,
++    host_lru: Lru,
++    file: ?BlockFile = null,
++    cuts: []LayerCut,
++    /// The first error a host callback met (@intFromError; 0: none), reported by `check`.
++    failed: std.atomic.Value(u16) = .init(0),
++    evictions: u64 = 0,
++    nvme_fills: u64 = 0,
++    stat_hits: u64 = 0,
++    stat_predicted: u64 = 0,
++    stat_misses: u64 = 0,
++    stat_decode_calls: u64 = 0,
++    stat_fills: u64 = 0,
++    stat_stall_ns: u64 = 0,
++    stat_pwait_ns: u64 = 0,
++    stat_miss_io_ns: u64 = 0,
++    stat_evict_ns: u64 = 0,
++
++    pub fn blockBytesOf(ratio: usize, row_bytes: usize) usize {
++        return 2 * ratio * row_bytes;
++    }
++
++    pub fn maxBlocksOf(cap: usize, ratio: usize) usize {
++        return cap / ratio + 2;
++    }
++
++    pub fn hostSlotsOf(mode: Mode, layers: usize, max_blocks: usize, block_bytes: usize, host_mib: usize) usize {
++        const all = @max(layers * max_blocks, min_host_slots_per_row);
++        if (mode == .host) return all;
++        const want: usize = if (host_mib > 0) host_mib << 20 else 256 << 20;
++        return @min(all, @max(want / block_bytes, min_host_slots_per_row));
++    }
++
++    /// Host bytes one stream's tier pins: its LRU blocks, block table, meta words and eviction staging.
++    pub fn hostBytesOf(o: Options) usize {
++        const bb = blockBytesOf(o.ratio, o.row_bytes);
++        const mb = maxBlocksOf(o.cap, o.ratio);
++        return hostSlotsOf(o.mode, o.layers, mb, bb, o.host_mib) * bb + o.layers * mb * 4 + meta_words * 4 + stage_blocks * bb;
++    }
++
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, o: Options) !*StreamTier {
++        if (o.mode == .device or o.layers == 0 or o.bases.len != 2 * o.layers) return error.KvTierShape;
++        const bb = blockBytesOf(o.ratio, o.row_bytes);
++        const max_blocks = maxBlocksOf(o.cap, o.ratio);
++        const host_slots = hostSlotsOf(o.mode, o.layers, max_blocks, bb, o.host_mib);
++        const t = try gpa.create(StreamTier);
++        errdefer gpa.destroy(t);
++        const bases = try gpa.dupe(u64, o.bases);
++        errdefer gpa.free(bases);
++        var host_blocks = try cuda.HostBuffer.allocMapped(d, host_slots * bb);
++        errdefer host_blocks.free();
++        var table_buf = try cuda.HostBuffer.allocMapped(d, o.layers * max_blocks * 4);
++        errdefer table_buf.free();
++        var meta_buf = try cuda.HostBuffer.allocMapped(d, meta_words * 4);
++        errdefer meta_buf.free();
++        var stage = try cuda.HostBuffer.alloc(d, stage_blocks * bb);
++        errdefer stage.free();
++        const prev_picked = try gpa.alloc(i32, o.layers * row_cap);
++        errdefer gpa.free(prev_picked);
++        const prev_picked_cnt = try gpa.alloc(usize, o.layers);
++        errdefer gpa.free(prev_picked_cnt);
++        const batch_blocks = try gpa.alloc(usize, max_misses);
++        errdefer gpa.free(batch_blocks);
++        const batch_dsts = try gpa.alloc([]u8, max_misses);
++        errdefer gpa.free(batch_dsts);
++        const prefetch_blocks = try gpa.alloc(usize, row_cap);
++        errdefer gpa.free(prefetch_blocks);
++        const prefetch_slots = try gpa.alloc(u32, row_cap);
++        errdefer gpa.free(prefetch_slots);
++        const prefetch_dsts = try gpa.alloc([]u8, row_cap);
++        errdefer gpa.free(prefetch_dsts);
++        var host_lru = try Lru.init(gpa, host_slots);
++        errdefer host_lru.deinit(gpa);
++        var file: ?BlockFile = if (o.mode == .nvme) try BlockFile.init(gpa, o.dir, bb, max_blocks) else null;
++        errdefer if (file) |*f| f.deinit(gpa);
++        const cuts = try gpa.alloc(LayerCut, o.layers);
++        errdefer gpa.free(cuts);
++        t.* = .{
++            .gpa = gpa,
++            .d = d,
++            .mode = o.mode,
++            .layers = o.layers,
++            .ratio = o.ratio,
++            .row_bytes = o.row_bytes,
++            .block_bytes = bb,
++            .cap = o.cap,
++            .max_blocks = max_blocks,
++            .ring = o.ring,
++            .corrupt_block = o.corrupt_block,
++            .window = o.window,
++            .host_slots = host_slots,
++            .bases = bases,
++            .host_blocks = host_blocks,
++            .host_dev = try host_blocks.device(),
++            .table_buf = table_buf,
++            .table_dev = try table_buf.device(),
++            .meta_buf = meta_buf,
++            .meta_dev = try meta_buf.device(),
++            .stage = stage,
++            .prev_picked = prev_picked,
++            .prev_picked_cnt = prev_picked_cnt,
++            .batch_blocks = batch_blocks,
++            .batch_dsts = batch_dsts,
++            .prefetch_blocks = prefetch_blocks,
++            .prefetch_slots = prefetch_slots,
++            .prefetch_dsts = prefetch_dsts,
++            .host_lru = host_lru,
++            .file = file,
++            .cuts = cuts,
++        };
++        for (cuts, 0..) |*c, i| c.* = .{ .tier = t, .layer = i };
++        @memset(t.table_buf.slice(i32), -1);
++        @memset(t.meta_buf.slice(i32), 0);
++        @memset(t.prev_picked_cnt, 0);
++        return t;
++    }
++
++    /// Frees the tier after its stream drained, logging what it moved (the gate's line).
++    pub fn deinit(t: *StreamTier) void {
++        if (t.prefetch_layer != null) t.finishPrefetch() catch {};
++        t.logStats();
++        const gpa = t.gpa;
++        gpa.free(t.cuts);
++        if (t.file) |*f| f.deinit(gpa);
++        t.host_lru.deinit(gpa);
++        inline for (.{ t.prefetch_dsts, t.prefetch_slots, t.prefetch_blocks, t.batch_dsts, t.batch_blocks, t.prev_picked_cnt, t.prev_picked, t.bases }) |s| gpa.free(s);
++        t.stage.free();
++        t.meta_buf.free();
++        t.table_buf.free();
++        t.host_blocks.free();
++        gpa.destroy(t);
++    }
++
++    fn logStats(t: *const StreamTier) void {
++        if (t.evictions == 0 and t.stat_fills == 0) return;
++        const f: ?BlockFile = t.file;
++        const steps = t.stat_decode_calls / @max(t.layers, 1);
++        const reads: u64 = if (f) |x| x.reads else 0;
++        const writes: u64 = if (f) |x| x.writes else 0;
++        const io_bytes: u64 = if (f) |x| x.coalesced_bytes else 0;
++        const fmt = "flashnext kv tier {t}: evicted_blocks={d} host_slots={d} decode_steps={d} hits={d} predicted={d} " ++
++            "misses={d} nvme_reads={d} nvme_writes={d} read_bytes={d} io_bytes={d} fills={d} stall_ns={d} " ++
++            "prefetch_wait_ns={d} miss_io_ns={d} evict_ns={d}";
++        std.log.info(fmt, .{ t.mode, t.evictions, t.host_slots, steps, t.stat_hits, t.stat_predicted, t.stat_misses, reads, writes, reads * @as(u64, t.block_bytes), io_bytes, t.stat_fills, t.stat_stall_ns, t.stat_pwait_ns, t.stat_miss_io_ns, t.stat_evict_ns });
++    }
++
++    /// A host callback's error, or the gather's flag for a block it found unfilled.
++    pub fn check(t: *StreamTier) !void {
++        const code = t.failed.load(.acquire);
++        if (code != 0) return @errorFromInt(code);
++        if (t.metaWords()[1] != 0) return error.KvTierUnfilledBlock;
++    }
++
++    fn fail(t: *StreamTier, err: anyerror) void {
++        _ = t.failed.cmpxchgStrong(0, @intFromError(err), .acq_rel, .acquire);
++    }
++
++    fn metaWords(t: *const StreamTier) []i32 {
++        return t.meta_buf.slice(i32);
++    }
++
++    pub fn metaDev(t: *const StreamTier, comptime w: enum { head, miss, miss_n, pick, pick_n }) u64 {
++        return t.meta_dev + 4 * switch (w) {
++            .head => 0,
++            .miss => off_miss,
++            .miss_n => off_miss_n,
++            .pick => off_pick,
++            .pick_n => off_pick_n,
++        };
++    }
++
++    pub fn tableDev(t: *const StreamTier, layer: usize) u64 {
++        return t.table_dev + layer * t.max_blocks * 4;
++    }
++
++    fn tableLayer(t: *StreamTier, layer: usize) []i32 {
++        return t.table_buf.slice(i32)[layer * t.max_blocks ..][0..t.max_blocks];
++    }
++
++    fn rowSlice(all: []const i32, cnts: []const i32, r: usize) []const i32 {
++        const c = cnts[r];
++        if (c <= 0) return &.{};
++        return all[r * row_cap ..][0..@min(@as(usize, @intCast(c)), row_cap)];
++    }
++
++    /// Rows a slice takes so the host LRU never evicts a block the same slice picked.
++    pub fn maxSliceRows(t: *const StreamTier) usize {
++        if (t.mode == .host) return max_slice_rows;
++        return @min(max_slice_rows, @max(1, t.host_slots / min_host_slots_per_row));
++    }
++
++    fn allocHostSlot(t: *StreamTier, layer: usize, b: usize) u32 {
++        const got = t.host_lru.allocSlot(@intCast(layer), @intCast(b));
++        if (got.evicted_block >= 0) {
++            const tbl = t.tableLayer(got.evicted_layer);
++            const code: i32 = -@as(i32, @intCast(got.slot)) - 2;
++            if (tbl[@intCast(got.evicted_block)] == code) tbl[@intCast(got.evicted_block)] = -1;
++        }
++        return got.slot;
++    }
++
++    fn slotBytes(t: *StreamTier, slot: usize) []u8 {
++        return t.host_blocks.bytes[slot * t.block_bytes ..][0..t.block_bytes];
++    }
++
++    /// Before a pass writes positions [p0, p0 + n): the ring positions they overwrite are copied out first.
++    pub fn prepareWrite(t: *StreamTier, stream: cuda.Stream, p0: usize, n: usize) !void {
++        try t.check();
++        if (n == 0) return;
++        if (p0 < t.evicted_hi * t.ratio) return error.KvTierRewind;
++        const end = p0 + n;
++        if (end > t.cap) return error.KvBlockOutOfRange;
++        if (end <= t.ring) return;
++        const must = (end - t.ring + t.ratio - 1) / t.ratio;
++        if (t.evicted_hi >= must) return;
++        const target = @min(@max(must, (p0 -| t.window) / t.ratio), p0 / t.ratio);
++        if (target < must) return error.KvTierRingShort;
++        const t0 = monoNs();
++        // the ring's rows are final and no host callback is in flight once the stream drains
++        try stream.synchronize();
++        if (t.prefetch_layer != null) try t.finishPrefetch();
++        const per_turn = t.ring / t.ratio;
++        var b = t.evicted_hi;
++        while (b < target) {
++            const turn_end = (b / per_turn + 1) * per_turn;
++            const nb = @min(@min(target - b, stage_blocks), turn_end - b);
++            try t.evictRun(b, nb);
++            b += nb;
++        }
++        t.evicted_hi = target;
++        t.metaWords()[0] = @intCast(target);
++        t.stat_evict_ns += monoNs() -| t0;
++    }
++
++    fn evictRun(t: *StreamTier, b0: usize, nb: usize) !void {
++        const half = t.ratio * t.row_bytes;
++        const run = nb * half;
++        const ks = t.stage.bytes[0..run];
++        const vs = t.stage.bytes[stage_blocks * half ..][0..run];
++        var srcs: [stage_blocks][]const u8 = undefined;
++        for (0..t.layers) |l| {
++            try t.d.check(t.d.api.cuMemcpyDtoH_v2(ks.ptr, t.bases[l] + b0 * half, run), "cuMemcpyDtoH");
++            try t.d.check(t.d.api.cuMemcpyDtoH_v2(vs.ptr, t.bases[t.layers + l] + b0 * half, run), "cuMemcpyDtoH");
++            for (0..nb) |i| {
++                const hs = t.allocHostSlot(l, b0 + i);
++                const dst = t.slotBytes(hs);
++                @memcpy(dst[0..half], ks[i * half ..][0..half]);
++                @memcpy(dst[half..], vs[i * half ..][0..half]);
++                if (t.corrupt_block == @as(i64, @intCast(b0 + i))) for (dst[0..@min(dst.len, 128)]) |*x| {
++                    x.* ^= 0x5A;
++                };
++                t.tableLayer(l)[b0 + i] = -@as(i32, @intCast(hs)) - 2;
++                srcs[i] = dst;
++            }
++            if (t.file) |*f| try f.writeRun(l, b0, srcs[0..nb]);
++            t.evictions += nb;
++        }
++    }
++
++    /// Submits coalesced io_uring reads of the blocks `layer` picked last step that only the file holds.
++    pub fn startPrefetch(t: *StreamTier, layer: usize) !void {
++        if (t.mode != .nvme) return;
++        if (t.prefetch_layer != null) try t.finishPrefetch();
++        const file = &(t.file orelse return);
++        if (file.fd < 0) return;
++        const tbl = t.tableLayer(layer);
++        const cap_pref = @min(@as(usize, 64), @max(1, t.host_slots / 2));
++        const ra: usize = if (t.host_slots >= 65_536) 8 else 1;
++        var k: usize = 0;
++        var pmin: usize = std.math.maxInt(usize);
++        var pmax: usize = 0;
++        const n_src: usize = if (layer > 0) 2 else 1;
++        for (0..n_src) |src_i| {
++            if (src_i > 0 and k >= 16) break;
++            const src_cap = if (src_i == 0) cap_pref else @min(cap_pref, 32);
++            const src_l = layer - src_i;
++            const cnt = t.prev_picked_cnt[src_l];
++            if (cnt == 0) continue;
++            for (t.prev_picked[src_l * row_cap ..][0..cnt]) |bi| {
++                if (bi < 0 or @as(usize, @intCast(bi)) >= t.evicted_hi) continue;
++                const b: usize = @intCast(bi);
++                if (tbl[b] != -1 or k >= src_cap) continue;
++                const base = (b / ra) * ra;
++                const hi = if (ra > 1) @min(base + ra, t.evicted_hi) else b + 1;
++                var bb = if (ra > 1) base else b;
++                while (bb < hi and k < src_cap) : (bb += 1) {
++                    if (tbl[bb] != -1) continue;
++                    const dup = for (t.prefetch_blocks[0..k]) |pb| {
++                        if (pb == bb) break true;
++                    } else false;
++                    if (dup) continue;
++                    const hs = t.allocHostSlot(layer, bb);
++                    t.prefetch_blocks[k] = bb;
++                    t.prefetch_slots[k] = hs;
++                    t.prefetch_dsts[k] = t.slotBytes(hs);
++                    pmin = @min(pmin, bb);
++                    pmax = @max(pmax, bb);
++                    k += 1;
++                }
++            }
++        }
++        if (k == 0) return;
++        try file.startBatch(layer, t.prefetch_blocks[0..k], t.prefetch_dsts[0..k]);
++        t.prefetch_layer = layer;
++        t.prefetch_n = k;
++        t.prefetch_min = pmin;
++        t.prefetch_max = pmax;
++    }
++
++    /// Completes an in-flight prefetch and publishes its blocks in the table.
++    pub fn finishPrefetch(t: *StreamTier) !void {
++        const l = t.prefetch_layer orelse return;
++        const n = t.prefetch_n;
++        t.prefetch_layer = null;
++        t.prefetch_n = 0;
++        const file = &(t.file orelse return);
++        try file.finishBatch();
++        const tbl = t.tableLayer(l);
++        for (t.prefetch_blocks[0..n], t.prefetch_slots[0..n]) |b, hs| {
++            if (tbl[b] == -1) {
++                tbl[b] = -@as(i32, @intCast(hs)) - 2;
++                t.nvme_fills += 1;
++            }
++        }
++    }
++
++    /// cuLaunchHostFunc's entry: a layer's misses filled after its resolve, before its gather (no CUDA calls).
++    pub fn fillCut(ctx: ?*anyopaque) callconv(.c) void {
++        const cut: *LayerCut = @ptrCast(@alignCast(ctx.?));
++        cut.tier.fill(cut.layer) catch |err| cut.tier.fail(err);
++    }
++
++    /// The resolve's lists: touch every picked host block, read the missing ones, then prefetch the next layer's.
++    fn fill(t: *StreamTier, layer: usize) !void {
++        if (t.failed.load(.acquire) != 0) return;
++        const w = t.metaWords();
++        const rows = @min(@as(usize, @intCast(@max(w[2], 0))), max_slice_rows);
++        const pref_here = t.prefetch_layer != null and t.prefetch_layer.? == layer;
++        const pref_n: usize = if (pref_here) t.prefetch_n else 0;
++        const pmin = t.prefetch_min;
++        const pmax = t.prefetch_max;
++        const t_pw0 = monoNs();
++        if (t.prefetch_layer != null) try t.finishPrefetch();
++        const pw_ns = monoNs() -| t_pw0;
++        const t_st0 = monoNs();
++        t.stat_fills += 1;
++        const tbl = t.tableLayer(layer);
++        const pick_n = w[off_pick_n..][0..max_slice_rows];
++        const picks = w[off_pick..][0..max_misses];
++        const miss_n = w[off_miss_n..][0..max_slice_rows];
++        const misses = w[off_miss..][0..max_misses];
++        const decode = rows == 1 and pick_n[0] > 0;
++        if (decode) {
++            t.stat_decode_calls += 1;
++            t.stat_pwait_ns += pw_ns;
++        }
++        // every host block this slice picked is touched before any miss takes a slot (no self-eviction)
++        for (0..rows) |r| {
++            const row = rowSlice(picks, pick_n, r);
++            if (decode) {
++                @memcpy(t.prev_picked[layer * row_cap ..][0..row.len], row);
++                t.prev_picked_cnt[layer] = row.len;
++            }
++            for (row) |bi| {
++                if (bi < 0 or @as(usize, @intCast(bi)) >= t.max_blocks) continue;
++                const entry = tbl[@intCast(bi)];
++                if (entry > -2) continue;
++                t.host_lru.touch(@intCast(-entry - 2));
++                if (!decode) continue;
++                const b: usize = @intCast(bi);
++                const was_pref = pref_n > 0 and b >= pmin and b <= pmax and for (t.prefetch_blocks[0..pref_n]) |pb| {
++                    if (pb == b) break true;
++                } else false;
++                if (was_pref) t.stat_predicted += 1 else t.stat_hits += 1;
++            }
++        }
++        var batch_n: usize = 0;
++        var uniq: usize = 0;
++        for (0..rows) |r| {
++            for (rowSlice(misses, miss_n, r)) |bi| {
++                if (bi < 0 or @as(usize, @intCast(bi)) >= t.evicted_hi) return error.KvBlockOutOfRange;
++                const b: usize = @intCast(bi);
++                if (tbl[b] != -1) continue;
++                uniq += 1;
++                const ra: usize = if (decode and t.host_slots >= 65_536) (if (uniq <= 16) 8 else if (uniq <= 32) 4 else 1) else 1;
++                const lo = (b / ra) * ra;
++                const hi = if (ra > 1) @min(lo + ra, t.evicted_hi) else b + 1;
++                var bb = if (ra > 1) lo else b;
++                while (bb < hi and batch_n < max_misses) : (bb += 1) {
++                    if (tbl[bb] != -1) continue;
++                    const hs = t.allocHostSlot(layer, bb);
++                    tbl[bb] = -@as(i32, @intCast(hs)) - 2;
++                    t.batch_blocks[batch_n] = bb;
++                    t.batch_dsts[batch_n] = t.slotBytes(hs);
++                    batch_n += 1;
++                }
++            }
++        }
++        if (batch_n > 0) {
++            const file = &(t.file orelse return error.MissingBlockFile);
++            const t_io0 = monoNs();
++            try file.readBlocksBatch(layer, t.batch_blocks[0..batch_n], t.batch_dsts[0..batch_n]);
++            if (decode) t.stat_miss_io_ns += monoNs() -| t_io0;
++            t.nvme_fills += batch_n;
++            if (decode) t.stat_misses += uniq;
++        }
++        // the next layer's likely blocks load while this layer's attention and the layers between run
++        if (t.mode == .nvme and decode and layer + 1 < t.layers and t.host_slots >= 2048) try t.startPrefetch(layer + 1);
++        t.stat_stall_ns += monoNs() -| t_st0;
++    }
++};
++
++test {
++    _ = io_mod;
++}
++
++test "host slots: all blocks in host mode, a bounded budget in NVMe mode, never under one row's pick" {
++    const bb = StreamTier.blockBytesOf(4, 1024);
++    try std.testing.expectEqual(@as(usize, 8192), bb);
++    try std.testing.expectEqual(@as(usize, 10 * 1026), StreamTier.hostSlotsOf(.host, 10, 1026, bb, 0));
++    try std.testing.expectEqual(@as(usize, (256 << 20) / bb), StreamTier.hostSlotsOf(.nvme, 10, 65538, bb, 0));
++    try std.testing.expectEqual(min_host_slots_per_row, StreamTier.hostSlotsOf(.nvme, 10, 65538, bb, 1));
++    try std.testing.expectEqual(@as(usize, 10 * 1026), StreamTier.hostSlotsOf(.nvme, 10, 1026, bb, 4096));
++}

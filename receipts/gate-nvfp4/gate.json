@@ -1,0 +1,207 @@
+[
+ {
+  "gate": "conformance",
+  "passed": true,
+  "line": "5 passed of drafted, repeat, concurrent, refusals, cancel; 5/5 plants red; resumed, evict not run (no fresh URL)",
+  "skipped": false,
+  "seconds": 315.15985444001853,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "hashes",
+  "passed": false,
+  "line": "0/12 equal; fibonacci-raw greedy seed 1234: got d9ac82aeb580ca638217187579c7e6235442f6b5f8e87f299f068263bcf05393, expected c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8; fibonacci-raw sampled seed 1234: got 241c6f840ecacf41200ad9ee80718481690fa9067862e5fca481a895029c3d66, expected feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340; fibonacci-raw sampled seed 1235: got 1d96418163613c3b36d1bbf1ed7d91b50bbdf7b49e80c913206668cd40c7e28a, expected 2d58b7f1016167ade929eac380ab946573892861d004f61fb303a66478f25efe; fibonacci-raw sampled seed 1236: got dfd46a612ebdcae59800d8aaa98f1ed8937284c53df1061244dd78f82ca97633, expected 1600fafbdf63c4d61c93efb91e36404b59c3bc124bd5e8de18b184475f339168",
+  "skipped": false,
+  "seconds": 55.678942276048474,
+  "rows": [
+   {
+    "prompt": "fibonacci-raw",
+    "mode": "greedy",
+    "seed": 1234,
+    "expected": "c996fe6f0435d697305d06cc271824c6bc12aeff906d16340bec18b7b8f99ac8",
+    "got": "d9ac82aeb580ca638217187579c7e6235442f6b5f8e87f299f068263bcf05393"
+   },
+   {
+    "prompt": "fibonacci-raw",
+    "mode": "sampled",
+    "seed": 1234,
+    "expected": "feb7d30fbca28e9fc417fbb659623a936bf0020ec98683c01b87289145d3c340",
+    "got": "241c6f840ecacf41200ad9ee80718481690fa9067862e5fca481a895029c3d66"
+   },
+   {
+    "prompt": "fibonacci-raw",
+    "mode": "sampled",
+    "seed": 1235,
+    "expected": "2d58b7f1016167ade929eac380ab946573892861d004f61fb303a66478f25efe",
+    "got": "1d96418163613c3b36d1bbf1ed7d91b50bbdf7b49e80c913206668cd40c7e28a"
+   },
+   {
+    "prompt": "fibonacci-raw",
+    "mode": "sampled",
+    "seed": 1236,
+    "expected": "1600fafbdf63c4d61c93efb91e36404b59c3bc124bd5e8de18b184475f339168",
+    "got": "dfd46a612ebdcae59800d8aaa98f1ed8937284c53df1061244dd78f82ca97633"
+   },
+   {
+    "prompt": "fibonacci-raw",
+    "mode": "sampled",
+    "seed": 1237,
+    "expected": "6199bb13be2b61d3a56893dd93118d7ca5aeb87e287607ededcf79b8c5a65f16",
+    "got": "f4ad6c10eecb7f1eeac1f713ec8b8382edddc9a434340acbb556b49b17b9cdeb"
+   },
+   {
+    "prompt": "fibonacci-raw",
+    "mode": "sampled",
+    "seed": 1238,
+    "expected": "f67d21e0759d5abaadaae1418070d08bccc6c58ad7f74db42c00c59006dc05dc",
+    "got": "39f6c7357698730f75f73faabc5fe801c7a897b6e140c616e8a1829b8e4c2199"
+   },
+   {
+    "prompt": "gpu-chat-no-think",
+    "mode": "greedy",
+    "seed": 1234,
+    "expected": "ba0c7980d506d3ba4b076fc2590dc99dbea82a277c37c84cbf52e0a69afc2c23",
+    "got": "ff7aa2463f0f0456c4bc823af98ec7b588edecdd95c5a7859911287fb2779023"
+   },
+   {
+    "prompt": "gpu-chat-no-think",
+    "mode": "sampled",
+    "seed": 1234,
+    "expected": "2f5cbf01ec32fe49d02712c4f2938201eaf3827357d568166153c7781949014f",
+    "got": "147989878c7a325795de8b07efea16a6cc479a7250339fe8b22d7333d176af9c"
+   },
+   {
+    "prompt": "gpu-chat-no-think",
+    "mode": "sampled",
+    "seed": 1235,
+    "expected": "4da52bc3ef23817f9a863360e66392a05760812bae2f66edc98c0f8622435d3a",
+    "got": "c8ba45bec8c860da8bc7bb2e5cbeb1eb8be65672aa917a49a975f5c8a79f5360"
+   },
+   {
+    "prompt": "gpu-chat-no-think",
+    "mode": "sampled",
+    "seed": 1236,
+    "expected": "869596dfce82ef43bdbf526f0cd389eca3144f6db218b68e9fdbdc90bfb60288",
+    "got": "39d892fe3f8bc68aade89598c5debbad282db0348d85eaaddfa24864e11b7cb9"
+   },
+   {
+    "prompt": "gpu-chat-no-think",
+    "mode": "sampled",
+    "seed": 1237,
+    "expected": "a1ccb7c1947a850eec657c44bb0f411aeef94e779e0d79d6fa82c0671a528740",
+    "got": "0b105e0caca3b5d06c2918de8b8a04df9680ec2e970d8562720e0da4b0367c51"
+   },
+   {
+    "prompt": "gpu-chat-no-think",
+    "mode": "sampled",
+    "seed": 1238,
+    "expected": "07beb94168ae7fd6d8814f3652488e14674a0e97ed09cb9515f7bf397aa99444",
+    "got": "c5909709a4c9f3ffd7e63b7579426c5e6c45b1139350c9ac7f8a52e05bf26052"
+   }
+  ],
+  "metrics": {}
+ },
+ {
+  "gate": "cache_parity",
+  "passed": true,
+  "line": "resumed == fresh (3d2fb6158d63, cached 268 tokens)",
+  "skipped": false,
+  "seconds": 2.3117487150011584,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "long_context",
+  "passed": true,
+  "line": "needs --long-context",
+  "skipped": true,
+  "seconds": 0.0,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "nondeterminism",
+  "passed": true,
+  "line": "16 copies of fibonacci-raw (up to 16 open at once); one output a mode",
+  "skipped": false,
+  "seconds": 9.280663770972751,
+  "rows": [
+   {
+    "mode": "greedy",
+    "hashes": [
+     "d9ac82aeb580ca638217187579c7e6235442f6b5f8e87f299f068263bcf05393",
+     "d9ac82aeb580ca638217187579c7e6235442f6b5f8e87f299f068263bcf05393",
+     "d9ac82aeb580ca638217187579c7e6235442f6b5f8e87f299f068263bcf05393",
+     "d9ac82aeb580ca638217187579c7e6235442f6b5f8e87f299f068263bcf05393",
+     "d9ac82aeb580ca638217187579c7e6235442f6b5f8e87f299f068263bcf05393",
+     "d9ac82aeb580ca638217187579c7e6235442f6b5f8e87f299f068263bcf05393",
+     "d9ac82aeb580ca638217187579c7e6235442f6b5f8e87f299f068263bcf05393",
+     "d9ac82aeb580ca638217187579c7e6235442f6b5f8e87f299f068263bcf05393"
+    ]
+   },
+   {
+    "mode": "sampled",
+    "hashes": [
+     "241c6f840ecacf41200ad9ee80718481690fa9067862e5fca481a895029c3d66",
+     "241c6f840ecacf41200ad9ee80718481690fa9067862e5fca481a895029c3d66",
+     "241c6f840ecacf41200ad9ee80718481690fa9067862e5fca481a895029c3d66",
+     "241c6f840ecacf41200ad9ee80718481690fa9067862e5fca481a895029c3d66",
+     "241c6f840ecacf41200ad9ee80718481690fa9067862e5fca481a895029c3d66",
+     "241c6f840ecacf41200ad9ee80718481690fa9067862e5fca481a895029c3d66",
+     "241c6f840ecacf41200ad9ee80718481690fa9067862e5fca481a895029c3d66",
+     "241c6f840ecacf41200ad9ee80718481690fa9067862e5fca481a895029c3d66"
+    ]
+   }
+  ],
+  "metrics": {}
+ },
+ {
+  "gate": "canary",
+  "passed": true,
+  "line": "3/3 probes",
+  "skipped": false,
+  "seconds": 0.9710935589973815,
+  "rows": [],
+  "metrics": {}
+ },
+ {
+  "gate": "mmlu",
+  "passed": true,
+  "line": "154/200 right (0.770, bar 0.7)",
+  "skipped": false,
+  "seconds": 357.2391183790169,
+  "rows": [],
+  "metrics": {
+   "right": 154,
+   "total": 200
+  }
+ },
+ {
+  "gate": "grounded",
+  "passed": true,
+  "line": "answered 17/17 right, fabricated 0/13, abstained 0/17 (bar 0.8, max fabricated 0)",
+  "skipped": false,
+  "seconds": 7.173081336950418,
+  "rows": [],
+  "metrics": {
+   "right": 17,
+   "fabricated": 0,
+   "abstained": 0,
+   "answerable": 17,
+   "unanswerable": 13
+  }
+ },
+ {
+  "gate": "tools",
+  "passed": true,
+  "line": "8/8 chains",
+  "skipped": false,
+  "seconds": 22.246882536972407,
+  "rows": [],
+  "metrics": {
+   "passed": 8,
+   "chains": 8
+  }
+ }
+]

@@ -1,0 +1,635 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:59:25 +0700
+Subject: [PATCH 32/33] flashnext: screened output head behind
+ TF_FLASHNEXT_HEAD_SCREEN=1
+
+Off by default. At load, a group-64 affine 2-bit copy of the unsplit BF16 head
+is built on affine8.cu's tiles (about 159 MiB). Every whole-head call then
+does the following:
+
+- Scores each column with the 2-bit copy.
+- In each row, ranks the 64-column blocks by their best copy score and
+  rescores the 16 best blocks with the same BF16 qmmf, K slices pinned to 1.
+  The exact scores are bit-identical to the full head's.
+- Runs rows 16 at a time, so a row's scores never depend on the rows
+  beside it.
+
+The BF16 rescore of the gathered blocks runs as a plain launch: under
+TF_FLASHNEXT_PDL=1 qmmf streams its weights in before its wait, so it could
+otherwise read the gathered rows before they are written. The screen launches
+its own kernels (cuda_head_screen.zig), and cuda_prompt.zig drops eleven unused
+aliases to stay within 600 lines.
+
+Spark GB10, Qwen4-35B-A3B NVFP4-MXFP8D, with the first 4-bit form of the
+screen, ABBA in one lock hold (decode graph on, PDL off). All 32 runs hash
+equal to the base: flag off and on, no-drafts and MTP, x1 and x16.
+
+                 flag off   flag on
+  no-drafts x1     44.3      51.5   +16.2%
+  no-drafts x16   221.3     228.9    +3.4%
+  MTP x1           83.1      90.4    +8.8%
+  MTP x16         285.1     288.2    +1.1%
+---
+ docs/environment.md                           |   1 +
+ zig/kernels/cuda/flashnext_hc.cu              |   1 +
+ zig/kernels/cuda/flashnext_head_screen.cuh    | 121 +++++++++
+ .../core/contract/flashnext_tile_records.zig  |   5 +
+ .../families/flashnext/cuda_batch_head.zig    |   1 +
+ .../families/flashnext/cuda_batch_state.zig   |   4 +-
+ zig/src/families/flashnext/cuda_glue.zig      |  10 +
+ .../families/flashnext/cuda_head_screen.zig   | 237 ++++++++++++++++++
+ zig/src/families/flashnext/cuda_prompt.zig    |  23 +-
+ zig/src/platform/environment.zig              |   1 +
+ .../platform/environment_flashnext_test.zig   |   4 +-
+ 11 files changed, 388 insertions(+), 20 deletions(-)
+ create mode 100644 zig/kernels/cuda/flashnext_head_screen.cuh
+ create mode 100644 zig/src/families/flashnext/cuda_head_screen.zig
+
+diff --git a/docs/environment.md b/docs/environment.md
+index 5a3bf99e5..18ec32ac5 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -256,6 +256,7 @@ stops the start with the variable, the supplied text and the accepted forms.
+ | `TF_FLASHNEXT_BATCH_HEADS` | Exactly `0` or `1`; default on |
+ | `TF_FLASHNEXT_SAMPLED_HEADS` | Exactly `0` or `1`; default on |
+ | `TF_FLASHNEXT_SHARED_SIDE` | Exactly `0` or `1`; default on |
++| `TF_FLASHNEXT_HEAD_SCREEN` | Exactly `0` or `1`; default off. `1` builds a group-64 affine 2-bit copy of an unsplit BF16 output head at load (about 159 MiB more device memory, and 64 MiB of scratch). Every call of the whole head then scores each column with that copy. In each row, the 16 64-column blocks with the best copy scores are rescored with the BF16 head, and the other columns keep the copy's score. Rows go 16 at a time, so a row's scores do not depend on the rows beside it. The best column gets its exact score unless 16 other blocks score higher on the copy |
+ | `TF_FLASHNEXT_PDL` | Exactly `0` or `1`; default off. `1` launches Flash Next's decode glue kernels and native GEMVs as dependent launches on sm_90 and later (the same bits) |
+ | `TF_FLASHNEXT_HC_FUSE` | Exactly `0` or `1`; default on |
+ | `TF_FLASHNEXT_READOUT_FUSED` | Exactly `0` or `1`; default on. `0` restores the five-launch read-out; Metal, HIP and an MLX affine read-out refuse an explicit `1` |
+diff --git a/zig/kernels/cuda/flashnext_hc.cu b/zig/kernels/cuda/flashnext_hc.cu
+index 12b9f684a..84e125ebf 100644
+--- a/zig/kernels/cuda/flashnext_hc.cu
++++ b/zig/kernels/cuda/flashnext_hc.cu
+@@ -502,6 +502,7 @@ extern "C" __global__ void fn_add_streams(const __nv_bfloat16* __restrict__ E, c
+ }
+ 
+ #include "flashnext_hc_dense.cuh"
++#include "flashnext_head_screen.cuh"
+ 
+ // Shared expert uses its own BF16 projection outputs and rounding boundaries.
+ extern "C" __global__ void fn_shared_swiglu(const __nv_bfloat16* GATE, const __nv_bfloat16* UP,
+diff --git a/zig/kernels/cuda/flashnext_head_screen.cuh b/zig/kernels/cuda/flashnext_head_screen.cuh
+new file mode 100644
+index 000000000..f6810dc29
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_head_screen.cuh
+@@ -0,0 +1,121 @@
++// TF_FLASHNEXT_HEAD_SCREEN: each row's FN_HEAD_HOT best 64-column blocks by 4-bit score take exact BF16 scores.
++
++#define FN_HEAD_HOT 16
++
++// grid (ceil(V / 1024), rows), 256 threads: each 64-column block's best screen score of row r into BMAX [rows, V / 64].
++extern "C" __global__ void __launch_bounds__(256) fn_head_bmax(const __nv_bfloat16* __restrict__ L, float* __restrict__ BMAX, int V) {
++    fn_pdl_enter();
++    const int r = blockIdx.y, nb = V / 64;
++    const int c = blockIdx.x * 1024 + threadIdx.x * 4;
++    float m = -INFINITY;
++    if (c < V) {
++        const uint2 w = *reinterpret_cast<const uint2*>(L + static_cast<long long>(r) * V + c);
++        const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(&w.x), b = *reinterpret_cast<const __nv_bfloat162*>(&w.y);
++        m = fmaxf(fmaxf(__low2float(a), __high2float(a)), fmaxf(__low2float(b), __high2float(b)));
++    }
++    for (int o = 1; o < 16; o <<= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
++    if ((threadIdx.x & 15) == 0 && c < V) BMAX[static_cast<long long>(r) * nb + c / 64] = m;
++}
++
++// grid (rows), 1024 threads: row r's FN_HEAD_HOT best blocks into HOT [rows, FN_HEAD_HOT]; each one's MARK set.
++extern "C" __global__ void __launch_bounds__(1024) fn_head_hot(const float* __restrict__ BMAX, unsigned* __restrict__ HOT,
++                                                               unsigned char* __restrict__ MARK, int NB) {
++    fn_pdl_enter();
++    __shared__ float wv[32];
++    __shared__ int wi[32];
++    __shared__ int pick;
++    const int r = blockIdx.x, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
++    float v[4];
++    unsigned used = 0;
++    for (int j = 0; j < 4; ++j) {
++        const int b = threadIdx.x + j * 1024;
++        v[j] = b < NB ? BMAX[static_cast<long long>(r) * NB + b] : -INFINITY;
++    }
++    for (int k = 0; k < FN_HEAD_HOT; ++k) {
++        float bv = -INFINITY;
++        int bi = 0x7fffffff;
++        for (int j = 0; j < 4; ++j) {
++            const int b = threadIdx.x + j * 1024;
++            if (b < NB && !(used >> j & 1) && (v[j] > bv || (v[j] == bv && b < bi))) { bv = v[j]; bi = b; }
++        }
++        for (int o = 16; o; o >>= 1) {
++            const float ov = __shfl_xor_sync(~0u, bv, o);
++            const int oi = __shfl_xor_sync(~0u, bi, o);
++            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
++        }
++        if (lane == 0) { wv[warp] = bv; wi[warp] = bi; }
++        __syncthreads();
++        if (warp == 0) {
++            bv = wv[lane];
++            bi = wi[lane];
++            for (int o = 16; o; o >>= 1) {
++                const float ov = __shfl_xor_sync(~0u, bv, o);
++                const int oi = __shfl_xor_sync(~0u, bi, o);
++                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
++            }
++            if (lane == 0) {
++                pick = bi;
++                HOT[r * FN_HEAD_HOT + k] = bi;
++                MARK[bi] = 1;
++            }
++        }
++        __syncthreads();
++        const int p = pick;
++        if (p % 1024 == static_cast<int>(threadIdx.x)) used |= 1u << (p / 1024);
++        __syncthreads();
++    }
++}
++
++// one block of 1024: the marked blocks in order into UNI, each one's place into POS, and MARK cleared.
++extern "C" __global__ void __launch_bounds__(1024) fn_head_compact(unsigned char* __restrict__ MARK, unsigned* __restrict__ UNI,
++                                                                   unsigned* __restrict__ POS, int NB) {
++    fn_pdl_enter();
++    __shared__ unsigned warp_sums[32];
++    const int per = (NB + 1023) / 1024, b = threadIdx.x * per, e = min(NB, b + per);
++    unsigned count = 0;
++    for (int i = b; i < e; ++i) count += MARK[i];
++    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
++    unsigned inc = count;
++    for (int o = 1; o < 32; o <<= 1) {
++        const unsigned t = __shfl_up_sync(~0u, inc, o);
++        if (lane >= o) inc += t;
++    }
++    if (lane == 31) warp_sums[warp] = inc;
++    __syncthreads();
++    if (warp == 0) {
++        unsigned s = warp_sums[lane];
++        for (int o = 1; o < 32; o <<= 1) {
++            const unsigned t = __shfl_up_sync(~0u, s, o);
++            if (lane >= o) s += t;
++        }
++        warp_sums[lane] = s;
++    }
++    __syncthreads();
++    unsigned at = inc - count + (warp ? warp_sums[warp - 1] : 0);
++    for (int i = b; i < e; ++i)
++        if (MARK[i]) {
++            UNI[at] = i;
++            POS[i] = at++;
++            MARK[i] = 0;
++        }
++}
++
++// grid (blocks), 256 threads: head block UNI[j] of W into block j of WC (BF16 tile order: 64 rows are contiguous).
++extern "C" __global__ void __launch_bounds__(256) fn_head_gather(const uint4* __restrict__ W, const unsigned* __restrict__ UNI,
++                                                                 uint4* __restrict__ WC, int K) {
++    fn_pdl_enter();
++    const long long n = static_cast<long long>(K) * 64 * 2 / 16;
++    const uint4* src = W + UNI[blockIdx.x] * n;
++    uint4* dst = WC + blockIdx.x * n;
++    for (long long i = threadIdx.x; i < n; i += 256) dst[i] = src[i];
++}
++
++// grid (rows, FN_HEAD_HOT), 64 threads: row r's hot block b takes EX[r, POS[b] * 64 ..] (EX rows CAP apart).
++extern "C" __global__ void __launch_bounds__(64) fn_head_scatter(const unsigned* __restrict__ HOT, const unsigned* __restrict__ POS,
++                                                                 const __nv_bfloat16* __restrict__ EX, __nv_bfloat16* __restrict__ L,
++                                                                 int V, int CAP) {
++    fn_pdl_enter();
++    const int r = blockIdx.x;
++    const unsigned b = HOT[r * FN_HEAD_HOT + blockIdx.y];
++    L[static_cast<long long>(r) * V + b * 64 + threadIdx.x] = EX[static_cast<long long>(r) * CAP + POS[b] * 64 + threadIdx.x];
++}
+diff --git a/zig/src/core/contract/flashnext_tile_records.zig b/zig/src/core/contract/flashnext_tile_records.zig
+index 1c04c81d2..08cc96f23 100644
+--- a/zig/src/core/contract/flashnext_tile_records.zig
++++ b/zig/src/core/contract/flashnext_tile_records.zig
+@@ -16,6 +16,11 @@ pub const cuda = [_]CudaRecord{
+     .{ .launch = .{ .name = "flashnext_attn fn_attn_chunks_one", .symbol = "fn_attn_chunks_one", .image = "flashnext_attn", .threads = 128, .dynamic = 26624, .opt_in = true }, .usage = .{ .{ .regs = 72, .static = 640, .bound = 128 }, .{ .regs = 72, .static = 640, .bound = 128 }, .{ .regs = 72, .static = 640, .bound = 128 }, .{ .regs = 96, .static = 640, .bound = 128 }, .{ .regs = 96, .static = 640, .bound = 128 } } },
+     .{ .launch = .{ .name = "flashnext_hc fn_hc_rinv", .symbol = "fn_hc_rinv", .image = "flashnext_hc", .threads = 256 }, .usage = .{ .{ .regs = 32, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } } },
+     .{ .launch = .{ .name = "flashnext_hc fn_hc_mix_h", .symbol = "fn_hc_mix_h", .image = "flashnext_hc", .threads = 256 }, .usage = .{ .{ .regs = 27, .static = 1024, .bound = 256 }, .{ .regs = 27, .static = 1024, .bound = 256 }, .{ .regs = 27, .static = 1024, .bound = 256 }, .{ .regs = 40, .static = 1024, .bound = 256 }, .{ .regs = 40, .static = 1024, .bound = 256 } } },
++    .{ .launch = .{ .name = "flashnext_hc fn_head_bmax", .symbol = "fn_head_bmax", .image = "flashnext_hc", .threads = 256 }, .usage = .{ .{ .regs = 14, .static = 0, .bound = 256 }, .{ .regs = 14, .static = 0, .bound = 256 }, .{ .regs = 14, .static = 0, .bound = 256 }, .{ .regs = 14, .static = 0, .bound = 256 }, .{ .regs = 14, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "flashnext_hc fn_head_hot", .symbol = "fn_head_hot", .image = "flashnext_hc", .threads = 1024 }, .usage = .{ .{ .regs = 28, .static = 272, .bound = 1024 }, .{ .regs = 27, .static = 272, .bound = 1024 }, .{ .regs = 27, .static = 272, .bound = 1024 }, .{ .regs = 31, .static = 272, .bound = 1024 }, .{ .regs = 31, .static = 272, .bound = 1024 } } },
++    .{ .launch = .{ .name = "flashnext_hc fn_head_compact", .symbol = "fn_head_compact", .image = "flashnext_hc", .threads = 1024 }, .usage = .{ .{ .regs = 31, .static = 128, .bound = 1024 }, .{ .regs = 31, .static = 128, .bound = 1024 }, .{ .regs = 31, .static = 128, .bound = 1024 }, .{ .regs = 31, .static = 128, .bound = 1024 }, .{ .regs = 31, .static = 128, .bound = 1024 } } },
++    .{ .launch = .{ .name = "flashnext_hc fn_head_gather", .symbol = "fn_head_gather", .image = "flashnext_hc", .threads = 256 }, .usage = .{ .{ .regs = 32, .static = 0, .bound = 256 }, .{ .regs = 38, .static = 0, .bound = 256 }, .{ .regs = 38, .static = 0, .bound = 256 }, .{ .regs = 38, .static = 0, .bound = 256 }, .{ .regs = 38, .static = 0, .bound = 256 } } },
++    .{ .launch = .{ .name = "flashnext_hc fn_head_scatter", .symbol = "fn_head_scatter", .image = "flashnext_hc", .threads = 64 }, .usage = .{ .{ .regs = 14, .static = 0, .bound = 64 }, .{ .regs = 14, .static = 0, .bound = 64 }, .{ .regs = 14, .static = 0, .bound = 64 }, .{ .regs = 16, .static = 0, .bound = 64 }, .{ .regs = 16, .static = 0, .bound = 64 } } },
+     .{ .launch = .{ .name = "route_rows tf_route_logits_wide", .symbol = "tf_route_logits_wide", .image = "route_rows", .threads = 256, .dynamic = 55296, .opt_in = true }, .usage = .{ .{ .regs = 47, .static = 0, .bound = 256 }, .{ .regs = 47, .static = 0, .bound = 256 }, .{ .regs = 47, .static = 0, .bound = 256 }, .{ .regs = 61, .static = 0, .bound = 256 }, .{ .regs = 61, .static = 0, .bound = 256 } } },
+     .{ .launch = .{ .name = "flashnext_batch fn_gdn_front_log", .symbol = "fn_gdn_front_log", .image = "flashnext_batch", .threads = 256 }, .usage = .{ .{ .regs = 26, .static = 1024, .bound = 256 }, .{ .regs = 26, .static = 1024, .bound = 256 }, .{ .regs = 26, .static = 1024, .bound = 256 }, .{ .regs = 32, .static = 1024, .bound = 256 }, .{ .regs = 32, .static = 1024, .bound = 256 } } },
+     .{ .launch = .{ .name = "flashnext_batch fn_gdn_rows_late", .symbol = "fn_gdn_rows_late", .image = "flashnext_batch", .threads = 128 }, .usage = .{ .{ .regs = 44, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 }, .{ .regs = 48, .static = 0, .bound = 128 } } },
+diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
+index a8a49dd4d..899952cf9 100644
+--- a/zig/src/families/flashnext/cuda_batch_head.zig
++++ b/zig/src/families/flashnext/cuda_batch_head.zig
+@@ -78,6 +78,7 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+ pub fn projectHead(self: anytype, out: u64, n: usize) !void {
+     const s = self.s;
+     if (self.m.head.n == vocab) {
++        if (self.m.screen) |sc| return sc.project(self, self.m.head, out, n);
+         _ = try self.lane(s.mixed, s.xsm, self.m.head, out, s.dummy, n, 1);
+         return;
+     }
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index 28b482d2b..5dd567fed 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -549,9 +549,9 @@ pub const Model = struct {
+     layers: []const Layer,
+     mixer: HcW,
+     head: Q4,
++    screen: ?*const @import("cuda_head_screen.zig").Screen = null, // TF_FLASHNEXT_HEAD_SCREEN (null: the whole head)
+     ngram: *const ple.Ngram,
+-    /// The engine's own adds to the MoE outputs: a taught folder's pockets (null: none).
+-    pocket: ?MoeAdd = null,
++    pocket: ?MoeAdd = null, // the engine's own adds to the MoE outputs: a taught folder's pockets (null: none)
+ };
+ 
+ /// The rows' n-gram embeddings, gathered on a host thread while the GPU embeds and runs layer 0.
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index 91a419613..2fe448195 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -51,6 +51,11 @@ const Fns = struct {
+     upmix_up: cuda.Function,
+     rinv: cuda.Function,
+     mix_h: cuda.Function,
++    head_bmax: cuda.Function,
++    head_hot: cuda.Function,
++    head_compact: cuda.Function,
++    head_gather: cuda.Function,
++    head_scatter: cuda.Function,
+     ple_gate: cuda.Function,
+     ple_conv: cuda.Function,
+     add_streams: cuda.Function,
+@@ -147,6 +152,11 @@ pub const Glue = struct {
+             .upmix_up = try g.hc.function("fn_hc_upmix_up"),
+             .rinv = try g.hc.function("fn_hc_rinv"),
+             .mix_h = try g.hc.function("fn_hc_mix_h"),
++            .head_bmax = try g.hc.function("fn_head_bmax"),
++            .head_hot = try g.hc.function("fn_head_hot"),
++            .head_compact = try g.hc.function("fn_head_compact"),
++            .head_gather = try g.hc.function("fn_head_gather"),
++            .head_scatter = try g.hc.function("fn_head_scatter"),
+             .ple_gate = try g.hc.function("fn_ple_gate"),
+             .ple_conv = try g.hc.function("fn_ple_conv"),
+             .add_streams = try g.hc.function("fn_add_streams"),
+diff --git a/zig/src/families/flashnext/cuda_head_screen.zig b/zig/src/families/flashnext/cuda_head_screen.zig
+new file mode 100644
+index 000000000..55d5d8751
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_head_screen.zig
+@@ -0,0 +1,237 @@
++//! TF_FLASHNEXT_HEAD_SCREEN: a 2-bit head copy scores all columns; each row's 16 best 64-column blocks get BF16 ones.
++const std = @import("std");
++const cuda = @import("cuda");
++const wt = @import("cuda_prompt_wt.zig");
++const affine = @import("cuda_draft_affine.zig");
++
++const vocab = wt.vocab;
++const dims = wt.dims;
++
++/// Columns a block, blocks a row rescored, and rows a pick.
++pub const block = 64;
++pub const hot = 16;
++pub const chunk = 16;
++const blocks = vocab / block;
++
++comptime {
++    std.debug.assert(vocab % block == 0);
++}
++
++/// Off by default; TF_FLASHNEXT_HEAD_SCREEN=1 builds the screen at load and screens every call of the whole head.
++pub fn on() bool {
++    // the startup check refused every malformed value already, so a plain default stands here
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_HEAD_SCREEN", false) catch false;
++}
++
++/// The screen's code width.
++const bits = 2;
++
++/// The screen: group-64 affine codes of `bits` on affine8.cu's tiles.
++const Narrow = struct {
++    mods: [3]cuda.Module,
++    an: cuda.qlinear.AffineNKernels,
++    act: cuda.act_rows.ActRows,
++    q: cuda.qlinear.AffineN,
++    bufs: [3]cuda.DeviceBuffer,
++    xs: cuda.DeviceBuffer,
++
++    fn init(gpa: std.mem.Allocator, driver: *cuda.Driver, rows: []const u8, width: u8) !Narrow {
++        var nw: Narrow = undefined;
++        const k = cuda.kernels;
++        var loaded: usize = 0;
++        errdefer for (nw.mods[0..loaded]) |*m| m.unload();
++        for (&nw.mods, [_][]const u8{ k.affine8, k.affine_prefill, k.affine4_pack }) |*slot, image| {
++            slot.* = try cuda.Module.load(driver, image);
++            loaded += 1;
++        }
++        var sms: c_int = 0;
++        var dev: cuda.abi.Device = 0;
++        try driver.check(driver.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
++        try driver.check(driver.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev), "cuDeviceGetAttribute");
++        const gb10 = try driver.currentCapability() == 121;
++        nw.an = try cuda.qlinear.AffineNKernels.resolve(driver, nw.mods[0], nw.mods[1], nw.mods[2], @intCast(sms), gb10);
++        errdefer nw.an.deinit();
++        nw.act = try cuda.act_rows.ActRows.load(driver);
++        errdefer nw.act.unload();
++        const kw = dims * width / 32;
++        const words = try gpa.alloc(u32, vocab * kw);
++        defer gpa.free(words);
++        const tables = try gpa.alloc(u16, 2 * vocab * (dims / 64));
++        defer gpa.free(tables);
++        const scales = tables[0 .. vocab * (dims / 64)];
++        const biases = tables[vocab * (dims / 64) ..];
++        for (0..vocab) |i| narrowRow(rows[i * dims * 2 ..][0 .. dims * 2], width, words[i * kw ..][0..kw], scales[i * (dims / 64) ..][0 .. dims / 64], biases[i * (dims / 64) ..][0 .. dims / 64]);
++        const l = cuda.qlinear.AffineN.layout(vocab, dims, width);
++        var raw: [3]cuda.DeviceBuffer = undefined;
++        var staged: usize = 0;
++        defer for (raw[0..staged]) |*b| b.free();
++        for (&raw, [_][]const u8{ std.mem.sliceAsBytes(words), std.mem.sliceAsBytes(scales), std.mem.sliceAsBytes(biases) }) |*slot, host| {
++            slot.* = try cuda.DeviceBuffer.fromHost(driver, host);
++            staged += 1;
++        }
++        var held: usize = 0;
++        errdefer for (nw.bufs[0..held]) |*b| b.free();
++        for (&nw.bufs, [_]usize{ l.words, l.scales, l.scales }) |*slot, len| {
++            slot.* = try cuda.DeviceBuffer.alloc(driver, len);
++            held += 1;
++        }
++        nw.q = .{ .w = nw.bufs[0].ptr, .s = nw.bufs[1].ptr, .b = nw.bufs[2].ptr, .n = vocab, .k = dims, .npad = l.npad, .bits = width };
++        const st: cuda.Stream = .{ .d = driver, .handle = null };
++        try nw.an.packWords(st, raw[0].ptr, width, vocab, dims, nw.q.w);
++        try nw.an.packTable(st, raw[1].ptr, vocab, dims, l.npad, nw.q.s);
++        try nw.an.packTable(st, raw[2].ptr, vocab, dims, l.npad, nw.q.b);
++        try driver.check(driver.api.cuCtxSynchronize(), "cuCtxSynchronize");
++        nw.xs = try cuda.DeviceBuffer.alloc(driver, chunk * (dims / 64) * 4);
++        return nw;
++    }
++
++    fn deinit(nw: *Narrow) void {
++        nw.xs.free();
++        for (&nw.bufs) |*b| b.free();
++        nw.act.unload();
++        nw.an.deinit();
++        for (&nw.mods) |*m| m.unload();
++    }
++};
++
++/// A BF16 row as group-64 affine codes of `width` bits, least-squares refit twice from min-max; codes low first.
++fn narrowRow(row: []const u8, width: u8, words: []u32, scales: []u16, biases: []u16) void {
++    const top: f32 = @floatFromInt((@as(u32, 1) << @intCast(width)) - 1);
++    @memset(words, 0);
++    for (0..dims / 64) |g| {
++        var v: [64]f32 = undefined;
++        var lo: f32 = std.math.inf(f32);
++        var hi: f32 = -std.math.inf(f32);
++        for (&v, 0..) |*x, i| {
++            x.* = @bitCast(@as(u32, std.mem.readInt(u16, row[(g * 64 + i) * 2 ..][0..2], .little)) << 16);
++            lo = @min(lo, x.*);
++            hi = @max(hi, x.*);
++        }
++        var sc: f32 = (hi - lo) / top;
++        var bi: f32 = lo;
++        var q: [64]f32 = undefined;
++        for (0..3) |pass| {
++            sc = bf(sc);
++            bi = bf(bi);
++            for (&q, v) |*c, x| c.* = if (sc > 0) std.math.clamp(@round((x - bi) / sc), 0, top) else 0;
++            if (pass == 2) break;
++            var sq: f32 = 0;
++            var sx: f32 = 0;
++            var sqq: f32 = 0;
++            var sqx: f32 = 0;
++            for (q, v) |c, x| {
++                sq += c;
++                sx += x;
++                sqq += c * c;
++                sqx += c * x;
++            }
++            const det = 64 * sqq - sq * sq;
++            if (det <= 0) break;
++            sc = (64 * sqx - sq * sx) / det;
++            bi = (sx - sc * sq) / 64;
++            if (!(sc > 0)) break;
++        }
++        scales[g] = affine.bf16(sc);
++        biases[g] = affine.bf16(bi);
++        for (q, 0..) |c, i| {
++            const bit = (g * 64 + i) * width;
++            const code: u64 = @intFromFloat(c);
++            const wide = code << @intCast(bit % 32);
++            words[bit / 32] |= @truncate(wide);
++            if (bit % 32 + width > 32) words[bit / 32 + 1] |= @truncate(wide >> 32);
++        }
++    }
++}
++
++fn bf(x: f32) f32 {
++    return @bitCast(@as(u32, affine.bf16(x)) << 16);
++}
++
++pub const Screen = struct {
++    narrow: Narrow,
++    bmax: cuda.DeviceBuffer,
++    hot: cuda.DeviceBuffer,
++    mark: cuda.DeviceBuffer,
++    uni: cuda.DeviceBuffer,
++    pos: cuda.DeviceBuffer,
++    wc: cuda.DeviceBuffer,
++    ex: cuda.DeviceBuffer,
++
++    /// The screen of a BF16 head [vocab, dims] (`rows`, row-major) and its scratch for one pick.
++    pub fn init(gpa: std.mem.Allocator, driver: *cuda.Driver, rows: []const u8) !*Screen {
++        if (rows.len != vocab * dims * 2) return error.UnexpectedTensor;
++        const sc = try gpa.create(Screen);
++        errdefer gpa.destroy(sc);
++        sc.narrow = try Narrow.init(gpa, driver, rows, bits);
++        errdefer sc.narrow.deinit();
++        const exact = chunk * hot * block;
++        sc.bmax = try zeroed(driver, chunk * blocks * 4);
++        errdefer sc.bmax.free();
++        sc.hot = try zeroed(driver, chunk * hot * 4);
++        errdefer sc.hot.free();
++        sc.mark = try zeroed(driver, blocks);
++        errdefer sc.mark.free();
++        sc.uni = try zeroed(driver, chunk * hot * 4);
++        errdefer sc.uni.free();
++        sc.pos = try zeroed(driver, blocks * 4);
++        errdefer sc.pos.free();
++        sc.wc = try zeroed(driver, exact * dims * 2);
++        errdefer sc.wc.free();
++        sc.ex = try zeroed(driver, chunk * exact * 2);
++        return sc;
++    }
++
++    fn zeroed(driver: *cuda.Driver, len: usize) !cuda.DeviceBuffer {
++        var b = try cuda.DeviceBuffer.alloc(driver, len);
++        errdefer b.free();
++        try b.fill8(0, null);
++        return b;
++    }
++
++    pub fn deinit(sc: *Screen, gpa: std.mem.Allocator) void {
++        sc.narrow.deinit();
++        inline for (.{ "bmax", "hot", "mark", "uni", "pos", "wc", "ex" }) |f| @field(sc, f).free();
++        gpa.destroy(sc);
++    }
++
++    /// The head's scores of the pass's `n` normed rows into `out` [n, vocab], 16 rows at a time.
++    pub fn project(sc: *const Screen, pass: anytype, head: wt.Q4, out: u64, n: usize) !void {
++        const s = pass.s;
++        const native = head.native orelse return error.UnexpectedTensor;
++        var r0: usize = 0;
++        while (r0 < n) : (r0 += chunk) {
++            const m: usize = @min(chunk, n - r0);
++            const o = out + r0 * vocab * 2;
++            const nw = &sc.narrow;
++            try nw.act.groupSums(pass.stream, s.mixed + r0 * dims * 2, dims, nw.xs.ptr, m, dims);
++            try nw.an.decode(pass.stream, s.mixed + r0 * dims * 2, nw.xs.ptr, nw.q, o, m);
++            const f = &(pass.tri.own orelse return error.NativeGlueRequired).f;
++            const st = pass.tri.s;
++            try go(f.head_bmax, st, .{ (vocab + 1023) / 1024, m, 1 }, 256, &.{ o, sc.bmax.ptr }, &.{vocab});
++            try go(f.head_hot, st, .{ m, 1, 1 }, 1024, &.{ sc.bmax.ptr, sc.hot.ptr, sc.mark.ptr }, &.{blocks});
++            try go(f.head_compact, st, .{ 1, 1, 1 }, 1024, &.{ sc.mark.ptr, sc.uni.ptr, sc.pos.ptr }, &.{blocks});
++            const rows = m * hot * block;
++            try go(f.head_gather, st, .{ m * hot, 1, 1 }, 256, &.{ native.codes, sc.uni.ptr, sc.wc.ptr }, &.{dims});
++            const w = try cuda.qmmf.pinned(cuda.modelopt.bf16Weight(sc.wc.ptr, rows, dims), 1);
++            // not dependent: qmmf streams its weights in before its wait, and these rows were gathered just before
++            var lane = pass.k.native_lane;
++            lane.pdl = false;
++            try lane.matmulOut(pass.stream, s.mixed + r0 * dims * 2, dims, m, w, sc.ex.ptr, .bf16, s.native_part);
++            try go(f.head_scatter, st, .{ m, hot, 1 }, 64, &.{ sc.hot.ptr, sc.pos.ptr, sc.ex.ptr, o }, &.{ vocab, rows });
++        }
++    }
++};
++
++/// One of flashnext_head_screen.cuh's kernels over `grid` with its pointers, then its counts as ints.
++fn go(f: cuda.Function, s: cuda.Stream, grid: [3]usize, threads: u32, ptrs: []const u64, ints: []const usize) !void {
++    var a: cuda.Args = .{};
++    for (ptrs) |x| a.add(x);
++    for (ints) |x| a.add(@as(c_int, @intCast(x)));
++    const cfg: cuda.Config = .{ .grid = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) }, .block = .{ .x = threads } };
++    try @import("cuda_pdl.zig").launch(f, cfg, s, &a);
++}
++
++test "a pick's exact rows fill whole qmmf weight tiles" {
++    try std.testing.expectEqual(@as(usize, 3880), blocks);
++    try std.testing.expect((hot * block) % 128 == 0);
++}
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index a00c83aa8..05b3d626e 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -16,26 +16,15 @@ const dims = weights.dims;
+ const streams = weights.streams;
+ const wide = weights.wide;
+ const vocab = weights.vocab;
+-const experts_n = weights.experts_n;
+-const moe_w = weights.moe_w;
+-const proj_n = weights.proj_n;
+-const out_k = weights.out_k;
+-const ple_layer = weights.ple_layer;
+-const inj_stride = weights.inj_stride;
+-const wts_stride = weights.wts_stride;
+ const ple_tail_n = weights.ple_tail_n;
+ const Store = weights.Store;
+-const Face = weights.Face;
+ const Q4 = weights.Q4;
+ const HcW = weights.HcW;
+ const promote = weights.promote;
+-const asF32 = weights.asF32;
+ const uploadQ4 = weights.uploadQ4;
+ const join3 = weights.join3;
+ const loadHc = weights.loadHc;
+-const stitch = weights.stitch;
+ const Layer = load.Layer;
+-const loadLayer = load.loadLayer;
+ pub fn argmax(raw: []const u8) u32 {
+     var best = promote(std.mem.readInt(u16, raw[0..2], .little));
+     var at: usize = 0;
+@@ -105,12 +94,12 @@ pub const Engine = struct {
+     table: embed.Table,
+     mixer: HcW,
+     head_q: Q4,
++    head_screen: ?*@import("cuda_head_screen.zig").Screen = null, // TF_FLASHNEXT_HEAD_SCREEN of an unsplit BF16 head
+     eos: i64,
+     layers: [layers_n]Layer,
+     n_layers: usize,
+     batch_k: batch.Kernels,
+-    /// The n-gram table, open for the engine's life (the batched pass gathers its rows from it).
+-    ngram: ple.Ngram,
++    ngram: ple.Ngram, // open for the engine's life; the batched pass gathers its rows from it
+     /// The pass's scratch, grown to the widest chunk run.
+     batch_s: ?batch.Scratch = null,
+     /// A trainer's pass rows (0: none): the scratch's hc_part holds hc_sk slices of each for its kept read-outs.
+@@ -119,8 +108,7 @@ pub const Engine = struct {
+     scores: ?cuda.DeviceBuffer = null,
+     /// Rows a batched chunk takes at most: TF_FLASHNEXT_CHUNK_SOLO if set, else TF_FLASHNEXT_CHUNK (cuda_chunk.zig).
+     chunk: usize,
+-    /// Rows a lane's prompt pass takes while another stream decodes: TF_FLASHNEXT_CHUNK.
+-    busy_chunk: usize = batch.default_chunk,
++    busy_chunk: usize = batch.default_chunk, // a lane's prompt rows while another stream decodes: TF_FLASHNEXT_CHUNK
+     /// The heads every model layer holds on this rank, which each stream's caches take (the MTP head's are full).
+     heads: Heads = .full,
+     round_graph: round_graph.Cache = .{},
+@@ -182,6 +170,7 @@ pub const Engine = struct {
+         if (head_tensor.dtype == .bf16) {
+             if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
+             e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor);
++            if (@import("cuda_head_screen.zig").on() and !try @import("cuda_head.zig").enabled()) e.head_screen = try @import("cuda_head_screen.zig").Screen.init(gpa, driver, head_tensor.bytes);
+         } else if (head_tensor.dtype == .u32 and head_tensor.rank == 2 and head_tensor.dim(1) == dims / 4) {
+             if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
+             e.head_q = try @import("cuda_tfq3.zig").loadMlx8Dense(gpa, driver, &e.store, "language_model.lm_head", vocab, dims);
+@@ -196,6 +185,7 @@ pub const Engine = struct {
+             e.head_q = try uploadQ4(gpa, driver, head_w.w, head_w.s, head_w.b, vocab, dims / 8);
+         }
+         errdefer e.head_q.free();
++        errdefer if (e.head_screen) |sc| sc.deinit(gpa);
+         var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
+         defer pack_mod.unload();
+         const pack_fn = try pack_mod.function(weights.pack_symbol);
+@@ -247,6 +237,7 @@ pub const Engine = struct {
+         e.ngram.deinit();
+         for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
+         e.head_q.free();
++        if (e.head_screen) |sc| sc.deinit(e.gpa);
+         e.mixer.free();
+         e.table.deinit();
+         e.store.deinit();
+@@ -285,7 +276,7 @@ pub const Engine = struct {
+     /// The resident weights a pass reads, with the taught layers' pockets.
+     pub fn model(e: *Engine) batch.Model {
+         const m = e.pockets.mask();
+-        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
++        return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .screen = e.head_screen, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
+     }
+ 
+     /// The weights a pass of streams that read the model as shipped reads (untaught): the pockets left out.
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index b3f5c5681..2e31b0609 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -286,6 +286,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_BATCH_HEADS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_SAMPLED_HEADS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_SHARED_SIDE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_FLASHNEXT_HEAD_SCREEN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_PDL", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_HC_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+diff --git a/zig/src/platform/environment_flashnext_test.zig b/zig/src/platform/environment_flashnext_test.zig
+index 17cc035d5..b3d2cc05b 100644
+--- a/zig/src/platform/environment_flashnext_test.zig
++++ b/zig/src/platform/environment_flashnext_test.zig
+@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
+ }
+ 
+-test "Flash Next strict env: the table holds all 58 settings: 35 switches, 14 integers, 3 reals, 6 structured" {
++test "Flash Next strict env: the table holds all 59 settings: 36 switches, 14 integers, 3 reals, 6 structured" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .flashnext) {
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 35, 14, 3, 6 }, counts);
++    try t.expectEqual([4]usize{ 36, 14, 3, 6 }, counts);
+ }
+ 
+ test "Flash Next strict env: unset reads the caller default and every row keeps its blank contract" {

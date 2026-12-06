@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 03:37:57 +0700
+Subject: [PATCH 18/33] flashnext: one-GPU decode rounds through the decode
+ graph (TF_FLASHNEXT_DECODE_GRAPH=1)
+
+TF_FLASHNEXT_DECODE_GRAPH only graphed a round under tensor-parallel ranks; one GPU launched every
+round eagerly (about 1,115 launches a token at x1 on Qwen4 35B A3B). A one-GPU round now replays the
+same Pass.chunk kernels from the decode graph's single cached exec when every sequence has its
+generation and contiguous caches, no media and no taught rows; anything else stays eager.
+
+The one-GPU key holds each sequence's generation in place of the rank id, the attention geometry
+seams as before, the scratch, score and output buffers, and whether the round reads the shipped or
+the taught weights. The n-gram rows are gathered before the launch (stageWindow) instead of beside
+layer 0. Default stays off.
+---
+ zig/src/families/flashnext/cuda_prompt.zig    |  9 +--
+ .../families/flashnext/cuda_round_graph.zig   | 55 ++++++++++++++++++-
+ 2 files changed, 57 insertions(+), 7 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index cf6ed8798..a00c83aa8 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -474,13 +474,14 @@ pub const Engine = struct {
+             .lanes = rows,
+             .hooks = .{ .logits = .all, .logits_out = out },
+         };
+-        const has_media = for (seqs) |q| {
+-            if (q.media != null) break true;
+-        } else false;
+-        if (e.collective != null and round_graph.enabled() and !has_media and e.layers[0].dense_cut == null) {
++        const graphed = round_graph.enabled() and round_graph.textOnly(seqs) and e.layers[0].dense_cut == null;
++        if (graphed and e.collective != null) {
+             const key = try round_graph.Key.init(seqs, s.ids, scores, out);
+             e.collective.?.round_graph = &e.round_graph;
+             try e.round_graph.run(key, &p, ids);
++        } else if (graphed and e.taught_rows == 0 and round_graph.local(seqs)) {
++            const key = try round_graph.Key.initLocal(seqs, s.ids, scores, out, @intFromBool(reads != .none));
++            try e.round_graph.run(key, &p, ids);
+         } else try p.chunk(ids, 0, null);
+         try e.complete();
+         const d = e.stream.d;
+diff --git a/zig/src/families/flashnext/cuda_round_graph.zig b/zig/src/families/flashnext/cuda_round_graph.zig
+index 059c60395..dedfc702e 100644
+--- a/zig/src/families/flashnext/cuda_round_graph.zig
++++ b/zig/src/families/flashnext/cuda_round_graph.zig
+@@ -7,6 +7,18 @@ pub fn enabled() bool {
+     return @import("sys").environment.read(bool, "TF_FLASHNEXT_DECODE_GRAPH", false) catch false;
+ }
+ 
++/// No sequence carries media (their injections stay out of graphs).
++pub fn textOnly(seqs: anytype) bool {
++    for (seqs) |q| if (q.media != null) return false;
++    return true;
++}
++
++/// A one-GPU round a decode graph may hold: every sequence has its generation and contiguous caches.
++pub fn local(seqs: anytype) bool {
++    for (seqs) |q| if (q.gen == 0 or q.paged != null) return false;
++    return true;
++}
++
+ pub const Key = struct {
+     count: usize,
+     owners: [32]u64 = @splat(0),
+@@ -15,6 +27,8 @@ pub const Key = struct {
+     scratch: u64,
+     scores: u64,
+     output: u64,
++    /// The weights the pass reads (one GPU: the shipped model or the taught one); 0 under ranks.
++    model: u64 = 0,
+ 
+     pub fn init(seqs: anytype, scratch: u64, scores: u64, output: u64) !Key {
+         if (seqs.len == 0 or seqs.len > 32) return error.UnexpectedTensor;
+@@ -22,12 +36,28 @@ pub const Key = struct {
+         for (seqs, 0..) |q, i| {
+             if (q.rank_id == 0) return error.UnsupportedRankOperation;
+             key.owners[i] = q.rank_id;
+-            const end = q.fed + 1;
+-            key.chunks[i] = @intCast((@min(end, 2051) + 511) / 512);
+-            key.score_tiles[i] = if (end / 4 > 512) @intCast(((end + 3) / 4 + 63) / 64) else 0;
++            key.setGeometry(i, q.fed);
+         }
+         return key;
+     }
++
++    /// One GPU's round: each sequence by its own generation (never reused); `model` 1 when it reads taught weights.
++    pub fn initLocal(seqs: anytype, scratch: u64, scores: u64, output: u64, model: u64) !Key {
++        if (seqs.len == 0 or seqs.len > 32) return error.UnexpectedTensor;
++        var key: Key = .{ .count = seqs.len, .scratch = scratch, .scores = scores, .output = output, .model = model };
++        for (seqs, 0..) |q, i| {
++            if (q.gen == 0 or q.paged != null) return error.UnsupportedRankOperation;
++            key.owners[i] = q.gen;
++            key.setGeometry(i, q.fed);
++        }
++        return key;
++    }
++
++    fn setGeometry(key: *Key, i: usize, fed: usize) void {
++        const end = fed + 1;
++        key.chunks[i] = @intCast((@min(end, 2051) + 511) / 512);
++        key.score_tiles[i] = if (end / 4 > 512) @intCast(((end + 3) / 4 + 63) / 64) else 0;
++    }
+ };
+ 
+ pub const Cache = struct {
+@@ -82,6 +112,25 @@ test "decode graph keys invalidate on owner order, attention seams and score til
+     try std.testing.expect(!std.meta.eql(score, try Key.init(@as([]const *Seq, &.{&first}), 1, 2, 3)));
+ }
+ 
++test "one GPU's keys: by generation, refusing paged or unnumbered caches, and the weights the rows read" {
++    const Seq = struct { gen: u64, fed: usize, paged: ?u8 = null };
++    var first: Seq = .{ .gen = 7, .fed = 10 };
++    var second: Seq = .{ .gen = 9, .fed = 10 };
++    const base = try Key.initLocal(@as([]const *Seq, &.{ &first, &second }), 1, 2, 3, 0);
++    try std.testing.expect(!std.meta.eql(base, try Key.initLocal(@as([]const *Seq, &.{ &second, &first }), 1, 2, 3, 0)));
++    try std.testing.expect(!std.meta.eql(base, try Key.initLocal(@as([]const *Seq, &.{ &first, &second }), 1, 2, 3, 1)));
++    first.fed = 11;
++    try std.testing.expect(std.meta.eql(base, try Key.initLocal(@as([]const *Seq, &.{ &first, &second }), 1, 2, 3, 0)));
++    first.fed = 512;
++    try std.testing.expect(!std.meta.eql(base, try Key.initLocal(@as([]const *Seq, &.{ &first, &second }), 1, 2, 3, 0)));
++    try std.testing.expect(local(@as([]const *Seq, &.{ &first, &second })));
++    second.paged = 1;
++    try std.testing.expect(!local(@as([]const *Seq, &.{ &first, &second })));
++    try std.testing.expectError(error.UnsupportedRankOperation, Key.initLocal(@as([]const *Seq, &.{ &first, &second }), 1, 2, 3, 0));
++    var unnumbered: Seq = .{ .gen = 0, .fed = 10 };
++    try std.testing.expectError(error.UnsupportedRankOperation, Key.initLocal(@as([]const *Seq, &.{&unnumbered}), 1, 2, 3, 0));
++}
++
+ test {
+     _ = @import("cuda_round_graph_test.zig");
+ }

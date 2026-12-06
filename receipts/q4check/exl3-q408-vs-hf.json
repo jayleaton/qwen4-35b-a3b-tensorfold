@@ -1,0 +1,10 @@
+{
+ "model": "q4exl3-out",
+ "ref": "full_hf_ref_8x2048.pt",
+ "rows": 8,
+ "len": 2048,
+ "tokens": 16384,
+ "kl": 0.02194526302628219,
+ "top1": 0.95849609375,
+ "max_abs_dlogit": 12.78125
+}

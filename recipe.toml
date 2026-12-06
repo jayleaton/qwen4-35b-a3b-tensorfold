@@ -12,7 +12,7 @@ port = 8080
 
 # The kit revision this recipe runs with (git rev-parse HEAD in the kit checkout); any other refuses to run.
 [kit]
-rev = "31caacd185bc9eb60a4d054952f76e25bfffb073"
+rev = "2752c74667826245329937d434eb35f181552164"
 testkit = ">=0.1,<1"
 schema = 2
 
@@ -21,7 +21,7 @@ schema = 2
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0"  # upstream main, 2026-12-04
-tree = "762b4355d41821623fb09ac4d59af43f29121bd3"
+tree = "63413a687ef7653ed97b8068cd436dfb2798ce6a"
 series = ["patches/cuda"]
 
 # vars are defaults that the environment overrides (NVCC=... GPU=... recipe prepare).
@@ -83,8 +83,64 @@ topology = {}
 context = 65536
 parallel = 16
 flags = { no-update-check = true }
+settings = { TF_FLASHNEXT_DECODE_GRAPH = "1", TF_FLASHNEXT_PDL = "1", TF_FLASHNEXT_HEAD_SCREEN = "1", TF_QMMF_FOLD = "1", TF_FLASHNEXT_KV_TIER = "device" }
 
 # Cold 128K and the long-context work: four streams at a 256K window (16 at 65,536 is what the BF16 weights leave).
 [arm.long]
 base = "default"
 flags = { context = 262144, parallel = 4 }
+
+# Lossy and opt-in: the hyper-connection weights as MXFP8 at load (no checkpoint change).
+[arm.hc-mxfp8]
+base = "default"
+experiments = { TF_FLASHNEXT_HC_WEIGHTS = "mxfp8" }
+
+# Exact speed levers: greedy hashes equal with each on and off (receipts/release-bf16/).
+[[switch]]
+name = "TF_FLASHNEXT_DECODE_GRAPH"
+kind = "product"
+reason = "one-GPU decode rounds replay as a CUDA graph; exact, +6% no-drafts x1"
+doc = "README.md#speed-switches"
+hardware = ["gb10x1"]
+receipt = "receipts/release-bf16/README.md"
+
+[[switch]]
+name = "TF_FLASHNEXT_PDL"
+kind = "product"
+reason = "decode glue and native GEMVs as dependent launches; exact, +5% no-drafts x1"
+doc = "README.md#speed-switches"
+hardware = ["gb10x1"]
+receipt = "receipts/release-bf16/README.md"
+
+[[switch]]
+name = "TF_FLASHNEXT_HEAD_SCREEN"
+kind = "product"
+reason = "screened output head: a 2-bit pass picks candidates, exact rescore; exact, +11% no-drafts x1"
+doc = "README.md#speed-switches"
+hardware = ["gb10x1"]
+receipt = "receipts/release-bf16/README.md"
+
+[[switch]]
+name = "TF_QMMF_FOLD"
+kind = "product"
+reason = "MXFP8 decode clusters as 2 blocks of 4 K slices; exact, for MXFP8 projections"
+doc = "README.md#speed-switches"
+hardware = ["gb10x1"]
+receipt = "receipts/release-bf16/README.md"
+
+[[switch]]
+name = "TF_FLASHNEXT_KV_TIER"
+kind = "product"
+reason = "attention caches stay on the device; the default profile fits, and auto spilling is not yet proven exact under host memory pressure"
+doc = "README.md#speed-switches"
+hardware = ["gb10x1"]
+receipt = "receipts/release-bf16/README.md"
+
+[[switch]]
+name = "TF_FLASHNEXT_HC_WEIGHTS"
+kind = "experiment"
+owner = "jayleaton"
+decides = "whether MXFP8 hyper-connection weights (KL 0.0084, top-1 98.2% against BF16) ship in default"
+added = "2026-12-06"
+expires = "2027-02-28"
+

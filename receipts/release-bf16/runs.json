@@ -1,0 +1,511 @@
+{
+ "e-off": {
+  "speed": {
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 25.5 code2.0 26.3 chat.0 25.0 chat2.0 25.3"
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ },
+ "e-FLASHNEXT_DECODE_GRAPH": {
+  "speed": {
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 27.1 code2.0 27.5 chat.0 26.6 chat2.0 26.8"
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ },
+ "e-FLASHNEXT_PDL": {
+  "speed": {
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 26.7 code2.0 27.2 chat.0 26.4 chat2.0 26.2"
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ },
+ "e-FLASHNEXT_HEAD_SCREEN": {
+  "speed": {
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 28.4 code2.0 29.0 chat.0 27.7 chat2.0 28.0"
+  },
+  "greedy": {
+   "code.0": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.0": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "chat.0": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat2.0": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ]
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ },
+ "e-QMMF_FOLD": {
+  "speed": {
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 25.8 code2.0 26.1 chat.0 25.3 chat2.0 24.9"
+  },
+  "greedy": {
+   "code.0": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.0": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "chat.0": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat2.0": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ]
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ },
+ "m-off": {
+  "speed": {
+   "x4": "x4 aggregate 1473 tok in 16.58 s: 88.9 tok/s",
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 53.2 code2.0 56.6 chat.0 42.6 chat2.0 39.4"
+  },
+  "greedy": {
+   "code2.0": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.0": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "chat2.0": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat.0": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ]
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ },
+ "m-noscreen": {
+  "speed": {
+   "x4": "x4 aggregate 1473 tok in 16.22 s: 90.8 tok/s",
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 53.8 code2.0 56.9 chat.0 42.9 chat2.0 39.9"
+  },
+  "greedy": {
+   "code2.0": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.0": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "chat2.0": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat.0": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ]
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ },
+ "m-all": {
+  "speed": {
+   "x4": "x4 aggregate 1473 tok in 15.65 s: 94.1 tok/s",
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 57.5 code2.0 61.2 chat.0 46.6 chat2.0 43.6"
+  },
+  "greedy": {
+   "code2.0": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.0": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "chat2.0": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat.0": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ]
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ },
+ "d-auto": {
+  "speed": {
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 57.3 code2.0 83.7 chat.0 46.9 chat2.0 42.4"
+  },
+  "greedy": {
+   "code.0": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.0": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "chat.0": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat2.0": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ]
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ },
+ "r-mtp": {
+  "speed": {
+   "x16": "x16 aggregate 5892 tok in 20.71 s: 284.5 tok/s",
+   "x4": "x4 aggregate 1473 tok in 15.69 s: 93.9 tok/s",
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 57.9 code2.0 60.9 chat.0 46.4 chat2.0 43.4"
+  },
+  "greedy": {
+   "code.0": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.0": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "chat.0": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat2.0": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "code.1": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code.3": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code.2": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.1": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code2.2": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code2.3": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "chat2.2": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.1": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.3": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat.3": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.1": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.2": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ]
+  },
+  "server_greedy_sha12": [
+   "04e34538d937",
+   "132c05f12933",
+   "3732456a1fd5",
+   "5370715fb506",
+   "56afb294c5eb",
+   "7580856d4f0d",
+   "765cd37a8271",
+   "9391b8e8511c",
+   "ac6d6fed3ddb",
+   "aebdae942a92",
+   "bbea1a92ec78",
+   "bfd3ebebddbb",
+   "c6848934b4da",
+   "d26a1a194328",
+   "ec166e532c8b",
+   "f69c523770f3"
+  ]
+ },
+ "r-nodrafts": {
+  "speed": {
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 30.3 code2.0 31.3 chat.0 29.9 chat2.0 29.9",
+   "x16": "x16 aggregate 5892 tok in 29.60 s: 199.0 tok/s"
+  },
+  "greedy": {
+   "code.0": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.0": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "chat.0": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat2.0": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.1": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.2": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.3": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat.2": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.3": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.1": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "code2.1": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.1": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.3": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code2.2": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.3": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code.2": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ]
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ },
+ "t-pdl": {
+  "speed": {
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 26.3 code2.0 26.8 chat.0 25.4 chat2.0 25.6",
+   "x16": "x16 aggregate 5892 tok in 47.01 s: 125.3 tok/s"
+  },
+  "greedy": {
+   "chat2.2": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.1": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.0": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.3": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat.3": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.1": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.0": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.2": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "code2.2": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.2": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.1": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code2.0": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.0": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.3": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.3": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code.1": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ]
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ },
+ "t-nopdl": {
+  "speed": {
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 25.6 code2.0 26.1 chat.0 25.4 chat2.0 25.5",
+   "x16": "x16 aggregate 5892 tok in 46.83 s: 125.8 tok/s"
+  },
+  "greedy": {
+   "chat2.3": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.2": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.1": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.0": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat.0": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.1": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.3": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.2": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "code2.1": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.0": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.3": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.3": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code.1": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.2": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code2.0": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.2": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ]
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ },
+ "t-off": {
+  "speed": {
+   "x16": "x16 aggregate 5892 tok in 53.73 s: 109.7 tok/s",
+   "x1": "x1 sequential, per-prompt decode tok/s: code.0 23.0 code2.0 22.9 chat.0 22.3 chat2.0 22.6"
+  },
+  "greedy": {
+   "chat2.0": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.3": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.2": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat2.1": [
+    "3732456a1fd52840d984bd4da6cb75e3487ed3155bcb418fb106d6b39ca4bdea"
+   ],
+   "chat.0": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.3": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.2": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "chat.1": [
+    "9391b8e8511c9bd80a03c6275390740bf148f8dd0641cd4a913bf4570101fb6d"
+   ],
+   "code2.2": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.0": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.1": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.3": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.3": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ],
+   "code.1": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code.2": [
+    "d26a1a19432862642bf615fb9ab47b491f80e40f71d3bd9566d34b000dd8d061"
+   ],
+   "code2.0": [
+    "bbea1a92ec78171e9c41c63aeca339529b26ed7b63adae0d126dc96df47ae867"
+   ]
+  },
+  "server_greedy_sha12": [
+   "3732456a1fd5",
+   "9391b8e8511c",
+   "bbea1a92ec78",
+   "d26a1a194328"
+  ]
+ }
+}

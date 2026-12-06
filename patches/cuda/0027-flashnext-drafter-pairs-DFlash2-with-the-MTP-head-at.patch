@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 02:12:58 +0700
+Subject: [PATCH 27/33] flashnext: --drafter pairs DFlash2 with the MTP head at
+ --parallel 1 only
+
+With shared-round pricing the per-round choice still lost to MTP alone at four
+streams (127.7 against 141.1 tok/s aggregate), so above one stream --drafter
+keeps the MTP head alone. TF_FLASHNEXT_DRAFTS=0 still forces DFlash2 alone.
+---
+ zig/src/families/flashnext/cuda_dflash_open.zig | 12 ++++++++++--
+ zig/src/native/cuda_drafted.zig                 |  3 ++-
+ 2 files changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_dflash_open.zig b/zig/src/families/flashnext/cuda_dflash_open.zig
+index 4e758d40d..294aa3156 100644
+--- a/zig/src/families/flashnext/cuda_dflash_open.zig
++++ b/zig/src/families/flashnext/cuda_dflash_open.zig
+@@ -19,6 +19,12 @@ pub fn select(gpa: std.mem.Allocator, io: std.Io, o: anytype, pages: usize) !?Co
+     if (o.tp != 1) return error.DFlash2RanksUnsupported;
+     if (pages > 0) return error.DFlash2PagesUnsupported;
+     if (o.slide) return error.DFlash2SlideUnsupported;
++    // beside the MTP head at --parallel 1 only: shared rounds ran faster on MTP alone (TF_FLASHNEXT_DRAFTS=0 forces)
++    const forced = try @import("sys").environment.read(?usize, "TF_FLASHNEXT_DRAFTS", null) == @as(?usize, 0);
++    if (!o.one_stream and !forced) {
++        std.log.info("flashnext: --drafter at more than one stream: the MTP head drafts alone", .{});
++        return null;
++    }
+     return try Config.read(gpa, io, dir, config.target);
+ }
+ 
+@@ -62,7 +68,8 @@ pub fn Open(comptime Cuda: type) type {
+         pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, bits: u8) !Opened {
+             const own: *Cuda = @ptrCast(@alignCast(p));
+             if (bits != 0) return error.DrafterBitsUnsupported;
+-            const t = own.taps orelse return error.NotDFlash2Drafter;
++            // a DFlash2 drafter left out at load (more than one stream) is declined: the MTP head serves alone
++            const t = own.taps orelse return if (config.declared(gpa, io, dir)) error.DrafterDeclined else error.NotDFlash2Drafter;
+             if (own.lanes.count() != 0) return error.TapsAfterStreams;
+             const c = try Config.read(gpa, io, dir, config.target);
+             if (!std.mem.eql(u32, c.tapList(), t.list())) return error.TapsMismatch;
+@@ -116,7 +123,7 @@ test "--drafter selects DFlash2 by its config at load; bits 4, --tp 2, pages, --
+     defer tmp.cleanup();
+     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+     defer a.free(root);
+-    const O = struct { drafter: ?[]const u8 = null, drafter_bits: u8 = 0, drafts: bool = true, tp: usize = 1, slide: bool = false };
++    const O = struct { drafter: ?[]const u8 = null, drafter_bits: u8 = 0, drafts: bool = true, tp: usize = 1, slide: bool = false, one_stream: bool = true };
+     try std.testing.expect(try select(a, io, O{}, 0) == null);
+     try std.testing.expect(try select(a, io, O{ .drafter = root, .drafts = false }, 0) == null);
+     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen4_moe\",\"text_config\":{}}" });
+@@ -127,6 +134,7 @@ test "--drafter selects DFlash2 by its config at load; bits 4, --tp 2, pages, --
+     try std.testing.expectError(error.DFlash2RanksUnsupported, select(a, io, O{ .drafter = root, .tp = 2 }, 0));
+     try std.testing.expectError(error.DFlash2PagesUnsupported, select(a, io, O{ .drafter = root }, 256));
+     try std.testing.expectError(error.DFlash2SlideUnsupported, select(a, io, O{ .drafter = root, .slide = true }, 0));
++    try std.testing.expect(try select(a, io, O{ .drafter = root, .one_stream = false }, 0) == null); // more streams: MTP
+     if (config.target.hidden == 2048 and config.target.layers > 35) {
+         const c = (try select(a, io, O{ .drafter = root }, 0)).?;
+         try std.testing.expectEqualSlices(u32, &.{ 19, 23, 27, 31, 35 }, c.tapList());
+diff --git a/zig/src/native/cuda_drafted.zig b/zig/src/native/cuda_drafted.zig
+index 4919af89d..6953eb1c3 100644
+--- a/zig/src/native/cuda_drafted.zig
++++ b/zig/src/native/cuda_drafted.zig
+@@ -65,7 +65,8 @@ pub fn wrap(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, loaded:
+         return null;
+     }
+     const opened = F.openDrafter(gpa, io, loaded.ctx, dir, o.drafter_bits) catch |e| {
+-        if (e == error.MtpDepthZero) return s;
++        const any: anyerror = e;
++        if (any == error.MtpDepthZero or any == error.DrafterDeclined) return s; // the family serves as it loaded
+         if (@hasDecl(F, "explain")) if (F.explain(loaded.ctx, e)) |why| {
+             problem.* = why;
+             return null;

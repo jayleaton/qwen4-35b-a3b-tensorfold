@@ -1,0 +1,3 @@
+admits 6
+up with 6
+Mem:             121          32          69           0          21          89

@@ -1,0 +1,705 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:19:21 +0700
+Subject: [PATCH 12/33] flashnext: the window draws' kernels apart from the MTP
+ head (mtp.Draws)
+
+---
+ .../families/flashnext/cuda_draft_draw.zig    |  6 +-
+ .../families/flashnext/cuda_draw_batch.zig    | 12 +--
+ .../flashnext/cuda_draw_batch_test.zig        | 22 ++---
+ .../families/flashnext/cuda_graph_tail.zig    |  6 +-
+ .../flashnext/cuda_graph_tail_test.zig        |  8 +-
+ zig/src/families/flashnext/cuda_mtp.zig       | 69 ++-------------
+ zig/src/families/flashnext/cuda_mtp_draw.zig  | 18 ++--
+ zig/src/families/flashnext/cuda_mtp_draws.zig | 88 +++++++++++++++++++
+ .../flashnext/cuda_mtp_nonfinite_fixture.zig  |  8 +-
+ .../cuda_mtp_nonfinite_more_test.zig          | 20 ++---
+ .../flashnext/cuda_mtp_nonfinite_test.zig     |  4 +-
+ zig/src/families/flashnext/cuda_mtp_ops.zig   | 20 +++--
+ 12 files changed, 163 insertions(+), 118 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_mtp_draws.zig
+
+diff --git a/zig/src/families/flashnext/cuda_draft_draw.zig b/zig/src/families/flashnext/cuda_draft_draw.zig
+index 4ef9e048b..7a0a07767 100644
+--- a/zig/src/families/flashnext/cuda_draft_draw.zig
++++ b/zig/src/families/flashnext/cuda_draft_draw.zig
+@@ -55,11 +55,11 @@ pub fn gather(h: *const mtp.Head, st: cuda.Stream, ds: []const *mtp.Draft, activ
+     if (active.len > lanes_max or active.len > ds[0].layout.rows) return error.ProposalScoreShape;
+     var ready = Ready{ .k = 0, .rows = ds[0].layout.rows };
+     for (active, 0..) |i, row| {
+-        try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(h.draw_batch.scores.ptr + row * n * 2, ds[i].dlogits.ptr, n * 2, st.handle), "cuMemcpyDtoDAsync");
++        try st.d.check(st.d.api.cuMemcpyDtoDAsync_v2(h.kernels.draw_batch.scores.ptr + row * n * 2, ds[i].dlogits.ptr, n * 2, st.handle), "cuMemcpyDtoDAsync");
+         if (ready.k == 0 and mtp.isSampled(sms[i]) and draw.usable(sms[i].?)) ready.k = sms[i].?.top_k;
+     }
+-    try h.best(st, h.draw_batch.scores.ptr, n, n, active.len, ds[0].best.ptr);
+-    if (ready.k != 0) try h.topk(st, h.draw_batch.scores.ptr, n, n, active.len, ready.k, ds[0].best.ptr + mtp_draft.valsAt(ready.rows), ds[0].best.ptr + mtp_draft.colsAt(ready.rows));
++    try h.best(st, h.kernels.draw_batch.scores.ptr, n, n, active.len, ds[0].best.ptr);
++    if (ready.k != 0) try h.topk(st, h.kernels.draw_batch.scores.ptr, n, n, active.len, ready.k, ds[0].best.ptr + mtp_draft.valsAt(ready.rows), ds[0].best.ptr + mtp_draft.colsAt(ready.rows));
+     try ready.load(st, ds[0].best.ptr, active.len);
+     return ready;
+ }
+diff --git a/zig/src/families/flashnext/cuda_draw_batch.zig b/zig/src/families/flashnext/cuda_draw_batch.zig
+index 7b7a778c4..214cbd448 100644
+--- a/zig/src/families/flashnext/cuda_draw_batch.zig
++++ b/zig/src/families/flashnext/cuda_draw_batch.zig
+@@ -51,9 +51,9 @@ pub fn matching(sm: ?mtp.Sampling, masks: []const u32, k: usize) bool {
+     return masks.len == 0 and (!mtp.isSampled(sm) or (draw.usable(sm.?) and sm.?.top_k == k));
+ }
+ 
+-pub fn drawsMany(h: *const mtp.Head, st: cuda.Stream, a: std.mem.Allocator, scores: u64, ds: []const *mtp.Draft, sms: []const ?mtp.Sampling, masks: []const []const u32, outs: []const []u32) !void {
++pub fn drawsMany(w: *const mtp.Draws, st: cuda.Stream, a: std.mem.Allocator, scores: u64, ds: []const *mtp.Draft, sms: []const ?mtp.Sampling, masks: []const []const u32, outs: []const []u32) !void {
+     if (ds.len != sms.len or ds.len != masks.len or ds.len != outs.len) return error.ProposalScoreShape;
+-    const b = h.draw_batch;
++    const b = w.draw_batch;
+     var rows: usize = 0;
+     var k: usize = 0;
+     var greedy = false;
+@@ -66,8 +66,8 @@ pub fn drawsMany(h: *const mtp.Head, st: cuda.Stream, a: std.mem.Allocator, scor
+     // a lone stream has nothing to share: its own draw skips the group's whole-buffer download
+     const group = b.on and ds.len > 1;
+     if (group and (greedy or k != 0)) {
+-        if (greedy) try h.best(st, scores, vocab, vocab, rows, b.device.ptr);
+-        if (k != 0) try h.topk(st, scores, vocab, vocab, rows, k, b.device.ptr + vals_at, b.device.ptr + cols_at);
++        if (greedy) try w.best(st, scores, vocab, vocab, rows, b.device.ptr);
++        if (k != 0) try w.topk(st, scores, vocab, vocab, rows, k, b.device.ptr + vals_at, b.device.ptr + cols_at);
+         try st.synchronize();
+         try cuda.memory.download(st.d, b.device.ptr, b.host);
+     }
+@@ -75,13 +75,13 @@ pub fn drawsMany(h: *const mtp.Head, st: cuda.Stream, a: std.mem.Allocator, scor
+     for (ds, sms, masks, outs) |d, sm, mask, out| {
+         defer row0 += d.rows;
+         if (!group or !matching(sm, mask, k)) {
+-            try draw.draws(h, st, a, d, sm, mask, out);
++            try draw.draws(w, st, a, d, sm, mask, out);
+             continue;
+         }
+         var pending: [mtp.max_rows]u32 = undefined;
+         if (mtp.isSampled(sm)) {
+             for (pending[0..d.rows], 0..) |*tok, r| tok.* = draw.drawTopk(a, b.vals(row0 + r, k), b.cols(row0 + r, k), null, d.fed0 + 1 + r, sm.?) catch |err| {
+-                if (err == error.ProposalNonfinite) try draw.badCandidates(h, st, d, r);
++                if (err == error.ProposalNonfinite) try draw.badCandidates(w, st, d, r);
+                 return err;
+             };
+         } else {
+diff --git a/zig/src/families/flashnext/cuda_draw_batch_test.zig b/zig/src/families/flashnext/cuda_draw_batch_test.zig
+index d2fddb5e1..64a89f422 100644
+--- a/zig/src/families/flashnext/cuda_draw_batch_test.zig
++++ b/zig/src/families/flashnext/cuda_draw_batch_test.zig
+@@ -49,22 +49,22 @@ test "Flash Next batch draws: eight mixed streams match serial draws, two grids
+     }
+     masks[7] = &.{1 << 19};
+     const st: cuda.Stream = .{ .d = &driver, .handle = null };
+-    for (refs, sms, masks, &baseline) |d, sm, mask, *out| try draw.draws(&h, st, a, d, sm, mask, out);
++    for (refs, sms, masks, &baseline) |d, sm, mask, *out| try draw.draws(&h.kernels, st, a, d, sm, mask, out);
+     D.reset();
+-    try batch.drawsMany(&h, st, a, 0x4000, &refs, &sms, &masks, &outs);
++    try batch.drawsMany(&h.kernels, st, a, 0x4000, &refs, &sms, &masks, &outs);
+     try t.expectEqualDeep(baseline, got);
+     try t.expectEqualSlices(usize, &.{ 1, 2 }, D.functions[0..D.launches]);
+     try t.expectEqualSlices(u32, &.{ 8, 8 }, D.grids[0..D.launches]);
+     try t.expectEqual(@as(usize, 2), D.waits);
+     // A lone stream takes its own per-stream draw: the same launches and waits as serial, no group download
+     D.reset();
+-    try draw.draws(&h, st, a, refs[0], sms[0], masks[0], &baseline[0]);
++    try draw.draws(&h.kernels, st, a, refs[0], sms[0], masks[0], &baseline[0]);
+     const serial: [2]usize = .{ D.launches, D.waits };
+     var serial_fn: [8]usize = undefined;
+     const serial_n = D.launches;
+     @memcpy(serial_fn[0..serial_n], D.functions[0..serial_n]);
+     D.reset();
+-    try batch.drawsMany(&h, st, a, 0x4000, refs[0..1], sms[0..1], masks[0..1], outs[0..1]);
++    try batch.drawsMany(&h.kernels, st, a, 0x4000, refs[0..1], sms[0..1], masks[0..1], outs[0..1]);
+     try t.expectEqual(baseline[0], got[0]);
+     try t.expectEqual(serial, [2]usize{ D.launches, D.waits });
+     try t.expectEqualSlices(usize, serial_fn[0..serial_n], D.functions[0..D.launches]);
+@@ -74,16 +74,16 @@ test "Flash Next batch draws: eight mixed streams match serial draws, two grids
+     sms[1].?.top_p = 1;
+     D.single_vals = vals[18..20];
+     D.single_cols = cols[18..20];
+-    try draw.draws(&h, st, a, refs[1], sms[1], &.{}, &baseline[1]);
++    try draw.draws(&h.kernels, st, a, refs[1], sms[1], &.{}, &baseline[1]);
+     // The recording per-stream result and the batch result both see that explicit two-candidate set.
+     D.reset();
+-    try batch.drawsMany(&h, st, a, 0x4000, &refs, &sms, &masks, &outs);
++    try batch.drawsMany(&h.kernels, st, a, 0x4000, &refs, &sms, &masks, &outs);
+     try t.expectEqualDeep(baseline[1], got[1]);
+     try t.expectEqual(@as(usize, 3), D.waits);
+     // Switch off restores each window's actual path; no group reduction is queued.
+-    h.draw_batch.on = false;
++    h.kernels.draw_batch.on = false;
+     D.reset();
+-    try batch.drawsMany(&h, st, a, 0x4000, &refs, &sms, &masks, &outs);
++    try batch.drawsMany(&h.kernels, st, a, 0x4000, &refs, &sms, &masks, &outs);
+     try t.expectEqual(@as(usize, 8), D.waits);
+ }
+ 
+@@ -102,7 +102,7 @@ test "Flash Next batch draws: a later bad row keeps stream publication order and
+     var first = [_]u32{99};
+     var last = [_]u32{ 42, 43 };
+     const st: cuda.Stream = .{ .d = &driver, .handle = null };
+-    try t.expectError(error.ProposalNonfinite, batch.drawsMany(&h, st, a, 0x4000, &.{ &ds[0], &ds[1] }, &.{ sm, sm }, &.{ &.{}, &.{} }, &.{ &first, &last }));
++    try t.expectError(error.ProposalNonfinite, batch.drawsMany(&h.kernels, st, a, 0x4000, &.{ &ds[0], &ds[1] }, &.{ sm, sm }, &.{ &.{}, &.{} }, &.{ &first, &last }));
+     try t.expect(first[0] != 99);
+     try t.expectEqualSlices(u32, &.{ 42, 43 }, &last);
+     try t.expectEqualSlices(usize, &.{ 2, 1 }, D.functions[0..D.launches]);
+@@ -123,12 +123,12 @@ test "Flash Next batch draws: all 64 verify rows share one reduction without usi
+     var first: [32]u32 = undefined;
+     var second: [32]u32 = undefined;
+     const st: cuda.Stream = .{ .d = &driver, .handle = null };
+-    try batch.drawsMany(&h, st, a, 0x4000, &.{ &x, &y }, &.{ null, null }, &.{ &.{}, &.{} }, &.{ &first, &second });
++    try batch.drawsMany(&h.kernels, st, a, 0x4000, &.{ &x, &y }, &.{ null, null }, &.{ &.{}, &.{} }, &.{ &first, &second });
+     try t.expectEqualSlices(u32, &@as([32]u32, @splat(17)), &first);
+     try t.expectEqualSlices(u32, &first, &second);
+     try t.expectEqualSlices(u32, &.{64}, D.grids[0..D.launches]);
+     try t.expectEqual(@as(usize, 1), D.waits);
+     try t.expectEqual(@as(usize, 1), D.reads);
+     y.rows = 33;
+-    try t.expectError(error.ProposalScoreShape, batch.drawsMany(&h, st, a, 0x4000, &.{ &x, &y }, &.{ null, null }, &.{ &.{}, &.{} }, &.{ &first, &second }));
++    try t.expectError(error.ProposalScoreShape, batch.drawsMany(&h.kernels, st, a, 0x4000, &.{ &x, &y }, &.{ null, null }, &.{ &.{}, &.{} }, &.{ &first, &second }));
+ }
+diff --git a/zig/src/families/flashnext/cuda_graph_tail.zig b/zig/src/families/flashnext/cuda_graph_tail.zig
+index c481c0e1c..fba1efac9 100644
+--- a/zig/src/families/flashnext/cuda_graph_tail.zig
++++ b/zig/src/families/flashnext/cuda_graph_tail.zig
+@@ -15,7 +15,7 @@ pub const Copy = struct { dst: u64 = 0, src: u64 = 0, n: usize = 0 };
+ pub const Tail = struct {
+     before: Copy = .{},
+     after: Copy = .{},
+-    head: ?*const mtp.Head = null,
++    draws: ?*const mtp.Draws = null,
+     scores: u64 = 0,
+     vocab: usize = 0,
+     rows: usize = 0,
+@@ -23,7 +23,7 @@ pub const Tail = struct {
+ 
+     /// The host values a graph of it holds, for the window key: zero where a part is absent.
+     pub fn values(t: *const Tail) [8]u64 {
+-        return .{ t.before.dst, t.before.src, t.before.n, t.after.dst, t.after.n, @intFromBool(t.head != null), t.scores, t.best };
++        return .{ t.before.dst, t.before.src, t.before.n, t.after.dst, t.after.n, @intFromBool(t.draws != null), t.scores, t.best };
+     }
+ 
+     pub fn first(t: *const Tail, s: cuda.Stream) !void {
+@@ -35,7 +35,7 @@ pub const Tail = struct {
+         var after = t.after;
+         after.src = ple_nrow;
+         try copy(s, after);
+-        if (t.head) |h| try h.best(s, t.scores, t.vocab, t.vocab, t.rows, t.best);
++        if (t.draws) |w| try w.best(s, t.scores, t.vocab, t.vocab, t.rows, t.best);
+     }
+ };
+ 
+diff --git a/zig/src/families/flashnext/cuda_graph_tail_test.zig b/zig/src/families/flashnext/cuda_graph_tail_test.zig
+index c135c24b3..b4b415e3f 100644
+--- a/zig/src/families/flashnext/cuda_graph_tail_test.zig
++++ b/zig/src/families/flashnext/cuda_graph_tail_test.zig
+@@ -60,18 +60,18 @@ test "graph tail: a lone greedy verify's copies and row best keep today's order,
+     try copyNow(st, before);
+     try copyNow(st, after);
+     var want: [1]u32 = undefined;
+-    try draw.draws(&h, st, a, &d, null, &.{}, &want);
++    try draw.draws(&h.kernels, st, a, &d, null, &.{}, &want);
+     const eager = Seen.now();
+     try t.expectEqual(@as(usize, 1), D.best_calls);
+     // switch on: the verify's tail queues the same calls, its draws only waits and reads
+     D.reset();
+     try t.expect(draw.bestFirst(null, &.{}));
+-    const tail: gt.Tail = .{ .before = before, .after = .{ .dst = after.dst, .n = after.n }, .head = &h, .scores = d.logits.ptr, .vocab = vocab, .rows = d.rows, .best = d.best.ptr };
++    const tail: gt.Tail = .{ .before = before, .after = .{ .dst = after.dst, .n = after.n }, .draws = &h.kernels, .scores = d.logits.ptr, .vocab = vocab, .rows = d.rows, .best = d.best.ptr };
+     try tail.first(st);
+     try tail.last(st, after.src);
+     d.best_queued = true;
+     var got: [1]u32 = undefined;
+-    try draw.draws(&h, st, a, &d, null, &.{}, &got);
++    try draw.draws(&h.kernels, st, a, &d, null, &.{}, &got);
+     try Seen.expectSame(eager, Seen.now());
+     try t.expectEqual(want, got);
+     try t.expect(!d.best_queued);
+@@ -149,7 +149,7 @@ test "graph tail: the window graph records the eager pass's calls once, then rep
+     var h = try f.head(&driver);
+     defer h.artifact.deinit();
+     const st: cuda.Stream = .{ .d = &driver, .handle = @ptrFromInt(1) };
+-    const tail: gt.Tail = .{ .before = before, .after = .{ .dst = after.dst, .n = after.n }, .head = &h, .scores = 0x4000, .vocab = vocab, .rows = 1, .best = 0x1000 };
++    const tail: gt.Tail = .{ .before = before, .after = .{ .dst = after.dst, .n = after.n }, .draws = &h.kernels, .scores = 0x4000, .vocab = vocab, .rows = 1, .best = 0x1000 };
+     const scratch: Scratch = .{ .ple_nrow = after.src };
+     var p: Pass = .{ .hooks = .{ .logits = .all, .tail = &tail }, .stream = st, .s = &scratch };
+     var c: wg.Cache(wg.Key) = .{};
+diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
+index 70b48b25b..6d340deb9 100644
+--- a/zig/src/families/flashnext/cuda_mtp.zig
++++ b/zig/src/families/flashnext/cuda_mtp.zig
+@@ -267,13 +267,8 @@ pub const Head = struct {
+     ids: []const u32,
+     artifact: proposal.Artifact,
+     service: lanes.proposal_head.Service,
+-    module: cuda.Module,
+-    best_fn: cuda.Function,
+-    /// fn_row_best_max and fn_row_best_sum: fn_row_best's passes over 32 blocks a row (best and split_bytes scratch).
+-    split_fns: [2]cuda.Function,
+-    split: ?cuda.DeviceBuffer,
+-    draw_batch: @import("cuda_draw_batch.zig").Batch,
+-    topk_fn: cuda.Function, // fn_row_topk: a row's top_k candidates as drawRow ranks them (cuda_mtp_draw.zig)
++    /// The window draws' kernels and batch (cuda_mtp_draws.zig), the head's own draws' too.
++    kernels: Draws,
+ 
+     pub fn init(
+         gpa: std.mem.Allocator,
+@@ -332,17 +327,7 @@ pub const Head = struct {
+         h.service = try lanes.proposal_head.Service.legacy(gpa, &h.artifact);
+         h.draft = try head_load.draft(gpa, driver, &store, &h.artifact, role);
+         errdefer h.draft.free();
+-        h.module = try cuda.Module.load(driver, cuda.kernels.flashnext_mtp);
+-        errdefer h.module.unload();
+-        h.best_fn = try h.module.function("fn_row_best");
+-        h.split_fns = .{ try h.module.function("fn_row_best_max"), try h.module.function("fn_row_best_sum") };
+-        const zeros = try gpa.alloc(u8, split_bytes);
+-        defer gpa.free(zeros);
+-        @memset(zeros, 0); // the per-row counters start, and are left, at 0
+-        h.split = try cuda.DeviceBuffer.fromHost(driver, zeros);
+-        errdefer h.split.?.free();
+-        h.topk_fn = try h.module.function("fn_row_topk");
+-        h.draw_batch = try @import("cuda_draw_batch.zig").Batch.init(gpa, driver, batch_on, h.ids.len);
++        h.kernels = try Draws.init(gpa, driver, batch_on, h.ids.len);
+         return h;
+     }
+ 
+@@ -352,9 +337,7 @@ pub const Head = struct {
+     }
+ 
+     pub fn deinit(h: *Head) void {
+-        h.draw_batch.deinit(h.gpa);
+-        if (h.split) |*b| b.free();
+-        h.module.unload();
++        h.kernels.deinit(h.gpa);
+         h.draft.free();
+         h.artifact.deinit();
+         h.layer.free(h.gpa);
+@@ -380,49 +363,14 @@ pub const Head = struct {
+         _ = try pass.lane(input, sums, h.draft, out, pass.s.dummy, rows, 1);
+     }
+ 
+-    fn bestSplit(h: *const Head, stream: cuda.Stream, scratch: u64, scores: u64, v: usize, ld: usize, rows: usize, out: u64) !void {
+-        const part = scratch;
+-        const sums = part + round_rows * 32 * 8;
+-        const done = sums + round_rows * 32 * 4;
+-        const grid: cuda.launch.Dim3 = .{ .x = @intCast(rows), .y = 32 };
+-        var a: cuda.Args = .{};
+-        a.add(scores);
+-        a.add(cint(v));
+-        a.add(@as(c_longlong, @intCast(ld)));
+-        a.add(part);
+-        try cuda.launch.launch(h.split_fns[0], .{ .grid = grid, .block = .{ .x = 32 } }, stream, &a);
+-        var b: cuda.Args = .{};
+-        b.add(scores);
+-        b.add(cint(v));
+-        b.add(@as(c_longlong, @intCast(ld)));
+-        b.add(part);
+-        b.add(sums);
+-        b.add(done);
+-        b.add(out);
+-        try cuda.launch.launch(h.split_fns[1], .{ .grid = grid, .block = .{ .x = 32 } }, stream, &b);
+-    }
+-
+-    /// Each of `rows` rows' `k` best of its first `v` values (fn_row_topk): bf16 bits to out_v, columns to out_c.
++    /// The window draws' kernels (cuda_mtp_draws.zig): `rows` rows' `k` best of their first `v` values.
+     pub fn topk(h: *const Head, stream: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, k: usize, out_v: u64, out_c: u64) !void {
+-        var a: cuda.Args = .{};
+-        a.add(scores);
+-        a.add(cint(v));
+-        a.add(@as(c_longlong, @intCast(ld)));
+-        a.add(cint(k));
+-        a.add(out_v);
+-        a.add(out_c);
+-        try cuda.launch.launch(h.topk_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &a);
++        return h.kernels.topk(stream, scores, v, ld, rows, k, out_v, out_c);
+     }
+ 
+-    /// fn_row_best over `rows` rows of `v` scores `ld` apart into [rows, 4] fp32 at `out`; split up to round_rows rows.
++    /// fn_row_best over `rows` rows into [rows, 4] fp32 at `out` (cuda_mtp_draws.zig).
+     pub fn best(h: *const Head, stream: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, out: u64) !void {
+-        if (h.split) |b| if (rows > 0 and rows <= round_rows) return h.bestSplit(stream, b.ptr, scores, v, ld, rows, out);
+-        var a: cuda.Args = .{};
+-        a.add(scores);
+-        a.add(cint(v));
+-        a.add(@as(c_longlong, @intCast(ld)));
+-        a.add(out);
+-        try cuda.launch.launch(h.best_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &a);
++        return h.kernels.best(stream, scores, v, ld, rows, out);
+     }
+ };
+ 
+@@ -436,6 +384,7 @@ pub const Pick = @import("cuda_mtp_draft.zig").Pick;
+ pub const Chain = @import("cuda_mtp_draft.zig").Chain;
+ pub const Draft = @import("cuda_mtp_draft.zig").Draft;
+ pub const Ops = @import("cuda_mtp_ops.zig").Ops;
++pub const Draws = @import("cuda_mtp_draws.zig").Draws;
+ pub const check = @import("cuda_mtp_check.zig").check;
+ 
+ test "the draft vocabulary is 79,591 sorted ids under the vocabulary" {
+diff --git a/zig/src/families/flashnext/cuda_mtp_draw.zig b/zig/src/families/flashnext/cuda_mtp_draw.zig
+index 8f7f2e35c..b18f263b0 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draw.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draw.zig
+@@ -73,10 +73,10 @@ fn finite(row: []const u16) bool {
+ }
+ 
+ /// The candidates of `rows` rows of `v` scores `ld` apart, k a row, into d.best past its best values, then to d.host.
+-fn candidates(h: *const mtp.Head, st: cuda.Stream, d: *mtp.Draft, scores: u64, v: usize, ld: usize, rows: usize, k: usize) !struct { vals: []u16, cols: []i32 } {
++fn candidates(w: *const mtp.Draws, st: cuda.Stream, d: *mtp.Draft, scores: u64, v: usize, ld: usize, rows: usize, k: usize) !struct { vals: []u16, cols: []i32 } {
+     const tv = d.best.ptr + mtp_draft.valsAt(d.layout.rows);
+     const tc = d.best.ptr + mtp_draft.colsAt(d.layout.rows);
+-    try h.topk(st, scores, v, ld, rows, k, tv, tc);
++    try w.topk(st, scores, v, ld, rows, k, tv, tc);
+     const vals = d.host[0 .. rows * k];
+     const cols: []i32 = @alignCast(std.mem.bytesAsSlice(i32, std.mem.sliceAsBytes(d.host[d.layout.rows * topk_max ..][0 .. 2 * rows * k])));
+     try st.synchronize();
+@@ -88,7 +88,7 @@ fn candidates(h: *const mtp.Head, st: cuda.Stream, d: *mtp.Draft, scores: u64, v
+ /// The head's sampled draft from its candidates: drawRow's draw, and the drawn token's probability under `lse`.
+ pub fn pickHead(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mtp.Draft, lse: f32, position: u64, s: Sampling) !Pick {
+     const n = h.ids.len;
+-    const c = try candidates(h, st, d, d.dlogits.ptr, n, n, 1, s.top_k);
++    const c = try candidates(&h.kernels, st, d, d.dlogits.ptr, n, n, 1, s.top_k);
+     const tok = try drawTopk(gpa, c.vals, c.cols, h.ids, position, s);
+     for (c.vals, c.cols) |v, col| if (h.ids[@intCast(col)] == tok) return .{ .token = tok, .prob = @exp(@as(f64, mtp.promote(v)) - @as(f64, lse)) };
+     return .{ .token = tok, .prob = 0 };
+@@ -116,12 +116,12 @@ pub fn bestFirst(sm: ?Sampling, masks: []const u32) bool {
+ }
+ 
+ /// The window's rows drawn at their keyed positions (fed0 + 1 + r), each within its `masks` row if any.
+-pub fn draws(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mtp.Draft, sm: ?Sampling, masks: []const u32, out: []u32) !void {
++pub fn draws(w: *const mtp.Draws, st: cuda.Stream, gpa: std.mem.Allocator, d: *mtp.Draft, sm: ?Sampling, masks: []const u32, out: []u32) !void {
+     const n = d.rows;
+     var pending: [max_rows]u32 = undefined;
+     const queued = d.best_queued; // TF_FLASHNEXT_GRAPH_TAIL: the verify's graph queued this best already
+     d.best_queued = false;
+-    if (bestFirst(sm, masks) and !queued) try h.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
++    if (bestFirst(sm, masks) and !queued) try w.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
+     if (!mtp.isSampled(sm) and masks.len == 0) {
+         try st.synchronize();
+         try checkBest(st, d, null);
+@@ -131,10 +131,10 @@ pub fn draws(h: *const mtp.Head, st: cuda.Stream, gpa: std.mem.Allocator, d: *mt
+     }
+     if (masks.len == 0) if (sm) |s| if (usable(s)) {
+         const k: usize = s.top_k;
+-        const c = try candidates(h, st, d, d.logits.ptr, vocab, vocab, n, k);
++        const c = try candidates(w, st, d, d.logits.ptr, vocab, vocab, n, k);
+         for (pending[0..n], 0..) |*t, r| t.* = drawTopk(gpa, c.vals[r * k ..][0..k], c.cols[r * k ..][0..k], null, d.fed0 + 1 + r, s) catch |err| {
+             if (err == error.ProposalNonfinite) {
+-                try badCandidates(h, st, d, r);
++                try badCandidates(w, st, d, r);
+             }
+             return err;
+         };
+@@ -175,8 +175,8 @@ fn download(st: cuda.Stream, dst: []u8, src: u64) !void {
+ }
+ 
+ /// Diagnostic reductions are only queued after a top-k sentinel refuses a verify row.
+-pub fn badCandidates(h: *const mtp.Head, st: cuda.Stream, d: *mtp.Draft, row: usize) !void {
+-    try h.best(st, d.logits.ptr, vocab, vocab, d.rows, d.best.ptr);
++pub fn badCandidates(w: *const mtp.Draws, st: cuda.Stream, d: *mtp.Draft, row: usize) !void {
++    try w.best(st, d.logits.ptr, vocab, vocab, d.rows, d.best.ptr);
+     try download(st, std.mem.sliceAsBytes(d.best_host[0 .. 4 * d.rows]), d.best.ptr);
+     badVerify(d, row, d.best_host[row * 4 ..][0..4].*, null, false);
+ }
+diff --git a/zig/src/families/flashnext/cuda_mtp_draws.zig b/zig/src/families/flashnext/cuda_mtp_draws.zig
+new file mode 100644
+index 000000000..d5e62d267
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_mtp_draws.zig
+@@ -0,0 +1,88 @@
++//! A verify window's draw kernels (flashnext_mtp.cu): a row's best, its split over 32 blocks, its top-k, the batch.
++const std = @import("std");
++const cuda = @import("cuda");
++
++const round_rows = @import("cuda_mtp.zig").round_rows;
++const split_bytes = @import("cuda_mtp_bytes.zig").split_bytes;
++
++fn cint(v: usize) c_int {
++    return @intCast(v);
++}
++
++/// The kernels the MTP head and a DFlash2 drafter's windows both draw with; `columns`: the head's draft row width.
++pub const Draws = struct {
++    module: cuda.Module,
++    best_fn: cuda.Function,
++    /// fn_row_best_max and fn_row_best_sum: fn_row_best's passes over 32 blocks a row (best and split_bytes scratch).
++    split_fns: [2]cuda.Function,
++    split: ?cuda.DeviceBuffer,
++    draw_batch: @import("cuda_draw_batch.zig").Batch,
++    topk_fn: cuda.Function, // fn_row_topk: a row's top_k candidates as drawRow ranks them (cuda_mtp_draw.zig)
++
++    pub fn init(gpa: std.mem.Allocator, driver: *cuda.Driver, batch_on: bool, columns: usize) !Draws {
++        var w: Draws = undefined;
++        w.module = try cuda.Module.load(driver, cuda.kernels.flashnext_mtp);
++        errdefer w.module.unload();
++        w.best_fn = try w.module.function("fn_row_best");
++        w.split_fns = .{ try w.module.function("fn_row_best_max"), try w.module.function("fn_row_best_sum") };
++        const zeros = try gpa.alloc(u8, split_bytes);
++        defer gpa.free(zeros);
++        @memset(zeros, 0); // the per-row counters start, and are left, at 0
++        w.split = try cuda.DeviceBuffer.fromHost(driver, zeros);
++        errdefer w.split.?.free();
++        w.topk_fn = try w.module.function("fn_row_topk");
++        w.draw_batch = try @import("cuda_draw_batch.zig").Batch.init(gpa, driver, batch_on, columns);
++        return w;
++    }
++
++    pub fn deinit(w: *Draws, gpa: std.mem.Allocator) void {
++        w.draw_batch.deinit(gpa);
++        if (w.split) |*b| b.free();
++        w.module.unload();
++    }
++
++    fn bestSplit(w: *const Draws, stream: cuda.Stream, scratch: u64, scores: u64, v: usize, ld: usize, rows: usize, out: u64) !void {
++        const part = scratch;
++        const sums = part + round_rows * 32 * 8;
++        const done = sums + round_rows * 32 * 4;
++        const grid: cuda.launch.Dim3 = .{ .x = @intCast(rows), .y = 32 };
++        var a: cuda.Args = .{};
++        a.add(scores);
++        a.add(cint(v));
++        a.add(@as(c_longlong, @intCast(ld)));
++        a.add(part);
++        try cuda.launch.launch(w.split_fns[0], .{ .grid = grid, .block = .{ .x = 32 } }, stream, &a);
++        var b: cuda.Args = .{};
++        b.add(scores);
++        b.add(cint(v));
++        b.add(@as(c_longlong, @intCast(ld)));
++        b.add(part);
++        b.add(sums);
++        b.add(done);
++        b.add(out);
++        try cuda.launch.launch(w.split_fns[1], .{ .grid = grid, .block = .{ .x = 32 } }, stream, &b);
++    }
++
++    /// Each of `rows` rows' `k` best of its first `v` values (fn_row_topk): bf16 bits to out_v, columns to out_c.
++    pub fn topk(w: *const Draws, stream: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, k: usize, out_v: u64, out_c: u64) !void {
++        var a: cuda.Args = .{};
++        a.add(scores);
++        a.add(cint(v));
++        a.add(@as(c_longlong, @intCast(ld)));
++        a.add(cint(k));
++        a.add(out_v);
++        a.add(out_c);
++        try cuda.launch.launch(w.topk_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &a);
++    }
++
++    /// fn_row_best over `rows` rows of `v` scores `ld` apart into [rows, 4] fp32 at `out`; split up to round_rows rows.
++    pub fn best(w: *const Draws, stream: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, out: u64) !void {
++        if (w.split) |b| if (rows > 0 and rows <= round_rows) return w.bestSplit(stream, b.ptr, scores, v, ld, rows, out);
++        var a: cuda.Args = .{};
++        a.add(scores);
++        a.add(cint(v));
++        a.add(@as(c_longlong, @intCast(ld)));
++        a.add(out);
++        try cuda.launch.launch(w.best_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &a);
++    }
++};
+diff --git a/zig/src/families/flashnext/cuda_mtp_nonfinite_fixture.zig b/zig/src/families/flashnext/cuda_mtp_nonfinite_fixture.zig
+index 86d3fc1fd..c1ab5f5fb 100644
+--- a/zig/src/families/flashnext/cuda_mtp_nonfinite_fixture.zig
++++ b/zig/src/families/flashnext/cuda_mtp_nonfinite_fixture.zig
+@@ -191,9 +191,9 @@ pub fn headIds(d: *cuda.Driver, ids: []const u32) !mtp.Head {
+     h.artifact = try core.proposal_vocab.legacy.artifact(gpa, ids, .{ .vocab = wt.vocab, .hidden = wt.dims, .format = "bf16", .group = 0, .scale_recipe = "fixture" });
+     h.ids = h.artifact.ids();
+     h.service = try @import("lanes").proposal_head.Service.legacy(gpa, &h.artifact);
+-    h.draw_batch = .{ .scores = .{ .d = d, .ptr = 0xA000, .len = @import("cuda_draft_draw.zig").scoreBytes(ids.len) }, .device = .{ .d = d, .ptr = 0x9000, .len = @import("cuda_draw_batch.zig").bytes }, .host = &Device.batch_host, .on = true };
+-    h.best_fn = .{ .d = d, .handle = @ptrFromInt(1) };
+-    h.split = null;
+-    h.topk_fn = .{ .d = d, .handle = @ptrFromInt(2) };
++    h.kernels.draw_batch = .{ .scores = .{ .d = d, .ptr = 0xA000, .len = @import("cuda_draft_draw.zig").scoreBytes(ids.len) }, .device = .{ .d = d, .ptr = 0x9000, .len = @import("cuda_draw_batch.zig").bytes }, .host = &Device.batch_host, .on = true };
++    h.kernels.best_fn = .{ .d = d, .handle = @ptrFromInt(1) };
++    h.kernels.split = null;
++    h.kernels.topk_fn = .{ .d = d, .handle = @ptrFromInt(2) };
+     return h;
+ }
+diff --git a/zig/src/families/flashnext/cuda_mtp_nonfinite_more_test.zig b/zig/src/families/flashnext/cuda_mtp_nonfinite_more_test.zig
+index f6f05e0d7..c7f952dd4 100644
+--- a/zig/src/families/flashnext/cuda_mtp_nonfinite_more_test.zig
++++ b/zig/src/families/flashnext/cuda_mtp_nonfinite_more_test.zig
+@@ -49,7 +49,7 @@ test "Flash Next nonfinite: draftMany drives two lanes through the actual shared
+     var driver = D.driver();
+     defer cuda.download_stage.closeDriver(&driver);
+     var h = try f.head(&driver);
+-    h.draw_batch.on = false;
++    h.kernels.draw_batch.on = false;
+     defer h.artifact.deinit();
+     var host0: [3]u16 = undefined;
+     var host1: [3]u16 = undefined;
+@@ -103,7 +103,7 @@ test "Flash Next nonfinite: a later bad verify reduction publishes no earlier to
+     x.rows = 2;
+     const st: cuda.Stream = .{ .d = &driver, .handle = null };
+     var good: [2]u32 = undefined;
+-    try draw.draws(&h, st, a, &x, null, &.{}, &good);
++    try draw.draws(&h.kernels, st, a, &x, null, &.{}, &good);
+     try t.expectEqualSlices(u32, &.{ 17, 5 }, &good);
+     try t.expectEqual(@as(usize, 32), D.best_bytes);
+     reductions[1] = f.reduction(1, std.math.nan(f32), 17);
+@@ -111,7 +111,7 @@ test "Flash Next nonfinite: a later bad verify reduction publishes no earlier to
+         D.reset();
+         D.cols = &.{ 17, 5, -1, 5 };
+         var out = [_]u32{ 42, 43 };
+-        try t.expectError(error.ProposalNonfinite, draw.draws(&h, st, a, &x, sm, &.{}, &out));
++        try t.expectError(error.ProposalNonfinite, draw.draws(&h.kernels, st, a, &x, sm, &.{}, &out));
+         try t.expectEqualSlices(u32, &.{ 42, 43 }, &out);
+         try t.expectEqual(@as(usize, 32), D.best_bytes);
+         try t.expectEqual(@as(usize, if (sm != null and sm.?.top_k == 2) 2 else 1), D.waits);
+@@ -135,7 +135,7 @@ test "Flash Next nonfinite: a later bad candidate leaves the entire verify outpu
+     D.cols = &.{ 17, 5, 17, -1 };
+     var out = [_]u32{ 42, 43 };
+     const st: cuda.Stream = .{ .d = &driver, .handle = null };
+-    try t.expectError(error.ProposalNonfinite, draw.draws(&h, st, a, &x, .{ .seed = 7, .temperature = 1, .top_k = 2 }, &.{}, &out));
++    try t.expectError(error.ProposalNonfinite, draw.draws(&h.kernels, st, a, &x, .{ .seed = 7, .temperature = 1, .top_k = 2 }, &.{}, &out));
+     try t.expectEqualSlices(u32, &.{ 42, 43 }, &out);
+     try t.expectEqual(@as(usize, 2), D.waits);
+ }
+@@ -186,7 +186,7 @@ test "Flash Next nonfinite: finite verify top-k and full-row draws match keyed o
+         const expected = try mtp.drawRow(a, row, null, x.fed0 + 1, sm);
+         D.reset();
+         var out: [1]u32 = undefined;
+-        try draw.draws(&h, st, a, &x, sm, &.{}, &out);
++        try draw.draws(&h.kernels, st, a, &x, sm, &.{}, &out);
+         try t.expectEqual(expected, out[0]);
+         try t.expectEqual(@as(usize, 1), D.waits);
+         if (k == 2) {
+@@ -223,7 +223,7 @@ test "Flash Next nonfinite: masks preserve single-column and empty draws and ign
+         const expected = mtp.drawRow(a, masked, null, x.fed0 + 1, sm);
+         D.reset();
+         var out = [_]u32{42};
+-        const actual = draw.draws(&h, st, a, &x, sm, &.{bits}, &out);
++        const actual = draw.draws(&h.kernels, st, a, &x, sm, &.{bits}, &out);
+         if (expected) |token| {
+             try actual;
+             try t.expectEqual(token, out[0]);
+@@ -232,7 +232,7 @@ test "Flash Next nonfinite: masks preserve single-column and empty draws and ign
+         try t.expectEqual(@as(usize, 0), D.launches);
+     };
+     var out = [_]u32{42};
+-    try t.expectError(error.ProposalNonfinite, draw.draws(&h, st, a, &x, null, &.{1 << 5}, &out));
++    try t.expectError(error.ProposalNonfinite, draw.draws(&h.kernels, st, a, &x, null, &.{1 << 5}, &out));
+     try t.expectEqual(@as(u32, 42), out[0]);
+ }
+ 
+@@ -265,7 +265,7 @@ test "Flash Next nonfinite: folded NaN and infinity sentinels fetch best only af
+         D.best = f.reduction(1, std.math.nan(f32), 17);
+         D.reset();
+         var out = [_]u32{42};
+-        try t.expectError(error.ProposalNonfinite, draw.draws(&h, st, a, &x, .{ .seed = 71, .temperature = 1, .top_k = 2 }, &.{}, &out));
++        try t.expectError(error.ProposalNonfinite, draw.draws(&h.kernels, st, a, &x, .{ .seed = 71, .temperature = 1, .top_k = 2 }, &.{}, &out));
+         try t.expectEqual(@as(u32, 42), out[0]);
+         try t.expectEqualSlices(usize, &.{ 2, 1 }, D.functions[0..D.launches]);
+         try t.expectEqualSlices(u32, &.{ 1, 1 }, D.grids[0..D.launches]);
+@@ -317,7 +317,7 @@ test "Flash Next batch draws: four draft steps preserve eight serial chains and
+             pos.* = 100 + i * 31;
+             out.* = if (side == 0) &baseline[i] else &got[i];
+         }
+-        h.draw_batch.on = side == 1;
++        h.kernels.draw_batch.on = side == 1;
+         D.reset();
+         calls = 0;
+         try ops.draftMany(flow, &refs, &nexts, &rows, &@as([8]usize, @splat(4)), &positions, &sms, &@as([8]f64, @splat(0)), &outs);
+@@ -334,7 +334,7 @@ test "Flash Next batch draws: four draft steps preserve eight serial chains and
+                 for (0..8) |r| {
+                     const i = step * 8 + r;
+                     try t.expectEqual(ds[r].dlogits.ptr, D.copy_src[i]);
+-                    try t.expectEqual(h.draw_batch.scores.ptr + r * ids.len * 2, D.copy_dst[i]);
++                    try t.expectEqual(h.kernels.draw_batch.scores.ptr + r * ids.len * 2, D.copy_dst[i]);
+                     try t.expectEqual(ids.len * 2, D.copy_bytes[i]);
+                 }
+             }
+diff --git a/zig/src/families/flashnext/cuda_mtp_nonfinite_test.zig b/zig/src/families/flashnext/cuda_mtp_nonfinite_test.zig
+index 211e5defe..1a3abf82b 100644
+--- a/zig/src/families/flashnext/cuda_mtp_nonfinite_test.zig
++++ b/zig/src/families/flashnext/cuda_mtp_nonfinite_test.zig
+@@ -68,12 +68,12 @@ test "Flash Next nonfinite: main-model greedy sampled and masked rows fail befor
+         Device.best = reduction(-std.math.inf(f32), std.math.nan(f32), std.math.maxInt(i32));
+         Device.cols = &.{ -1, 1 };
+         var out = [_]u32{42};
+-        try t.expectError(error.ProposalNonfinite, draw.draws(&h, st, gpa, &x, sm, &.{}, &out));
++        try t.expectError(error.ProposalNonfinite, draw.draws(&h.kernels, st, gpa, &x, sm, &.{}, &out));
+         try t.expectEqual(@as(u32, 42), out[0]);
+     }
+     Device.best = reduction(2, 3, 17);
+     var out: [1]u32 = undefined;
+-    try draw.draws(&h, st, gpa, &x, null, &.{}, &out);
++    try draw.draws(&h.kernels, st, gpa, &x, null, &.{}, &out);
+     try t.expectEqual(@as(u32, 17), out[0]);
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index da41ddfef..e7529fbdf 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -81,6 +81,12 @@ pub const Main = struct {
+     rollback: *const fn (*anyopaque, *prompt.Seq, *Draft, usize) anyerror!void,
+ };
+ 
++/// The window draws' kernels: an Ops's own (a server without the head), else its head's.
++fn kernelsOf(o: anytype) *const mtp.Draws {
++    if (@hasField(@TypeOf(o), "w")) if (o.w) |w| return w;
++    return &o.h.kernels;
++}
++
+ /// Tail work only on one GPU; rank-side Ops has no head, so its eager pass and draw keep their own reductions.
+ fn verifyTail(o: anytype, seq: *prompt.Seq, d: *Draft, ids: []const u32, hooks: batch.Hooks, keeps: bool) !void {
+     const n = ids.len;
+@@ -95,7 +101,7 @@ fn verifyTail(o: anytype, seq: *prompt.Seq, d: *Draft, ids: []const u32, hooks:
+             tail.after = .{ .dst = d.saved.ptr + d.layout.nrow_at, .n = n * wide * 2 };
+         }
+         if (ahead) {
+-            tail.head = o.h;
++            tail.draws = kernelsOf(o);
+             tail.scores = d.logits.ptr;
+             tail.vocab = vocab;
+             tail.rows = n;
+@@ -118,6 +124,8 @@ pub fn Ops(comptime Tri: type) type {
+         tri: Tri,
+         h: *Head,
+         main: ?Main = null,
++        /// The window draws' kernels when the server has no head (DFlash2's); null: the head's.
++        w: ?*const mtp.Draws = null,
+ 
+         const Self = @This();
+ 
+@@ -212,12 +220,12 @@ pub fn Ops(comptime Tri: type) type {
+ 
+         /// The draft at `position` and its temperature-1 probability (Python Engine.sample_draft).
+         pub fn pick(o: Self, d: *Draft, position: u64, sm: ?Sampling) !Pick {
+-            return @import("cuda_draft_draw.zig").single(o.h, o.stream(), o.e.gpa, d, position, sm, o.h.draw_batch.on and o.main == null);
++            return @import("cuda_draft_draw.zig").single(o.h, o.stream(), o.e.gpa, d, position, sm, o.h.kernels.draw_batch.on and o.main == null);
+         }
+ 
+         /// One shared verify group completes its reductions before drawing in stream order.
+         pub fn drawsMany(o: Self, scores: u64, ds: []const *Draft, sms: []const ?Sampling, masks: []const []const u32, outs: []const []u32) !void {
+-            return @import("cuda_draw_batch.zig").drawsMany(o.h, o.stream(), o.e.gpa, scores, ds, sms, masks, outs);
++            return @import("cuda_draw_batch.zig").drawsMany(kernelsOf(o), o.stream(), o.e.gpa, scores, ds, sms, masks, outs);
+         }
+ 
+         /// Python decode.draft: absorb the kept rows, then chain up to `count` drafts under mtp.Stop, the first kept.
+@@ -412,7 +420,7 @@ pub fn Ops(comptime Tri: type) type {
+ 
+         /// The window's rows drawn at their keyed positions (fed0 + 1 + r), each within its `masks` row if any.
+         pub fn draws(o: Self, d: *Draft, sm: ?Sampling, masks: []const u32, out: []u32) !void {
+-            return draw.draws(o.h, o.stream(), o.e.gpa, d, sm, masks, out);
++            return draw.draws(kernelsOf(o), o.stream(), o.e.gpa, d, sm, masks, out);
+         }
+ 
+         /// Keep the window's first `keep` rows (Python forward.commit) from its saved rows; a repeat is a no-op.
+@@ -511,7 +519,7 @@ test "graph tail: a rank keeps eager copies and its draw's row best with the swi
+     try std.testing.expectEqualSlices(u64, &.{ 0x6000, 0x8800 }, D.copy_src[0..2]);
+     D.best = f.reduction(3.5, 4, 7);
+     var out: [1]u32 = undefined;
+-    try draw.draws(&h, st, std.testing.allocator, &d, null, &.{}, &out);
++    try draw.draws(&h.kernels, st, std.testing.allocator, &d, null, &.{}, &out);
+     try std.testing.expectEqual(@as(u32, 7), out[0]);
+     try std.testing.expect(!d.best_queued);
+     try std.testing.expectEqual(@as(usize, 1), D.best_calls);
+@@ -546,7 +554,7 @@ pub fn draftMany(o: anytype, ds: []const *Draft, nexts: []const []const u32, row
+     var step_rows: [max_lanes]u64 = undefined;
+     while (n_act > 0 and j < max_chain) : (j += 1) {
+         var ready: ?@import("cuda_draft_draw.zig").Ready = null;
+-        if (h.draw_batch.on and !(if (@hasField(@TypeOf(o), "main")) o.main != null else false)) {
++        if (h.kernels.draw_batch.on and !(if (@hasField(@TypeOf(o), "main")) o.main != null else false)) {
+             ready = try @import("cuda_draft_draw.zig").gather(h, o.stream(), ds, act[0..n_act], sms);
+         } else {
+             for (act[0..n_act], 0..) |i, r| try h.best(o.stream(), ds[i].dlogits.ptr, h.ids.len, h.ids.len, 1, ds[0].best.ptr + r * 16);

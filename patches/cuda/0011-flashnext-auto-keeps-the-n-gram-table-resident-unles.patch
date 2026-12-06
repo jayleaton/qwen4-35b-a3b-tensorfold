@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:05:10 +0700
+Subject: [PATCH 11/33] flashnext: auto keeps the n-gram table resident unless
+ the streams need its RAM
+
+With TF_FLASHNEXT_PLE_IO unset on Linux, admission's kvPressure hook now
+charges the resident table to the room: the pread reader stays while the
+streams asked for and the table fit, else the shards' readers bind the direct
+block cache (TF_FLASHNEXT_PLE_CACHE_MIB) before any request reads a row; the
+KV caches spill only if the streams still do not fit. An explicit
+TF_FLASHNEXT_PLE_IO keeps its reader as before.
+
+On GB10 with the BF16 checkpoint the table's rows are 38.15 GiB; reading them
+direct frees 37.15 GiB, room for three more 460,000-token streams' device
+caches. Two such streams switch the table to direct, keep the caches on the
+device, and give the device run's logits hash at every step.
+---
+ docs/environment.md                           |  2 +-
+ zig/src/families/flashnext/cuda_kv_auto.zig   | 41 ++++++++++++++-----
+ zig/src/families/flashnext/cuda_lanes.zig     |  1 +
+ .../families/flashnext/cuda_lanes_load.zig    |  1 +
+ zig/src/families/flashnext/cuda_ple_auto.zig  | 31 ++++++++++++++
+ zig/src/native/cuda_streams.zig               |  8 ++--
+ 6 files changed, 69 insertions(+), 15 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_ple_auto.zig
+
+diff --git a/docs/environment.md b/docs/environment.md
+index cf9017c80..a970167e2 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -300,7 +300,7 @@ stops the start with the variable, the supplied text and the accepted forms.
+ | `TF_FLASHNEXT_TOP_K` | Whole top-k count 0 through 4294967295; default 20 |
+ | `TF_FLASHNEXT_REPEAT` | Whole decode repeat count; default 1 |
+ | `TF_FLASHNEXT_SEED` | Whole unsigned 64-bit sampling seed; unset keeps sampling off |
+-| `TF_FLASHNEXT_PLE_IO` | Exactly `mmap`, `pread` or `direct` (rows read past the page cache into a bounded block cache); unset picks by platform |
++| `TF_FLASHNEXT_PLE_IO` | Exactly `mmap`, `pread` or `direct` (rows read past the page cache into a bounded block cache); unset picks by platform: on Linux `pread` with the table resident, switched to `direct` at load when admission finds the requested streams need its RAM (Flash Next's auto policy, with `TF_FLASHNEXT_KV_TIER`) |
+ | `TF_FLASHNEXT_PLE_CACHE_MIB` | Whole MiB from 1 to 1048576 for `direct`'s block cache; default 1024 |
+ | `TENSORFOLD_CHECKPOINT_SHA256` | 64 hex digits of the checkpoint digest; unset hashes the checkpoint |
+ | `TENSORFOLD_PREFILL_SHARE` | Finite share greater than 0 and at most 1 (the lane host takes 0.01 to 1); presence selects decode sharing |
+diff --git a/zig/src/families/flashnext/cuda_kv_auto.zig b/zig/src/families/flashnext/cuda_kv_auto.zig
+index 1aef26624..c16f1bfde 100644
+--- a/zig/src/families/flashnext/cuda_kv_auto.zig
++++ b/zig/src/families/flashnext/cuda_kv_auto.zig
+@@ -1,4 +1,4 @@
+-//! TF_FLASHNEXT_KV_TIER=auto, the default: caches on the device unless the streams asked for overflow the room.
++//! The auto policy, the default: the n-gram table and the caches in RAM unless the streams asked for need the room.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const kv_tier = @import("cuda_kv_tier.zig");
+@@ -20,29 +20,48 @@ pub fn spillMode(d: *const cuda.Driver, device: cuda.abi.Device) kv_tier.Mode {
+     return if (integrated != 0) .nvme else .host;
+ }
+ 
+-/// The family's admission hook: a stream's bytes for `wanted` streams in `room`, the tier made when they overflow it.
++/// A stream's bytes once the room is known, and the room the family itself keeps (the resident table or its cache).
++pub const Pressure = struct { bytes: usize, held: u64 };
++
++/// Admission's hook for `wanted` streams in `room`: the table resident if it fits beside them, else direct; then KV.
+ pub fn Hook(comptime Cuda: type) type {
+     return struct {
+-        pub fn pressure(ctx: *anyopaque, room: u64, wanted: u32, bytes: usize) !usize {
++        pub fn pressure(ctx: *anyopaque, room: u64, wanted: u32, bytes: usize) !Pressure {
+             const own: *Cuda = @ptrCast(@alignCast(ctx));
+-            const a = own.auto orelse return bytes;
+-            own.auto = null;
+             const gib = 1 << 30;
+             const need = @as(u128, wanted) * bytes;
+-            if (need <= room) {
+-                std.log.info("flashnext kv tier auto: {d} streams of {d:.2} GiB fit {d:.2} GiB; caches stay on the device", .{ wanted, f(bytes, gib), f(room, gib) });
+-                return bytes;
++            var held: u64 = 0;
++            if (own.ple_auto) {
++                own.ple_auto = false;
++                const ple = @import("cuda_ple_auto.zig");
++                const g = &own.engine.ngram;
++                const table = ple.tableBytes(g);
++                if (need + table <= room) {
++                    std.log.info("flashnext auto: the {d:.2} GiB n-gram table stays resident beside {d} streams", .{ f(table, gib), wanted });
++                    held = table;
++                } else {
++                    try ple.toDirect(g);
++                    held = try ple.cacheBytes();
++                    std.log.info("flashnext auto: {d} streams need the n-gram table's RAM; rows read direct, {d:.2} GiB freed", .{ wanted, f(table -| held, gib) });
++                }
++            }
++            const left = room -| held;
++            const a = own.auto orelse return .{ .bytes = bytes, .held = held };
++            own.auto = null;
++            if (need <= left) {
++                std.log.info("flashnext kv tier auto: {d} streams of {d:.2} GiB fit {d:.2} GiB; caches stay on the device", .{ wanted, f(bytes, gib), f(left, gib) });
++                return .{ .bytes = bytes, .held = held };
+             }
+             var s = a.settings;
+             s.mode = spillMode(own.engine.driver, a.device);
+             own.tier = kv_tier.Shared.init(own.gpa, own.engine.driver, a.device, own.glue.attn, s, a.rows, own.engine.heads) catch |err| {
+                 std.log.warn("flashnext kv tier auto: no spill tier ({s}); admission counts device caches", .{@errorName(err)});
+-                return bytes;
++                return .{ .bytes = bytes, .held = held };
+             };
+             own.parts.on = false; // a tiered stream maps its own rings
+             const tiered = bytes - a.device_bytes + own.tier.?.seqBytes(a.window);
+-            std.log.info("flashnext kv tier auto: {d} streams of {d:.2} GiB overflow {d:.2} GiB; spilling to {t}, {d:.2} GiB a stream", .{ wanted, f(bytes, gib), f(room, gib), s.mode, f(tiered, gib) });
+-            return tiered;
++            std.log.info("flashnext kv tier auto: {d} streams of {d:.2} GiB overflow {d:.2} GiB; spilling to {t}, {d:.2} GiB a stream", .{ wanted, f(bytes, gib), f(left, gib), s.mode, f(tiered, gib) });
++            return .{ .bytes = tiered, .held = held };
+         }
+ 
+         fn f(v: u64, comptime unit: u64) f64 {
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 3a4132180..e134bd403 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -179,6 +179,7 @@ pub fn Namespace(comptime Tri: type) type {
+             tier: ?*@import("cuda_kv_tier.zig").Shared = null,
+             /// TF_FLASHNEXT_KV_TIER=auto: what admission's pressure hook needs to make a spill tier (null: decided).
+             auto: ?@import("cuda_kv_auto.zig").Auto = null,
++            ple_auto: bool = false, // TF_FLASHNEXT_PLE_IO unset: admission may switch the n-gram table to direct reads
+ 
+             pub fn tri(self: *Cuda) Tri {
+                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 0668b33e4..81241d538 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -140,6 +140,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     if (o.vision) |v| stream_bytes += @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
+     // TF_FLASHNEXT_KV_TIER=auto: admission's hook (cuda_kv_auto.zig) makes a spill tier only if the streams overflow
+     const auto_ok = tier_set.auto and o.tp == 1 and !o.slide and captured == null and page_tokens == 0 and try @import("cuda_pages.zig").pageTest() == 0;
++    own.ple_auto = try @import("cuda_ple_auto.zig").eligible(&e.ngram); // resident unless the streams need its RAM
+     if (auto_ok) own.auto = .{ .settings = tier_set, .device = ctx.device, .rows = @max(@max(e.chunk, e.busy_chunk), e.admittedRows()), .window = window, .device_bytes = own_seq_bytes };
+     if (page_tokens > 0) {
+         // the lane's head runs at the engine's chunk: its cache on the stream's pages, its buffers in the run
+diff --git a/zig/src/families/flashnext/cuda_ple_auto.zig b/zig/src/families/flashnext/cuda_ple_auto.zig
+new file mode 100644
+index 000000000..e7e023da0
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_ple_auto.zig
+@@ -0,0 +1,31 @@
++//! TF_FLASHNEXT_PLE_IO unset on Linux: the n-gram table stays resident (pread) unless admission needs its RAM.
++const std = @import("std");
++const Ngram = @import("cuda_ple.zig").Ngram;
++
++/// The resident reader admission may switch: pread chosen by default, not by TF_FLASHNEXT_PLE_IO, rows read by file.
++pub fn eligible(g: *const Ngram) !bool {
++    const asked = try @import("sys").environment.read(?u32, "TF_FLASHNEXT_PLE_IO", null);
++    return asked == null and g.read_mode == .pread and g.format != .mlx and g.cache == null;
++}
++
++/// The table's row bytes over every shard, what the page cache holds when it is resident.
++pub fn tableBytes(g: *const Ngram) u64 {
++    var sum: u64 = 0;
++    for (g.readers[0..g.hash.shards]) |r| sum += switch (r.table) {
++        .nvfp4 => |t| t.codes.len + t.scales.len,
++        .fp8 => |t| t.codes.len,
++        .bf16 => |t| t.bytes.len,
++    };
++    return sum;
++}
++
++/// The block cache direct reads keep (TF_FLASHNEXT_PLE_CACHE_MIB, default 1024).
++pub fn cacheBytes() !u64 {
++    return @as(u64, try @import("sys").environment.read(usize, "TF_FLASHNEXT_PLE_CACHE_MIB", 1024)) << 20;
++}
++
++/// Rows past the page cache from here on (before any request reads one).
++pub fn toDirect(g: *Ngram) !void {
++    try @import("cuda_ple_direct.zig").bind(g);
++    g.read_mode = .direct;
++}
+diff --git a/zig/src/native/cuda_streams.zig b/zig/src/native/cuda_streams.zig
+index 023d8de41..5935668f7 100644
+--- a/zig/src/native/cuda_streams.zig
++++ b/zig/src/native/cuda_streams.zig
+@@ -26,7 +26,7 @@ pub const Budget = struct {
+     host_cache: bool,
+     host_budget: u64, // a host prompt cache's bytes (0: none)
+     share: bool, // TF_KV_SHARE: the prompt cache's kept states are pool pages
+-    served_bytes: ?*usize = null, // a family's kvPressure hook may change a stream's bytes once the room is known
++    served_bytes: ?*usize = null, // a family's kvPressure hook: a stream's bytes and room it keeps, once known
+ };
+ 
+ /// The streams served, the page plan and layout or the KV ledger plan, and TF_KV_SHARE's count when states take slots.
+@@ -63,8 +63,10 @@ pub fn shareSlots(share: bool, snap_bytes: u64, host_cache: bool) !?usize {
+ pub fn count(comptime F: type, a: Allocator, loaded: anytype, o: api.Open, asked: Budget, problem: *[]const u8) !?Count {
+     var b = asked;
+     if (comptime @hasDecl(F, "kvPressure")) if (b.served_bytes) |sb| {
+-        sb.* = try F.kvPressure(loaded.ctx, b.room, o.lanes, sb.*);
+-        b.stream_bytes = sb.*;
++        const p = try F.kvPressure(loaded.ctx, b.room, o.lanes, sb.*);
++        sb.* = p.bytes;
++        b.stream_bytes = p.bytes;
++        b.room -|= p.held; // what the family keeps beside the streams (a resident table)
+     };
+     const free = loaded.free_streams;
+     const grow = budget.growRoom(b.room, !@hasField(F.Options, "lanes"));

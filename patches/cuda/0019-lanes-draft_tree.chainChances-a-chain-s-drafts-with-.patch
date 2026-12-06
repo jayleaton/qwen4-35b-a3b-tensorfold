@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 08:39:42 +0700
+Subject: [PATCH 19/33] lanes: draft_tree.chainChances, a chain's drafts with
+ each one's own chance
+
+chainChances picks the drafts chain picks and writes each one's own log-chance
+from its row, so a drafter can price its windows by the selector's draws.
+---
+ zig/src/core/lanes/draft_tree.zig | 41 +++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/zig/src/core/lanes/draft_tree.zig b/zig/src/core/lanes/draft_tree.zig
+index 35175ee2f..b2bffe725 100644
+--- a/zig/src/core/lanes/draft_tree.zig
++++ b/zig/src/core/lanes/draft_tree.zig
+@@ -154,6 +154,22 @@ pub fn chain(c: Candidates, pending: u32, out: []u32) void {
+     }
+ }
+ 
++/// `chain`, and each draft's own log-chance after the one before, as a grown tree prices its nodes.
++pub fn chainChances(c: Candidates, pending: u32, out: []u32, own: []f64) void {
++    var pred = pending;
++    for (out, own, 0..) |*o, *w, r| {
++        o.* = choice(c, r, pred, 0);
++        var lc: [lp_top]f64 = undefined;
++        chancesAfter(c, r, pred, &lc);
++        w.* = -std.math.inf(f64);
++        for (0..c.topk) |j| if (idAt(c, r, j) == o.*) {
++            w.* = lc[j];
++            break;
++        };
++        pred = o.*;
++    }
++}
++
+ /// The planner's lanes in order: lane i the rank-r candidate at its depth's row after its parent lane's token.
+ pub fn lanesOf(c: Candidates, pending: u32, rows: usize, l: *const shape.Shape, out: []u32) !void {
+     for (l.parents, l.depths, l.ranks, 0..) |par, depth, rank, i| {
+@@ -456,3 +472,28 @@ test "rows apart walk as their words do: a chain, the planner's lanes and a grow
+         try expectGrowTrace(64, b, 6, 2, 6, &capture);
+     }
+ }
++
++test "a chain's chances: the same drafts as chain, each a row's log-chance of the one it drew" {
++    const rank = 1;
++    var words: [2 * lp_words * 4]u8 = @splat(0);
++    const w = std.mem.bytesAsSlice(u32, &words);
++    const unary = [2][4]f32{ .{ 3, 1, 0, -1 }, .{ 2, 2.5, -5, -5 } };
++    for (0..2) |r| for (0..4) |j| {
++        w[r * lp_words + 2 + j] = @intCast(10 * r + j);
++        w[r * lp_words + 2 + lp_top + j] = @bitCast(unary[r][j]);
++    };
++    const zeros: [32]u16 = @splat(0);
++    const c: Candidates = .{ .words = &words, .projected = std.mem.sliceAsBytes(zeros[0..2]), .topk = 4, .rank = rank, .predecessor = &zeros, .successor = &zeros };
++    var plain: [2]u32 = undefined;
++    var drafts: [2]u32 = undefined;
++    var own: [2]f64 = undefined;
++    chain(c, 5, &plain);
++    chainChances(c, 5, &drafts, &own);
++    try std.testing.expectEqualSlices(u32, &plain, &drafts);
++    for (drafts, own, 0..) |d, o, r| {
++        var lc: [lp_top]f64 = undefined;
++        chancesAfter(c, r, if (r == 0) 5 else drafts[r - 1], &lc);
++        try std.testing.expectEqual(lc[d - 10 * r], o);
++        try std.testing.expect(o < 0 and o > -1);
++    }
++}

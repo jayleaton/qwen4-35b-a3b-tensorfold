@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 03:07:21 +0700
+Subject: [PATCH 28/33] lanes: the drafter must beat the own head by 5% to take
+ a stream's round
+
+At one stream chat sat between the two sources and flapped toward the drafter,
+whose pass and absorbs cost more than the timed hold shows; the head now keeps
+a stream unless the drafter clears it by drafter_margin.
+---
+ zig/src/core/lanes/drafted_pair.zig | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/core/lanes/drafted_pair.zig b/zig/src/core/lanes/drafted_pair.zig
+index b204a1296..28d544a67 100644
+--- a/zig/src/core/lanes/drafted_pair.zig
++++ b/zig/src/core/lanes/drafted_pair.zig
+@@ -54,6 +54,7 @@ const prior = 0.6;
+ const prior_weight = 2;
+ const probe_every = 16;
+ const probe_most = 64;
++const drafter_margin = 1.05;
+ 
+ /// The verified window kept `accepted` drafts: evidence for the source that offered them, if one did.
+ pub fn observe(st: *State, accepted: usize) void {
+@@ -110,9 +111,14 @@ pub fn value(c: Costs, s: Seen, src: Source) f64 {
+     return best;
+ }
+ 
++/// The source with more tokens a ms; the drafter must beat the head by drafter_margin (its pass and absorbs cost more).
++fn better(st: *const State, c: Costs) Source {
++    return if (value(c, st.seen[0], .drafter) > drafter_margin * value(c, st.seen[1], .own)) .drafter else .own;
++}
++
+ /// The better source's chain chances (each draft's chance of landing), for a stream that drafted nothing this round.
+ pub fn chances(st: *const State, c: Costs, out: []f64) void {
+-    const src: Source = if (value(c, st.seen[1], .own) > value(c, st.seen[0], .drafter)) .own else .drafter;
++    const src: Source = better(st, c);
+     var reach: f64 = 1;
+     for (out, 0..) |*o, i| {
+         reach *= st.seen[@backingInt(src)].rate(@min(i, depth - 1));
+@@ -132,7 +138,7 @@ pub fn choose(st: *State, c: Costs) Source {
+ fn pick(st: *State, c: Costs) Source {
+     if (st.tried[0] == 0) return .drafter;
+     if (st.tried[1] == 0) return .own;
+-    const best: Source = if (value(c, st.seen[1], .own) > value(c, st.seen[0], .drafter)) .own else .drafter;
++    const best: Source = better(st, c);
+     if (best != st.best) {
+         st.best = best;
+         st.idle = 0;

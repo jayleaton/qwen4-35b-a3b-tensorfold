@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 15:31:32 +0700
-Subject: [PATCH 6/7] flashnext: TF_FLASHNEXT_PLE_IO=direct reads n-gram rows
+Subject: [PATCH 06/33] flashnext: TF_FLASHNEXT_PLE_IO=direct reads n-gram rows
  past the page cache through a block cache
 
 ---

@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 07:48:33 +0700
+Subject: [PATCH 21/33] flashnext: DFlash2 absorb passes replay as CUDA graphs
+
+The absorb pass reads its first position from device memory: new fn_d2_gather,
+fn_d2_norm_rope and fn_d2_ring_put kernels in flashnext_mtp sit beside the
+qwen35_draft ones, which keep their callers unchanged. Passes are keyed by rows,
+with the rings they touch updated in place.
+---
+ zig/kernels/cuda/flashnext_mtp.cu             | 62 +++++++++++++++++++
+ .../core/contract/flashnext_tile_records.zig  |  5 +-
+ zig/src/families/flashnext/cuda_dflash.zig    | 16 ++++-
+ .../families/flashnext/cuda_dflash_frame.zig  | 36 +++++++++--
+ 4 files changed, 112 insertions(+), 7 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_mtp.cu b/zig/kernels/cuda/flashnext_mtp.cu
+index 8d2fced94..5413e8c3e 100644
+--- a/zig/kernels/cuda/flashnext_mtp.cu
++++ b/zig/kernels/cuda/flashnext_mtp.cu
+@@ -3,6 +3,7 @@
+ #include <cuda_bf16.h>
+ #include <math_constants.h>
+ #include <stdint.h>
++#include "common/reduce.cuh"
+ 
+ namespace fn_mtp {
+ 
+@@ -253,3 +254,64 @@ extern "C" __global__ void __launch_bounds__(256) fn_taps(const __nv_bfloat16* _
+         out[d] = __float2bfloat16_rn(a / 4.0f);
+     }
+ }
++
++// DFlash2's absorb at a position read from device memory (POS), so the pass replays as a graph; else tf_q35d's own.
++namespace fn_d2 {
++constexpr int HD = 128;
++__device__ __forceinline__ float bf(__nv_bfloat16 x) { return __bfloat162float(x); }
++__device__ __forceinline__ float rbf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
++}  // namespace fn_d2
++
++// Tap rows (*POS + i) of a stream's ring of R rows, `width` bf16 each, into OUT rows 0..n. Grid (n), 256 threads.
++extern "C" __global__ void fn_d2_gather(const __nv_bfloat16* __restrict__ RING, int R, const long long* __restrict__ POS, int width,
++                                        __nv_bfloat16* __restrict__ OUT) {
++    const long long row = *POS + blockIdx.x;
++    const __nv_bfloat16* src = RING + (size_t)(row % R) * width;
++    __nv_bfloat16* dst = OUT + (size_t)blockIdx.x * width;
++    for (int i = threadIdx.x; i < width; i += blockDim.x) dst[i] = src[i];
++}
++
++// tf_q35d_norm_rope at positions *POS + row: per-head RMSNorm, then rotate-half RoPE. Grid (rows * heads), 32 threads.
++extern "C" __global__ void __launch_bounds__(32) fn_d2_norm_rope(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ W,
++                                                                   __nv_bfloat16* __restrict__ OUT, int heads, int stride,
++                                                                   const long long* __restrict__ POS, float eps, float theta) {
++    using namespace fn_d2;
++    const int head = blockIdx.x % heads;
++    const size_t m = blockIdx.x / heads;
++    const int t = threadIdx.x;
++    const __nv_bfloat16* x = X + m * stride + head * HD;
++    float v[4], acc = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++        v[i] = bf(x[4 * t + i]);
++        acc += v[i] * v[i];
++    }
++    acc = tf_common::warp_sum(acc);
++    const float inv = rsqrtf(acc / (float)HD + eps);
++    float n[4];
++#pragma unroll
++    for (int i = 0; i < 4; i++) n[i] = rbf(rbf(v[i] * inv) * bf(W[4 * t + i]));
++    const float pos = (float)(*POS + (long long)m);
++    __nv_bfloat16* out = OUT + (m * heads + head) * HD;
++#pragma unroll
++    for (int i = 0; i < 4; i++) {
++        const int d = 4 * t + i;
++        const float partner = __shfl_xor_sync(0xffffffffu, n[i], 16);
++        const int j = d < HD / 2 ? d : d - HD / 2;
++        const float angle = pos * powf(theta, -(float)j / (float)(HD / 2));
++        float sn, cs;
++        sincosf(angle, &sn, &cs);
++        out[d] = __float2bfloat16_rn(d < HD / 2 ? n[i] * cs - partner * sn : n[i] * cs + partner * sn);
++    }
++}
++
++// Rows of packed keys and values at positions *POS + i into a layer's rings (slot pos % W). Grid (rows).
++extern "C" __global__ void fn_d2_ring_put(const __nv_bfloat16* __restrict__ K, const __nv_bfloat16* __restrict__ V, __nv_bfloat16* __restrict__ RK,
++                                          __nv_bfloat16* __restrict__ RV, int width, const long long* __restrict__ POS, int W) {
++    const int i = blockIdx.x;
++    const size_t slot = (size_t)((*POS + i) % W);
++    for (int c = threadIdx.x; c < width; c += blockDim.x) {
++        RK[slot * width + c] = K[(size_t)i * width + c];
++        RV[slot * width + c] = V[(size_t)i * width + c];
++    }
++}
+diff --git a/zig/src/core/contract/flashnext_tile_records.zig b/zig/src/core/contract/flashnext_tile_records.zig
+index 8deba0858..1c04c81d2 100644
+--- a/zig/src/core/contract/flashnext_tile_records.zig
++++ b/zig/src/core/contract/flashnext_tile_records.zig
+@@ -50,8 +50,11 @@ pub const cuda_133 = [_]registry.Override{
+     .{ .name = "flashnext_attn fn_attn_fused", .usage = .{ .{ .regs = 118, .static = 640, .bound = 128 }, .{ .regs = 118, .static = 640, .bound = 128 }, .{ .regs = 118, .static = 640, .bound = 128 }, .{ .regs = 122, .static = 640, .bound = 128 }, .{ .regs = 122, .static = 640, .bound = 128 } } },
+ };
+ 
+-/// The changed top-k and DFlash2's taps stay visible to device limits while fresh compiler usage is pending.
++/// The changed top-k and DFlash2's taps and absorb stay visible to device limits while fresh compiler usage is pending.
+ pub const pending = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "flashnext_mtp fn_row_topk", .symbol = "fn_row_topk", .image = "flashnext_mtp", .threads = 1024 }, .usage = registry.none },
+     .{ .launch = .{ .name = "flashnext_mtp fn_taps", .symbol = "fn_taps", .image = "flashnext_mtp", .threads = 256 }, .usage = registry.none },
++    .{ .launch = .{ .name = "flashnext_mtp fn_d2_gather", .symbol = "fn_d2_gather", .image = "flashnext_mtp", .threads = 256 }, .usage = registry.none },
++    .{ .launch = .{ .name = "flashnext_mtp fn_d2_norm_rope", .symbol = "fn_d2_norm_rope", .image = "flashnext_mtp", .threads = 32 }, .usage = registry.none },
++    .{ .launch = .{ .name = "flashnext_mtp fn_d2_ring_put", .symbol = "fn_d2_ring_put", .image = "flashnext_mtp", .threads = 256 }, .usage = registry.none },
+ };
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index 5ceceb3b3..f680393df 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -48,6 +48,7 @@ pub const Bufs = struct {
+     pm: u64 = 0,
+     pl: u64 = 0,
+     po: u64 = 0,
++    pos: u64 = 0, // an absorb pass's first position (i64), read by its kernels
+     part: u64 = 0, // the native lane's slices at its widest call
+ };
+ 
+@@ -66,7 +67,8 @@ pub fn layout(c: Config, part: usize, base: u64, out: ?*Bufs) usize {
+         .{ "vb", B * kv * 2 },                                              .{ "att", B * q * 2 },                   .{ "o", B * c.hidden * 2 },                           .{ "gate", B * c.intermediate * 2 },
+         .{ "up", B * c.intermediate * 2 },                                  .{ "act", B * c.intermediate * 2 },      .{ "logits", B * c.vocab * 2 },                       .{ "words", B * frame.lp_words * 4 },
+         .{ "parts", cuda.sample.Draws.topkPartsBytes(c.vocab, c.topk, B) }, .{ "hp", B * c.rank * 2 },               .{ "ids", B * 4 },                                    .{ "segments", frame.max_streams * @sizeOf(frame.Segment) },
+-        .{ "pm", B * c.heads * c.chunks() * 4 },                            .{ "pl", B * c.heads * c.chunks() * 4 }, .{ "po", B * c.heads * c.chunks() * c.head_dim * 4 }, .{ "part", part },
++        .{ "pm", B * c.heads * c.chunks() * 4 },                            .{ "pl", B * c.heads * c.chunks() * 4 }, .{ "po", B * c.heads * c.chunks() * c.head_dim * 4 }, .{ "pos", 8 },
++        .{ "part", part },
+     };
+     var total: usize = 0;
+     inline for (sizes) |s| {
+@@ -86,6 +88,10 @@ pub const Draft = struct {
+     w: weights.Weights,
+     mod: cuda.Module,
+     fns: frame.Fns,
++    /// flashnext_mtp's device-position absorb kernels, and their graphs.
++    mtp_mod: cuda.Module,
++    absorbs: frame.Absorbs,
++    absorb_graphs: frame.AbsorbGraphs = .{},
+     acts: cuda.act_rows.ActRows,
+     sample_mod: cuda.Module,
+     sample: cuda.sample.Draws,
+@@ -114,7 +120,7 @@ pub const Draft = struct {
+         const d = try gpa.create(Draft);
+         errdefer gpa.destroy(d);
+         const drv = e.driver;
+-        d.* = .{ .gpa = gpa, .io = io, .e = e, .glue = glue, .c = c, .w = undefined, .mod = undefined, .fns = undefined, .acts = undefined, .sample_mod = undefined, .sample = undefined, .scratch = undefined, .staged = undefined, .tap_rows = tap_rows };
++        d.* = .{ .gpa = gpa, .io = io, .e = e, .glue = glue, .c = c, .w = undefined, .mod = undefined, .fns = undefined, .mtp_mod = undefined, .absorbs = undefined, .acts = undefined, .sample_mod = undefined, .sample = undefined, .scratch = undefined, .staged = undefined, .tap_rows = tap_rows };
+         if (costs.len > d.costs.len) return error.BadDraftConfig;
+         @memcpy(d.costs[0..costs.len], costs);
+         d.n_costs = costs.len;
+@@ -122,6 +128,9 @@ pub const Draft = struct {
+         d.mod = try cuda.Module.load(drv, cuda.kernels.qwen35_draft);
+         errdefer d.mod.unload();
+         inline for (@typeInfo(frame.Fns).@"struct".field_names) |name| @field(d.fns, name) = try d.mod.function("tf_q35d_" ++ name);
++        d.mtp_mod = try cuda.Module.load(drv, cuda.kernels.flashnext_mtp);
++        errdefer d.mtp_mod.unload();
++        inline for (@typeInfo(frame.Absorbs).@"struct".field_names) |name| @field(d.absorbs, name) = try d.mtp_mod.function("fn_d2_" ++ name);
+         d.acts = try cuda.act_rows.ActRows.load(drv);
+         errdefer d.acts.unload();
+         d.sample_mod = try cuda.Module.load(drv, cuda.kernels.sample);
+@@ -137,6 +146,7 @@ pub const Draft = struct {
+         d.staged = try cuda.HostBuffer.alloc(drv, frame.stagedBytes(c.rank));
+         errdefer d.staged.free();
+         errdefer d.graphs.clear(gpa);
++        errdefer d.absorb_graphs.clear(gpa);
+         // the first context, and a hold timed on it (the quickest of several: the first ones pay the driver's stalls)
+         const ctx = try d.create();
+         errdefer d.drop(ctx);
+@@ -182,11 +192,13 @@ pub const Draft = struct {
+         for (d.pool.items) |ctx| d.drop(ctx);
+         d.pool.deinit(d.gpa);
+         d.graphs.clear(d.gpa);
++        d.absorb_graphs.clear(d.gpa);
+         d.staged.free();
+         d.scratch.free();
+         d.w.deinit(d.gpa);
+         d.sample_mod.unload();
+         d.acts.unload();
++        d.mtp_mod.unload();
+         d.mod.unload();
+         d.gpa.destroy(d);
+     }
+diff --git a/zig/src/families/flashnext/cuda_dflash_frame.zig b/zig/src/families/flashnext/cuda_dflash_frame.zig
+index 1697c3266..6b1164240 100644
+--- a/zig/src/families/flashnext/cuda_dflash_frame.zig
++++ b/zig/src/families/flashnext/cuda_dflash_frame.zig
+@@ -19,6 +19,13 @@ pub const Segment = extern struct { ring: u64, begin: i64, position: i64 };
+ /// The qwen35_draft kernels (tf_q35d_*) the passes launch.
+ pub const Fns = struct { gather_taps: cuda.Function, dyn_conv_batch: cuda.Function, norm_rope: cuda.Function, norm_rope_batch: cuda.Function, ring_put: cuda.Function, attn_partial: cuda.Function, attn_merge: cuda.Function, mask_rows: cuda.Function };
+ 
++/// The absorb's kernels at a device position (flashnext_mtp's fn_d2_*): a pass replays as a graph.
++pub const Absorbs = struct { gather: cuda.Function, norm_rope: cuda.Function, ring_put: cuda.Function };
++
++/// An absorb pass as a graph by its rows; the rings it reads and writes are values a held graph takes in place.
++pub const AbsorbKey = struct { rows: u32, moving: u64 = 0 };
++pub const AbsorbGraphs = cuda.keyed_graph.Cache(AbsorbKey, 64);
++
+ /// A frame's kernels as a CUDA graph by its streams: every other value they take sits in the scratch (staged by hold).
+ pub const Key = struct { n: u32, moving: u64 = 0 };
+ pub const Graphs = cuda.keyed_graph.Cache(Key, max_streams);
+@@ -117,18 +124,39 @@ pub fn absorb(d: anytype, ctx: *Ctx, ring: u64, start_: u64, n_: usize) !void {
+     close(d.c, ctx);
+ }
+ 
++/// The pass's first position goes up from pageable memory (copied before the call returns), then its kernels run.
+ fn absorbPass(d: anytype, ctx: *Ctx, ring: u64, start: u64, rows: usize) !void {
++    const s = d.stream();
++    const pos: i64 = @intCast(start);
++    try s.d.check(s.d.api.cuMemcpyHtoDAsync_v2(d.b.pos, @ptrCast(&pos), 8, s.handle), "cuMemcpyHtoDAsync");
++    const Pass = struct {
++        d: @TypeOf(d),
++        ctx: *Ctx,
++        ring: u64,
++        rows: usize,
++        pub fn run(p: @This()) !void {
++            return absorbKernels(p.d, p.ctx, p.ring, p.rows);
++        }
++    };
++    const pass: Pass = .{ .d = d, .ctx = ctx, .ring = ring, .rows = rows };
++    if (!d.graphed) return pass.run();
++    var h: cuda.keyed_graph.Hash = .{};
++    h.values(&.{ ring, ctx.ring.ptr });
++    try d.absorb_graphs.run(d.gpa, s, .{ .rows = @intCast(rows), .moving = h.moving.final() }, pass);
++}
++
++fn absorbKernels(d: anytype, ctx: *Ctx, ring: u64, rows: usize) !void {
+     const c = d.c;
+     const b = d.b;
+-    const pos: c_longlong = @intCast(start);
+-    try run(d, d.fns.gather_taps, .{ rows, 1, 1 }, 256, .{ ring, cint(d.tap_rows), pos, cint(c.n_taps * c.hidden), b.taps_in });
++    const a = d.absorbs;
++    try run(d, a.gather, .{ rows, 1, 1 }, 256, .{ ring, cint(d.tap_rows), b.pos, cint(c.n_taps * c.hidden), b.taps_in });
+     try proj(d, d.w.fc, b.taps_in, b.th, rows);
+     try norm(d, b.th, d.w.hidden_norm, b.thn, rows);
+     for (d.w.layers, 0..) |l, i| {
+         try proj(d, l.k, b.thn, b.kabs, rows);
+-        try run(d, d.fns.norm_rope, .{ rows * c.kv_heads, 1, 1 }, 32, .{ b.kabs, l.k_norm, b.kn, cint(c.kv_heads), cint(c.kvWidth()), pos, c.eps, c.theta });
++        try run(d, a.norm_rope, .{ rows * c.kv_heads, 1, 1 }, 32, .{ b.kabs, l.k_norm, b.kn, cint(c.kv_heads), cint(c.kvWidth()), b.pos, c.eps, c.theta });
+         try proj(d, l.v, b.thn, b.vabs, rows);
+-        try run(d, d.fns.ring_put, .{ rows, 1, 1 }, 256, .{ b.kn, b.vabs, d.ringK(ctx, i), d.ringV(ctx, i), cint(c.kvWidth()), pos, cint(c.ringRows()) });
++        try run(d, a.ring_put, .{ rows, 1, 1 }, 256, .{ b.kn, b.vabs, d.ringK(ctx, i), d.ringV(ctx, i), cint(c.kvWidth()), b.pos, cint(c.ringRows()) });
+     }
+ }
+ 
