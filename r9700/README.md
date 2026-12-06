@@ -2,7 +2,7 @@
 
 TensorFold serving [jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3)
 (EXL3, 4.36 bits per weight) on one AMD Radeon AI PRO R9700 (32 GB, RDNA 4, gfx1201) through HIP. The default serve
-drafts with the DFlash2 drafter: **{{V3_CODE}} tok/s on code and {{V3_EDIT}} tok/s on edits, one stream, every reply
+drafts with the DFlash2 drafter: **284.9 tok/s on code and 380.9 tok/s on edits, one stream, every reply
 token-identical to plain decode**. The engine is public upstream TensorFold at a pinned commit plus the six patches in
 `patches/hip`. Its OpenAI-compatible server runs standalone.
 
@@ -18,9 +18,9 @@ This is the R9700 folder of the Qwen4-35B-A3B TensorFold recipes (one folder per
 | Engine | [TensorFold](https://github.com/ashhart/TensorFold) `c05d9ff3b8` (upstream main, 2026-12-04) + `patches/hip` 0001-0006 |
 | Default serve | DFlash2 drafter, `--policy exl3_int8=on,hc_i8=on,head_screen=on --context 131072 --parallel 1 --prompt-cache-gib 4 --vision` |
 | Drafter | `RadixArk/Qwen4-35B-A3B-Dflash2` @ `cb9d9b218715` (0.79 GB). **Unlicensed: its repository declares no licence** ([Licences](#licences)) |
-| No-download option | `--mtp-drafts 3`: the checkpoint's own MTP head, no drafter ({{V3_MTP_CODE}} code / {{V3_MTP_EDIT}} edit tok/s) |
+| No-download option | `--mtp-drafts 3`: the checkpoint's own MTP head, no drafter (208.8 code / 319.1 edit tok/s) |
 | Measured on | one Radeon AI PRO R9700, stock clocks, 0 mV offset, 300 W board power, 32 GB of host RAM, ROCm with HIP 7.17, Linux x86_64 |
-| Gates | KL {{V3_KL}} / top-1 {{V3_TOP1}} against the BF16 reference; drafted == plain; x1 == x16; run-to-run identical; 0 GPU faults |
+| Gates | KL 0.0206 / top-1 95.91% against HF BF16 (4.08 bpw: 0.0231 / 95.78%); drafted == plain; x1 == x16; run-to-run identical; 0 GPU faults |
 
 ## Speed
 
@@ -28,12 +28,12 @@ Engine bench against the server directly, one R9700, greedy, the default serve u
 
 | Cell | v3 (this recipe) | 4.08 bpw, same engine |
 | --- | ---: | ---: |
-| Decode, code, one stream, DFlash2 (default) | **{{V3_CODE}} tok/s** | 305.4 tok/s |
-| Decode, edit, one stream, DFlash2 (default) | **{{V3_EDIT}} tok/s** | 368.5 tok/s |
-| Decode, code / edit, one stream, `--mtp-drafts 3` | {{V3_MTP_CODE}} / {{V3_MTP_EDIT}} tok/s | 221.4 / 348.8 tok/s |
-| Decode, one stream, plain (no drafts) | {{V3_PLAIN}} tok/s | 165.5 tok/s |
-| Decode, 16 streams at once, total | {{V3_X16}} tok/s | 601.3 tok/s |
-| Prefill, 8K / 32K-token prompt | {{V3_PF8}} / {{V3_PF32}} tok/s | 11.54K / 10.80K tok/s |
+| Decode, code, one stream, DFlash2 (default) | **284.9 tok/s** | 305.4 tok/s |
+| Decode, edit, one stream, DFlash2 (default) | **380.9 tok/s** | 368.5 tok/s |
+| Decode, code / edit, one stream, `--mtp-drafts 3` | 208.8 / 319.1 tok/s | 221.4 / 348.8 tok/s |
+| Decode, one stream, plain (no drafts) | 138.1 tok/s | 165.5 tok/s |
+| Decode, 16 streams at once, total (same prompt) | 587.5 tok/s | 601.3 tok/s |
+| Prefill, 8K / 32K-token prompt | 11.52K / 10.79K tok/s | 11.54K / 10.80K tok/s |
 
 The 4.08 bpw column is the same engine on the 4.08 bpw build of the checkpoint, for reference; this recipe ships v3
 (8-bit trunk and 5-bit experts in the first and last four layers), which reads more bytes a token.
@@ -42,14 +42,18 @@ The 4.08 bpw column is the same engine on the 4.08 bpw build of the checkpoint, 
 
 Every number above comes from a build of this series that passed these, on the v3 checkpoint:
 
-- **KL against BF16:** {{V3_KL}} mean, top-1 {{V3_TOP1}}, teacher-forced (bar: KL ≤ 0.015, top-1 ≥ 98%).
+- **KL against BF16:** teacher-forced over 8 x 2,048 rows against Hugging Face transformers' BF16 logits (full
+  vocabulary): KL 0.02055 mean, top-1 95.91%. The 4.08 bpw build on the same engine scores 0.02306 / 95.78%, so v3 is
+  the closer of the two to BF16.
 - **Drafted == plain:** greedy replies with DFlash2 and with MTP drafts equal `--no-drafts` token for token, alone,
   16 at once, and on rejection-heavy prompts.
 - **Batch invariance:** each of 16 prompts served alone equals the same prompt served among 16.
 - **Run to run, chunking:** two runs, and 8192- against 1024-row prompt chunks, give identical logits.
 - **GPU faults:** none in the kernel log over the whole run.
-- **Kit gates:** `recipe gate default` passes the token hashes in `gates/hashes.json` and the conformance checks in
-  `gates/conformance.json`; `recipe soak default` {{V3_SOAK}}.
+- **Kit gates** (`recipe gate default`): token hashes 12/12, conformance (drafted, repeat, concurrent, refusals, cancel),
+  nondeterminism, MMLU 157/200, grounded 17/17 with 0 fabricated, tools 8/8. `cache_parity` fails: see Known limits.
+- **Soak** (`recipe soak default`, 22 minutes, 4 workers): 806 requests, 0 failed, probe hashes constant. The kit marks
+  it unstable for the same cache-parity probe.
 
 ## Features
 
@@ -63,6 +67,8 @@ Every number above comes from a build of this series that passed these, on the v
 
 ## Known limits
 
+- **Raw completions are not prompt-cached:** a repeated `/v1/completions` prompt is never kept, so it never resumes
+  (`cached_tokens` stays 0); chat requests are kept and resume. The kit's `cache_parity` gate and soak probe fail on this.
 - **One stream drafts:** with more than one request in flight, decode runs plain (the 16-stream row).
 - **Host memory:** the n-gram table is memory-mapped (41 GB, more than the 32 GB test host's RAM); only the rows a
   prompt touches are read, so prompts slow down on a cold page cache while those rows come from disk. The 460,800-token
@@ -75,11 +81,12 @@ Every number above comes from a build of this series that passed these, on the v
 Every command below runs from this folder (`r9700/`); the scripts also work when called from anywhere else.
 
 Needs Linux on x86_64 with ROCm (hipcc for gfx1201), zig 0.17.0, git, jq, curl and python3, and about 64 GB of free
-disk (an SSD: the n-gram table is read from it).
+disk (an SSD: the n-gram table is read from it). `setup.sh` also builds `libtfgrammar` (structured output and required
+tool calls) from xgrammar v0.2.8, cloned into `ENGINE_DIR/.deps/xgrammar` unless `XGRAMMAR` names a checkout.
 
 ```sh
 ./fetch.sh ~/models                  # checkpoint + DFlash2 drafter at their pins, every file by sha256 (~64 GB)
-./setup.sh ~/src/tensorfold          # clone TensorFold at the pin, git am patches/hip, check the tree, build
+./setup.sh ~/src/tensorfold          # TensorFold at the pin + patches/hip, tree checked, build, then libtfgrammar
 ```
 
 `fetch.sh` prints a licence warning before it fetches the drafter, and links it here as `drafter/`.

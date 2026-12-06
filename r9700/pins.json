@@ -15,7 +15,12 @@
    "-Dhipcc=/opt/rocm/bin/hipcc",
    "-j12"
   ],
-  "binary": "zig-out/native-hip/bin/tensorfold-native"
+  "binary": "zig-out/native-hip/bin/tensorfold-native",
+  "grammar": {
+   "repo": "https://github.com/mlc-ai/xgrammar",
+   "tag": "v0.2.8",
+   "commit": "97787376faee5ed8466cfad57c99855e4ce2f6aa"
+  }
  },
  "checkpoint": {
   "repo": "jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3",

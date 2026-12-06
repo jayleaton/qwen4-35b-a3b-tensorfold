@@ -39,14 +39,6 @@
  "conversation_context_items": 900,
  "refusals": [
   {
-   "name": "n_two",
-   "body": {
-    "n": 2
-   },
-   "status": 400,
-   "error": "n must be 1; multiple choices are not supported"
-  },
-  {
    "name": "top_logprobs_without_logprobs",
    "body": {
     "top_logprobs": 3

@@ -32,6 +32,16 @@ executables = ["HIPCC"]
 steps = [["zig", "build", "-Dgpu={ARCH}", "-Dhipcc={HIPCC}", "-j{JOBS}"]]
 outputs = ["zig-out/native-hip/bin/tensorfold-native"]
 
+# libtfgrammar for structured output and required tool calls; the HIP server loads it from bin/../lib.
+[[engine.hip.build.addon]]
+name = "xgrammar"
+var = "XGRAMMAR"
+repo = "https://github.com/mlc-ai/xgrammar"
+tag = "v0.2.8"
+commit = "97787376faee5ed8466cfad57c99855e4ce2f6aa"
+steps = [["zig", "build", "grammar", "-Dxgrammar={XGRAMMAR}", "-j{JOBS}"], ["install", "-D", "zig-out/native/lib/libtfgrammar.so", "zig-out/native-hip/lib/libtfgrammar.so"]]
+outputs = ["zig-out/native-hip/lib/libtfgrammar.so"]
+
 [weights]
 rev = "48f2070541a10df2c2b47be7cc8b78c3d24257c1"
 sha256 = "config/weights.sha256"
