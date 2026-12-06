@@ -84,7 +84,7 @@ cd mac
 ./fetch.sh ~/models            # checkpoint at pinned revision, SHA-256 verified (~62 GB); pass --with-drafter for DFlash2
 ./setup.sh ~/src/tensorfold    # clones TensorFold pin, applies patches/metal, builds engine
 
-~/src/tensorfold/zig-out/native-metal/bin/tensorfold-native serve \
+~/src/tensorfold/zig-out/native/bin/tensorfold-native serve \
   ~/models/Qwen4-35B-A3B-EXL3 \
   --name qwen4-35b-a3b --context 32768 --parallel 1 \
   --prompt-cache-gib 4 --vision --mtp-drafts 3
