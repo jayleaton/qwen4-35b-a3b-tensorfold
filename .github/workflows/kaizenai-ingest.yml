@@ -1,0 +1,67 @@
+# Posts kaizenai-bench.json (or .kaizenai/bench.json) to KaizenAI on a published release, a push to main and a merged
+# pull request. Needs the repository secret KAIZENAI_API_KEY (a kza_ runner key); does nothing without a bench file.
+name: KaizenAI ingest
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  ingest:
+    if: github.event_name != 'pull_request' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+
+      - name: Post the bench file
+        env:
+          KAIZENAI_API_KEY: ${{ secrets.KAIZENAI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+          REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.pull_request.base.ref) || github.ref }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          file=""
+          for candidate in kaizenai-bench.json .kaizenai/bench.json; do
+            if [ -f "$candidate" ]; then file="$candidate"; break; fi
+          done
+          if [ -z "$file" ]; then
+            echo "No kaizenai-bench.json or .kaizenai/bench.json: nothing to ingest."
+            exit 0
+          fi
+          if [ "$EVENT" = push ]; then
+            merged=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '[.[] | select(.merged_at != null)] | length')
+            if [ "$merged" != 0 ]; then
+              echo "$SHA is a merged pull request: its pull_request run ingests it."
+              exit 0
+            fi
+          fi
+          if [ -z "${KAIZENAI_API_KEY:-}" ]; then
+            echo "::error::Set the KAIZENAI_API_KEY repository secret to a KaizenAI runner key."
+            exit 1
+          fi
+          trigger=pr_merge
+          if [ "$EVENT" = release ]; then trigger=deploy; fi
+          jq --arg sha "$SHA" --arg ref "$REF" --arg repo "$REPO" --arg trigger "$trigger" --arg pr_url "$PR_URL" \
+            'del(.pre_merge) + {commit_sha: $sha, ref: $ref, repo: $repo, trigger: $trigger}
+             + (if $pr_url == "" then {} else {pr_url: $pr_url} end)' "$file" > "$RUNNER_TEMP/kaizenai-payload.json"
+          curl --fail-with-body -sS -X POST "https://kaizenai.codes/api/core/v1/ingest/runner" \
+            -H "Authorization: Bearer $KAIZENAI_API_KEY" \
+            -H "Content-Type: application/json" \
+            --data-binary @"$RUNNER_TEMP/kaizenai-payload.json" > "$RUNNER_TEMP/kaizenai-response.json"
+          jq -r '.data | "recipe: \(.recipe_url)\ncard: \(.card_image_url)\nruns recorded: \(.runs_recorded)\nhardware: \(.hardware_targets | tostring)"' \
+            "$RUNNER_TEMP/kaizenai-response.json" | tee -a "$GITHUB_STEP_SUMMARY"
