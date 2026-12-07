@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 10:30:21 +0800
-Subject: [PATCH 04/10] qwen4: serve --drafter (DFlash2) on Metal
+Subject: [PATCH 04/17] qwen4: serve --drafter (DFlash2) on Metal
 
 The qwen27 DFlash runtime binds to a foreign target with causal blocks and
 reads Qwen4-35B-A3B's DFlash2 config (a causal config off the Qwen4 shape is

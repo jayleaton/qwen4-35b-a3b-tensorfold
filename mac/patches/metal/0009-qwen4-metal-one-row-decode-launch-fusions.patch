@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 15:53:23 +0800
-Subject: [PATCH 09/10] qwen4 metal: one-row decode launch fusions
+Subject: [PATCH 09/17] qwen4 metal: one-row decode launch fusions
 
 At one row the decode is bound by dependent launches, not bytes. One-row
 launches now hand off to their follower in the last group: a matmul's last

@@ -54,6 +54,29 @@ if [ "$grammar" != none ]; then
   (cd "$engine" && zig build grammar -Dxgrammar="$grammar")
 fi
 
+# JPEG: the engine decodes JPEG only with libjpeg-turbo at exactly the pinned release (its pixels define the image
+# path) and refuses JPEG with any other, Homebrew's included. Build the pin into lib/ beside the server, which the
+# server searches before Homebrew. JPEG=none skips it (JPEG images are then refused; PNG still works).
+jtag=$(jq -er .engine.jpeg.tag "$pins")
+lib=$(dirname "$bin")/../lib/libturbojpeg.0.dylib
+pinned_jpeg() { [ -f "$1" ] && grep -aq "libjpeg-turbo version $jtag (build" "$1"; }
+if [ "${JPEG:-build}" = none ]; then
+  echo "setup.sh: JPEG=none: JPEG images will be refused (PNG still works)"
+elif ! pinned_jpeg "$lib"; then
+  command -v cmake > /dev/null ||
+    die "JPEG images need libjpeg-turbo $jtag built from source, which needs cmake (brew install cmake); JPEG=none skips JPEG"
+  src=$engine/zig-out/deps/libjpeg-turbo
+  [ -d "$src/.git" ] || git clone -q --depth 1 --branch "$jtag" "$(jq -er .engine.jpeg.repo "$pins")" "$src"
+  [ "$(git -C "$src" rev-parse HEAD)" = "$(jq -er .engine.jpeg.commit "$pins")" ] || die "$src is not libjpeg-turbo $jtag"
+  { cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release -DENABLE_STATIC=OFF &&
+    cmake --build "$src/build" --target turbojpeg -j "$(sysctl -n hw.ncpu)"; } > "$src/build.log" 2>&1 ||
+    die "the libjpeg-turbo $jtag build failed: see $src/build.log"
+  mkdir -p "$(dirname "$lib")"
+  cp -L "$src/build/libturbojpeg.0.dylib" "$lib"
+  pinned_jpeg "$lib" || die "$lib is not libjpeg-turbo $jtag"
+  echo "setup.sh: built libjpeg-turbo $jtag into $lib"
+fi
+
 caps=$("$bin" capabilities --json)
 jq -e '.families.qwen4 // [] | index("exl3")' <<< "$caps" > /dev/null || die "$bin lists no qwen4 EXL3 support"
 echo "setup.sh: built $bin ($("$bin" --version 2>&1 | head -1))"

@@ -4,11 +4,12 @@
 # fetch.sh, setup.sh and tools/kl.py run the same steps, and pins.json repeats the pins with every file's sha256.
 # Paths (patches/, tools/, fetch.sh, setup.sh) are relative to this file's folder, mac/.
 #   [model]     the checkpoint to serve: Hugging Face repository and the exact revision.
-#   [drafter]   an optional speculative-decoding drafter. Not fetched or used unless you ask for it; unlicensed.
+#   [drafter]   the speculative-decoding drafter the default serve uses. Unlicensed; fetched only when asked.
 #   [engine]    where the engine source comes from: the upstream repository, the base commit and its tree, the patch
 #               series applied in order with `git am`, and the tree that must result (a check that nothing drifted).
 #   [build]     what to install, the command that builds the server, and where the binary lands.
-#   [serve]     the command that serves the model; {binary}, {model} and {drafter} are the paths from the steps above.
+#   [serve]     the commands that serve the model (32K default, 400K experimental); {binary}, {model}, {drafter} and
+#               {spill_dir} are paths from the steps above.
 #   [verify]    checks that a build is the build these numbers came from.
 #   [hardware]  what the numbers were measured on, and what a machine needs.
 
@@ -26,7 +27,7 @@ licence = "Apache-2.0"
 fetch = "./fetch.sh MODELS_DIR"   # every file by size and sha256 (pins.json)
 
 [drafter]
-optional = true
+used_by_default_serve = true
 repo = "RadixArk/Qwen4-35B-A3B-Dflash2"
 revision = "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
 download_gb = 0.79
@@ -38,7 +39,7 @@ serve_flag = "--drafter {drafter}"
 repo = "https://github.com/ashhart/TensorFold.git"
 base = "df7412d48269ce802e0e5a02d4b86c54d790d4c0"           # upstream main, 2026-12-04
 base_tree = "2de6040c3f44ee0bfbc51fc497ce539120f8bfb9"
-patched_tree = "a02c43c1d46cbc94bb15487e27133e6624cc7cfc"   # git rev-parse HEAD^{tree} after the series
+patched_tree = "4e770849aec877d78c8e624f2128102e674dd3dc"   # git rev-parse HEAD^{tree} after the series (RC4)
 patches = [
   "patches/metal/0001-qwen4-metal-serve-the-routed-qwen4_moe-EXL3-checkpoi.patch",
   "patches/metal/0002-qwen4-metal-images-vision-with-M-RoPE-positions.patch",
@@ -50,17 +51,24 @@ patches = [
   "patches/metal/0008-qwen4-metal-decode-and-verify-window-fusions.patch",
   "patches/metal/0009-qwen4-metal-one-row-decode-launch-fusions.patch",
   "patches/metal/0010-qwen4-metal-prompt-routed-units-of-128-rows-and-lean.patch",
+  "patches/metal/0011-qwen4-metal-multi-row-decode-and-verify-kernels-MTP-.patch",
+  "patches/metal/0012-qwen4-metal-prompt-GDN-in-one-launch-a-layer-prompt-.patch",
+  "patches/metal/0013-qwen4-metal-long-contexts-cost-what-a-stream-uses-pr.patch",
+  "patches/metal/0014-qwen4-metal-prompt-passes-on-the-tensor-units.patch",
+  "patches/metal/0015-qwen4-DFlash2-single-command-buffer-decode-auto-path.patch",
+  "patches/metal/0016-qwen4-speculative-trees-confidence-gated-MTP-depth-b.patch",
+  "patches/metal/0017-qwen4-the-default-prompt-cache-fits-a-whole-long-con.patch",
 ]
 steps = [
   "git clone --filter=blob:none --no-checkout https://github.com/ashhart/TensorFold.git ENGINE_DIR",
   "git -C ENGINE_DIR checkout --detach df7412d48269ce802e0e5a02d4b86c54d790d4c0",
   "git -C ENGINE_DIR am --committer-date-is-author-date patches/metal/*.patch",
-  "test \"$(git -C ENGINE_DIR rev-parse 'HEAD^{tree}')\" = a02c43c1d46cbc94bb15487e27133e6624cc7cfc",
+  "test \"$(git -C ENGINE_DIR rev-parse 'HEAD^{tree}')\" = 4e770849aec877d78c8e624f2128102e674dd3dc",
 ]
 setup = "./setup.sh ENGINE_DIR"   # all of [engine] and [build]
 
 [build]
-needs = ["macOS on Apple Silicon", "Xcode (the Metal compiler)", "zig 0.17.0", "git"]
+needs = ["macOS on Apple Silicon", "Xcode (the Metal compiler)", "zig 0.17.0", "cmake", "git"]
 command = "zig build native -Dcpu=apple_m1 -Dversion=1.0.0"   # run in ENGINE_DIR; apple_m1 runs on M1 through M5
 binary = "ENGINE_DIR/zig-out/native/bin/tensorfold-native"
 # Optional: tool_choice required/named and response_format json_schema need the grammar library.
@@ -68,31 +76,60 @@ grammar = [
   "git clone --branch v0.2.8 --recurse-submodules https://github.com/mlc-ai/xgrammar XGRAMMAR_DIR",  # commit 97787376faee
   "zig build grammar -Dxgrammar=XGRAMMAR_DIR",
 ]
-# Optional: JPEG images need libjpeg-turbo 3.1.4.1's TurboJPEG library (TENSORFOLD_LIBTURBOJPEG names its file).
+# JPEG images: the engine accepts only libjpeg-turbo 3.1.4.1 (exact) and refuses JPEG with any other release, including
+# Homebrew's. setup.sh builds the pinned tag into ENGINE_DIR/zig-out/native/lib/, which the server searches before
+# Homebrew (JPEG=none skips it; JPEG is then refused).
+jpeg = [
+  "git clone --depth 1 --branch 3.1.4.1 https://github.com/libjpeg-turbo/libjpeg-turbo JPEG_SRC",  # commit 9217719d3a58
+  "cmake -S JPEG_SRC -B JPEG_SRC/build -DCMAKE_BUILD_TYPE=Release -DENABLE_STATIC=OFF",
+  "cmake --build JPEG_SRC/build --target turbojpeg",
+  "cp -L JPEG_SRC/build/libturbojpeg.0.dylib ENGINE_DIR/zig-out/native/lib/libturbojpeg.0.dylib",
+]
 
 [serve]
 # An OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/responses) that runs standalone.
-# The default drafts with the checkpoint's own MTP head (Apache-2.0, part of the checkpoint, no extra download).
-# --mtp-drafts is a native-server flag that `serve --help` does not list: a count from 0 to 64, 0 = plain decode.
+# The default is auto: the DFlash2 drafter (unlicensed, see [drafter]) plus the checkpoint's own MTP head, with a
+# per-round choice between them. --mtp-drafts and --spill-gib are native-server flags that `serve --help` does not
+# list; --mtp-drafts takes a count from 0 to 64, 0 = plain decode.
 command = """{binary} serve {model} --name qwen4-35b-a3b --host 127.0.0.1 --port 8080 \
---context 32768 --parallel 1 --prompt-cache-gib 4 --vision --mtp-drafts 3 --no-update-check"""
-plain = "drop --mtp-drafts 3 (or pass --mtp-drafts 0)"
-optional_drafter = "--drafter {drafter}"   # optional and unlicensed, see [drafter]
+--context 32768 --parallel 1 --prompt-cache-gib 4 --vision --drafter {drafter} --mtp-drafts 4 --no-update-check"""
+without_drafter = "replace --drafter {drafter} --mtp-drafts 4 with --mtp-drafts 3 (the checkpoint's own MTP head, Apache-2.0)"
+plain = "drop the drafting flags (or pass --mtp-drafts 0)"
+
+[serve.long_context]
+# Experimental: gated (needles at 128K and 400K, NVMe round trip), not yet soaked under OpenCode.
+# --checkpoint-slots is not needed at 400K: one state is 9.3 GB, so the byte budget already spills it.
+# Re-checked on RC4 with exactly this command: restored turn's first token 4.84 s, replies == uncached, peak 56.54 GB.
+# No --prompt-cache-gib: the default at 409600 is 11.4 GiB (one whole-context state and a quarter), the least that lets
+# a 400K conversation be written to disk and read back. {spill_dir} on internal NVMe; 9.3 GB per 400K conversation.
+command = """{binary} serve {model} --name qwen4-35b-a3b --host 127.0.0.1 --port 8080 \
+--context 409600 --parallel 1 --vision --prompt-cache-disk {spill_dir} --spill-gib 32 \
+--drafter {drafter} --mtp-drafts 4 --no-update-check"""
+memory_peak_gib = 52.61           # 407,694-token text prompt, default cache + disk tier, drafter + MTP 4 + vision
+memory_booked_gib = 54.25         # peak + 1.5 GiB, rounded up to 0.25 GiB
+memory_booked_gib_no_ram_cache = 37.25   # --prompt-cache-gib 0 and no disk tier (2560x1440 image + 406,193 tokens)
+spill_gb = 32
+first_token_400k_s = 139.3
+decode_400k_tok_s = 84.5
 
 [verify]
 kl_reference = "python3 -I tools/kl.py --make-ref HF_BF16_DIR REF.safetensors"   # Qwen/Qwen4-35B-A3B, see README
 kl_serve = "TF_QWEN4_LOGITS=/tmp/kl-dump.bin {binary} serve {model} --name qwen4-35b-a3b --port 8899 --context 16384 --parallel 4 --prompt-cache-gib 0 --no-update-check"
 kl_score = "python3 -I tools/kl.py http://127.0.0.1:8899 qwen4-35b-a3b REF.safetensors /tmp/kl-dump.bin"
-kl_expected = "KL 0.05332, top-1 90.55% on the public wikitext-2 8 x 2048 reference that kl_reference builds"
-kl_internal = "KL 0.02130, top-1 95.78% on an internal 8 x 2048 chat/math reference (not reproducible publicly); exllamav3's own EXL3 build: 0.02195 / 95.85%"
-drafted_equals_plain = "18/18 sequences token-identical with --mtp-drafts 3 and without (and with DFlash2)"
-cached_equals_uncached = "a 4-turn chat with --prompt-cache-gib 4 equals the same chat with 0"
+kl_expected = "KL 0.02275, top-1 95.68% on an internal 8 x 2048 chat/math reference (not reproducible publicly); RC3 0.02130 / 95.78%; exllamav3's own EXL3 build: 0.02195 / 95.85%"
+kl_public = "the public wikitext-2 8 x 2048 reference that kl_reference builds: not yet re-measured on RC4 (RC3: KL 0.05332, top-1 90.55%)"
+drafted_equals_plain = "18/18 sequences token-identical with and without drafts, for --mtp-drafts 3, DFlash2, and auto (--drafter + --mtp-drafts 4)"
+cached_equals_uncached = "a multi-turn chat with --prompt-cache-gib 4 equals the same chat with 0"
+long_context = "a number needle at 50% depth answered at 128K and 400K; identical 32K and 400K resends resume from the cache"
+disk_round_trip = "a conversation evicted to --prompt-cache-disk and read back resumes with replies == uncached (16K: first token 0.23 s, 3.53 s with no cache; 400K profile: 4.84 s)"
+smoke = "python3 -I tools/smoke.py http://127.0.0.1:8080 qwen4-35b-a3b: a text, a PNG and a JPEG request all pass"
+soak = "66.6 min of OpenCode on the 32K profile with auto: 705/705 HTTP 200, 0 leaked tags, 0 restarts, peak 29.83 GiB"
 
 [hardware]
 measured_on = "Apple M5 Ultra, 96 GiB unified memory"
-memory_peak_gib = 29.48
-memory_booked_gib = 31.00         # peak + 1.5 GiB, rounded up to 0.25 GiB
-prefill_tok_s = "2,909 / 2,733 / 2,649 at 2K / 8K / 32K"
-decode_x1_tok_s = "plain 109.3; MTP code 185.9; MTP rewrite 600.7 (server-reported)"
-disk_gb = 64                      # checkpoint and drafter; the engine checkout and build need a few GB more
+memory_peak_gib = 29.83           # 32K profile, OpenCode soak with the drafter, MTP 4 and vision
+memory_booked_gib = 31.00         # peak + 1.5 GiB, rounded up to 0.25 GiB; the 400K profile books 54.25 ([serve.long_context])
+prefill_tok_s = "4,518 / 4,327 at 8K / 32K"
+decode_x1_tok_s = "plain code 119.5; MTP-3 code 216.4; auto code 304.5, auto chat 173.8 (multi-prompt medians); plain code x4 291.1"
+disk_gb = 64                      # checkpoint and drafter; the engine checkout and build need a few GB more; 400K adds spill_gb
 note = "only the M5 Ultra has been measured; numbers from one chip do not predict another or a smaller memory size"

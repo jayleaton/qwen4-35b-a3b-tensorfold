@@ -5,7 +5,7 @@
   "rev": "df7412d48269ce802e0e5a02d4b86c54d790d4c0",
   "tree": "2de6040c3f44ee0bfbc51fc497ce539120f8bfb9",
   "series": "patches/metal",
-  "patched_tree": "a02c43c1d46cbc94bb15487e27133e6624cc7cfc",
+  "patched_tree": "4e770849aec877d78c8e624f2128102e674dd3dc",
   "zig": "0.17.0",
   "build": [
    "zig",
@@ -19,6 +19,11 @@
    "repo": "https://github.com/mlc-ai/xgrammar",
    "tag": "v0.2.8",
    "commit": "97787376faee5ed8466cfad57c99855e4ce2f6aa"
+  },
+  "jpeg": {
+   "repo": "https://github.com/libjpeg-turbo/libjpeg-turbo",
+   "tag": "3.1.4.1",
+   "commit": "9217719d3a58633923b096af4c1d50d304768a64"
   }
  },
  "checkpoint": {
