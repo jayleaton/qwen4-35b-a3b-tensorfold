@@ -1,0 +1,87 @@
+From 3b91e3d983ccd66d1c020509946769c6ff337c49 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 06:00:00 +0700
+Subject: [PATCH 08/11] qwen4 hip: R9700 RC3h tiered KV prefill off the fused
+ QSA path; name the resource that limits --parallel
+
+Squashed from the R9700 integration history (first-parent, oldest first):
+
+- flashnext hip: keep tiered KV prefill off the fused EXL3 QSA path
+- flashnext hip: name the resource that limits --parallel in the refusal
+---
+ .../flashnext/hip/exl3_fused_path.zig         |  2 +-
+ zig/src/families/flashnext/hip/native.zig     | 22 +++++++++++++------
+ 2 files changed, 16 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/flashnext/hip/exl3_fused_path.zig b/zig/src/families/flashnext/hip/exl3_fused_path.zig
+index f9bc2e197..88b025ba6 100644
+--- a/zig/src/families/flashnext/hip/exl3_fused_path.zig
++++ b/zig/src/families/flashnext/hip/exl3_fused_path.zig
+@@ -439,7 +439,7 @@ pub fn runLayer(
+             }
+         },
+         .sparse => |s| {
+-            if (canFuseSparse(s, d, rows)) {
++            if (m.kv_tier == .device and canFuseSparse(s, d, rows)) {
+                 const suhs = [_]u64{ s.q.exl3.?.suh, s.k.exl3.?.suh, s.v.exl3.?.suh, s.index.exl3.?.suh };
+                 const ahc = try hcPreFused(o, m, layer.ahc, h, part_sq, rows, inject, &suhs, false);
+                 _ = try mixers.sparseFused(
+diff --git a/zig/src/families/flashnext/hip/native.zig b/zig/src/families/flashnext/hip/native.zig
+index 2347d1da9..5aab86ae4 100644
+--- a/zig/src/families/flashnext/hip/native.zig
++++ b/zig/src/families/flashnext/hip/native.zig
+@@ -299,7 +299,7 @@ fn engineOf(
+ }
+ 
+ /// One rank's engine at the window every rank took, and the streams every rank's memory holds.
+-const Prepared = struct { e: *Engine, window: usize, fit: usize, per: usize, room: u64, shared: bool = false };
++const Prepared = struct { e: *Engine, window: usize, fit: usize, per: usize, room: u64, shared: bool = false, why: []const u8 = "" };
+ 
+ /// Every rank, in steps over the link: rank 0's window, this rank's admission and engine, then the streams that fit.
+ fn prepare(
+@@ -340,13 +340,22 @@ fn prepare(
+     const room = pool.room(hip.usage(false).device);
+     const per = e.streamBytes(capacity(mine.window));
+     var local_fit: u64 = room / per;
++    var why: []const u8 = std.fmt.allocPrint(a, "{d:.2} GiB of VRAM a stream, {d:.2} GiB left", .{ gibs(per), gibs(room) }) catch "";
+     if (dev.policy.kv != .device) {
+         const cap = capacity(mine.window);
+         const host_per = plan.tieredHostBytes(&e.cfg, mine.world, e.act.size(), cap, dev.policy.kv == .host, dev.policy.kv_host_mib) catch std.math.maxInt(u64);
+-        if (host_per > 0) local_fit = @min(local_fit, hostAvailableBytes(gpa, io) / host_per);
++        const host_avail = hostAvailableBytes(gpa, io);
++        if (host_per > 0 and host_avail / host_per < local_fit) {
++            local_fit = host_avail / host_per;
++            why = std.fmt.allocPrint(a, "{d:.2} GiB of host RAM a stream, {d:.2} GiB available", .{ gibs(host_per), gibs(host_avail) }) catch "";
++        }
+         if (dev.policy.kv == .nvme) {
+             const disk_per = plan.tieredDiskBytes(&e.cfg, mine.world, e.act.size(), cap) catch std.math.maxInt(u64);
+-            if (disk_per > 0) local_fit = @min(local_fit, diskAvailableBytes(dev.policy.kv_dir.slice() orelse "/tmp") / disk_per);
++            const disk_avail = diskAvailableBytes(dev.policy.kv_dir.slice() orelse "/tmp");
++            if (disk_per > 0 and disk_avail / disk_per < local_fit) {
++                local_fit = disk_avail / disk_per;
++                why = std.fmt.allocPrint(a, "{d:.2} GiB of kv_dir disk a stream, {d:.2} GiB free", .{ gibs(disk_per), gibs(disk_avail) }) catch "";
++            }
+         }
+     }
+     // the least over the ranks: a follower takes a stream's caches when rank 0 begins it
+@@ -360,7 +369,7 @@ fn prepare(
+         .{ mine.window, gibs(per), gibs(room) },
+     );
+     const shared = hip.admission.sharesHost(gpa, io, e.ctx);
+-    return .{ .e = e, .window = mine.window, .fit = fit, .per = per, .room = room, .shared = shared };
++    return .{ .e = e, .window = mine.window, .fit = fit, .per = per, .room = room, .shared = shared, .why = why };
+ }
+ 
+ const Owned = struct {
+@@ -460,9 +469,8 @@ pub fn open(
+     if (p.fit < o.streams and o.fixed) return steps.refuseAll(
+         a,
+         problem,
+-        "--parallel {d} needs {d:.2} GiB at a {d}-token window and {d:.2} GiB is left: " ++
+-            "serve --parallel {d}, or lower --context",
+-        .{ o.streams, gibs(p.per * o.streams), p.window, gibs(p.room), p.fit },
++        "--parallel {d} does not fit at a {d}-token window ({s}): serve --parallel {d}, or lower --context",
++        .{ o.streams, p.window, p.why, p.fit },
+     );
+     const streams = @min(p.fit, @max(o.streams, 1));
+     // the drafter's taps come before the first slot (lanesOf times the windows on one): each slot's ring with it

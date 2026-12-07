@@ -1,0 +1,1163 @@
+From f8087db5ee66d18d880e1232a09b2ff6e3524dab Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 06:00:00 +0700
+Subject: [PATCH 12/12] qwen4 hip: R9700 RC3h distinct-prompt concurrency
+ (batched multi-stream QSA decode and PLE conv, x4/x8/x16)
+
+Squashed from the R9700 integration history (first-parent, oldest first):
+
+- hip/flashnext+exl3: 0-ULP multi-stream distinct-prompt concurrency (x4/x8/x16)
+---
+ zig/kernels/hip/exl3/dense_m16.hpp           | 136 +++++++++---
+ zig/kernels/hip/flashnext/flashnext.hip      |   1 +
+ zig/kernels/hip/flashnext/sparse_batch.hpp   | 216 +++++++++++++++++++
+ zig/kernels/hip/flashnext/streams.hpp        |  52 +++++
+ zig/src/core/contract/hip_records_exl3.zig   |   6 +-
+ zig/src/core/contract/hip_records_sparse.zig |  29 +++
+ zig/src/families/flashnext/hip/forward.zig   |  99 +++++++--
+ zig/src/families/flashnext/hip/mixers.zig    |   7 +-
+ zig/src/families/flashnext/hip/ple_layer.zig |  38 ++++
+ zig/src/families/flashnext/hip/qsa_batch.zig | 148 +++++++++++++
+ zig/src/hip/launches/flashnext.zig           |  13 ++
+ zig/src/hip/launches/flashnext_decode.zig    | 144 +++++++++++++
+ zig/src/hip/ops/exl3_decode.zig              |   3 +-
+ 13 files changed, 836 insertions(+), 56 deletions(-)
+ create mode 100644 zig/kernels/hip/flashnext/sparse_batch.hpp
+ create mode 100644 zig/src/families/flashnext/hip/qsa_batch.zig
+
+diff --git a/zig/kernels/hip/exl3/dense_m16.hpp b/zig/kernels/hip/exl3/dense_m16.hpp
+index d25cd80a7..814120c86 100644
+--- a/zig/kernels/hip/exl3/dense_m16.hpp
++++ b/zig/kernels/hip/exl3/dense_m16.hpp
+@@ -64,49 +64,117 @@ __device__ __forceinline__ void dense_512_m16_tile(M16Smem<FUSE_ROT, WN * WK, WK
+             acc1[t][r] = 0.f;
+         }
+ 
+-    RawTile<K2> pf[NT];
+-    if (per_wave > 0) {
++    if constexpr (FUSE_ROT && NT == 2 && RT > 4) {
++        if (per_wave > 0) {
++            int roff[RT];
+ #pragma unroll
+-        for (int t = 0; t < NT; ++t) pf[t].fetch(strip + t * TW, lane);
+-    }
+-    const int lr = lane >> 3;
+-    const int l8 = lane & 7;
+-    for (int j = 0; j < per_wave; ++j) {
+-        if constexpr (!FUSE_ROT) {
++            for (int r = 0; r < RT; ++r) roff[r] = __builtin_amdgcn_readfirstlane(((r < M) ? r : 0) * k_u32);
++            const int xbase = kt_base * 8 + t4;
++            const int last = per_wave - 1;
++            RawTile<K2> ring[2][2];
++            const uint32_t* s1 = (per_wave > 1) ? (strip + stride_k) : strip;
++            ring[0][0].fetch(strip, lane);
++            ring[0][1].fetch(strip + TW, lane);
++            ring[1][0].fetch(s1, lane);
++            ring[1][1].fetch(s1 + TW, lane);
++
++            auto step_refill = [&](int slot, int j, int next_j) {
++                const uint32_t* np = strip + (long long)next_j * stride_k;
++                uint32_t p0[4], p1[4];
++                ring[slot][0].decode(lane, p0);
++                ring[slot][0].fetch(np, lane);
++                ring[slot][1].decode(lane, p1);
++                ring[slot][1].fetch(np + TW, lane);
++                const int xoff = xbase + j * 8;
+ #pragma unroll
+-            for (int r0 = 0; r0 < RT; r0 += 4) {
+-                const int rr = r0 + lr;
+-                wave_x[rr * 8 + l8] = (rr < M) ? gl(xh32)[(long long)rr * k_u32 + (kt_base + j) * 8 + l8] : 0u;
++                for (int r = 0; r < RT; ++r) {
++                    const int at = roff[r] + xoff;
++                    const uint32_t xlo = xh32[at];
++                    const uint32_t xhi = xh32[at + 4];
++                    acc0[0][r] = dot2(p0[0], xlo, acc0[0][r]);
++                    acc0[0][r] = dot2(p0[1], xhi, acc0[0][r]);
++                    acc1[0][r] = dot2(p0[2], xlo, acc1[0][r]);
++                    acc1[0][r] = dot2(p0[3], xhi, acc1[0][r]);
++                    acc0[1][r] = dot2(p1[0], xlo, acc0[1][r]);
++                    acc0[1][r] = dot2(p1[1], xhi, acc0[1][r]);
++                    acc1[1][r] = dot2(p1[2], xlo, acc1[1][r]);
++                    acc1[1][r] = dot2(p1[3], xhi, acc1[1][r]);
++                }
++            };
++
++            int j0 = 0;
++            for (; j0 + 1 < per_wave; j0 += 2) {
++                __builtin_amdgcn_wave_barrier();
++                step_refill(0, j0, (j0 + 2 < per_wave) ? (j0 + 2) : last);
++                __builtin_amdgcn_wave_barrier();
++                step_refill(1, j0 + 1, (j0 + 3 < per_wave) ? (j0 + 3) : last);
+             }
+-            __builtin_amdgcn_wave_barrier();
++            if (j0 < per_wave) {
++                uint32_t p0[4], p1[4];
++                ring[0][0].decode(lane, p0);
++                ring[0][1].decode(lane, p1);
++                const int xoff = xbase + j0 * 8;
++#pragma unroll
++                for (int r = 0; r < RT; ++r) {
++                    const int at = roff[r] + xoff;
++                    const uint32_t xlo = xh32[at];
++                    const uint32_t xhi = xh32[at + 4];
++                    acc0[0][r] = dot2(p0[0], xlo, acc0[0][r]);
++                    acc0[0][r] = dot2(p0[1], xhi, acc0[0][r]);
++                    acc1[0][r] = dot2(p0[2], xlo, acc1[0][r]);
++                    acc1[0][r] = dot2(p0[3], xhi, acc1[0][r]);
++                    acc0[1][r] = dot2(p1[0], xlo, acc0[1][r]);
++                    acc0[1][r] = dot2(p1[1], xhi, acc0[1][r]);
++                    acc1[1][r] = dot2(p1[2], xlo, acc1[1][r]);
++                    acc1[1][r] = dot2(p1[3], xhi, acc1[1][r]);
++                }
++            }
++        }
++    } else {
++        RawTile<K2> pf[NT];
++        if (per_wave > 0) {
++#pragma unroll
++            for (int t = 0; t < NT; ++t) pf[t].fetch(strip + t * TW, lane);
+         }
+-        RawTile<K2> cur[NT];
++        const int lr = lane >> 3;
++        const int l8 = lane & 7;
++        for (int j = 0; j < per_wave; ++j) {
++            if constexpr (!FUSE_ROT) {
+ #pragma unroll
+-        for (int t = 0; t < NT; ++t) cur[t] = pf[t];
+-        if (j + 1 < per_wave) {
+-            const uint32_t* np = strip + (long long)(j + 1) * stride_k;
++                for (int r0 = 0; r0 < RT; r0 += 4) {
++                    const int rr = r0 + lr;
++                    wave_x[rr * 8 + l8] = (rr < M) ? gl(xh32)[(long long)rr * k_u32 + (kt_base + j) * 8 + l8] : 0u;
++                }
++                __builtin_amdgcn_wave_barrier();
++            }
++            RawTile<K2> cur[NT];
++#pragma unroll
++            for (int t = 0; t < NT; ++t) cur[t] = pf[t];
++            if (j + 1 < per_wave) {
++                const uint32_t* np = strip + (long long)(j + 1) * stride_k;
+ #pragma unroll
+-            for (int t = 0; t < NT; ++t) pf[t].fetch(np + t * TW, lane);
+-        }
++                for (int t = 0; t < NT; ++t) pf[t].fetch(np + t * TW, lane);
++            }
+ #pragma unroll
+-        for (int t = 0; t < NT; ++t) {
+-            uint32_t p[4];
+-            cur[t].decode(lane, p);
++            for (int t = 0; t < NT; ++t) {
++                uint32_t p[4];
++                cur[t].decode(lane, p);
+ #pragma unroll
+-            for (int r = 0; r < RT; ++r) {
+-                uint32_t xlo, xhi;
+-                if constexpr (FUSE_ROT) {
+-                    const int xoff = (r < M) ? (r * k_u32 + (kt_base + j) * 8 + t4) : 0;
+-                    xlo = (r < M) ? xh32[xoff] : 0u;
+-                    xhi = (r < M) ? xh32[xoff + 4] : 0u;
+-                } else {
+-                    xlo = wave_x[r * 8 + t4];
+-                    xhi = wave_x[r * 8 + t4 + 4];
++                for (int r = 0; r < RT; ++r) {
++                    uint32_t xlo, xhi;
++                    if constexpr (FUSE_ROT) {
++                        const int xoff = (r < M) ? (r * k_u32 + (kt_base + j) * 8 + t4) : 0;
++                        xlo = (r < M) ? xh32[xoff] : 0u;
++                        xhi = (r < M) ? xh32[xoff + 4] : 0u;
++                    } else {
++                        xlo = wave_x[r * 8 + t4];
++                        xhi = wave_x[r * 8 + t4 + 4];
++                    }
++                    acc0[t][r] = dot2(p[0], xlo, acc0[t][r]);
++                    acc0[t][r] = dot2(p[1], xhi, acc0[t][r]);
++                    acc1[t][r] = dot2(p[2], xlo, acc1[t][r]);
++                    acc1[t][r] = dot2(p[3], xhi, acc1[t][r]);
+                 }
+-                acc0[t][r] = dot2(p[0], xlo, acc0[t][r]);
+-                acc0[t][r] = dot2(p[1], xhi, acc0[t][r]);
+-                acc1[t][r] = dot2(p[2], xlo, acc1[t][r]);
+-                acc1[t][r] = dot2(p[3], xhi, acc1[t][r]);
+             }
+         }
+     }
+diff --git a/zig/kernels/hip/flashnext/flashnext.hip b/zig/kernels/hip/flashnext/flashnext.hip
+index 7190c2d86..503a47bd2 100644
+--- a/zig/kernels/hip/flashnext/flashnext.hip
++++ b/zig/kernels/hip/flashnext/flashnext.hip
+@@ -16,3 +16,4 @@
+ #include "union_wmma12.hpp"
+ #include "kv_tier.hpp"
+ #include "union_fp8_wmma12.hpp"
++#include "sparse_batch.hpp"
+diff --git a/zig/kernels/hip/flashnext/sparse_batch.hpp b/zig/kernels/hip/flashnext/sparse_batch.hpp
+new file mode 100644
+index 000000000..5cc43a640
+--- /dev/null
++++ b/zig/kernels/hip/flashnext/sparse_batch.hpp
+@@ -0,0 +1,216 @@
++#pragma once
++
++// Multi-stream single-token batched QSA decode kernels (1 launch across M distinct streams per step):
++//   - tf_fn_sparse_prep_batch: batched Q/K/IQ norm+RoPE + V write + per-stream indexer raw/pooled update
++//   - tf_fn_idx_scores_batch_bf16_128_h4: batched bf16 indexer scores across M distinct pooled caches
++//   - tf_fn_sparse_vreg1_gate_batch_{f16,bf16}: batched gfx12 VREG1 WMMA + Last-Split gate across M caches
++// Bit-exact (0-ULP) to per-stream tf_fn_sparse_prep_at + tf_fn_idx_scores_bf16_128_h4 + tf_fn_sparse_vreg1_gate.
++
++struct FnSparseSlot {
++    void* kv_k;
++    void* kv_v;
++    void* raw;
++    void* pooled;
++    int cap;
++    int raw_cap;
++};
++
++namespace {
++
++template <int kKind>
++__device__ void sp_prep_batch_impl(const void* __restrict__ qg, const void* __restrict__ keys,
++                                   const void* __restrict__ values, const void* __restrict__ idx,
++                                   const float* __restrict__ q_norm, const float* __restrict__ k_norm,
++                                   const float* __restrict__ iq_norm, const float* __restrict__ ik_norm,
++                                   const int* __restrict__ pos, float* __restrict__ q32, float* __restrict__ iq,
++                                   const FnSparseSlot* __restrict__ slots, int heads, int kv_heads, int iheads,
++                                   int ratio, float theta, float eps) {
++    constexpr int kHd = 256;
++    constexpr int kDi = 128;
++    const int lane = threadIdx.x & 31;
++    const int w = blockIdx.x;
++    const int r = blockIdx.y;
++    const int p = pos[r];
++    const FnSparseSlot sl = slots[r];
++
++    if (w < heads) {
++        const long long at = (static_cast<long long>(r) * heads + w) * (2 * kHd);
++        float* out = q32 + (static_cast<long long>(r) * heads + w) * kHd;
++        sp_norm_rope<kKind, 8>(qg, at, q_norm, eps, p, theta, out, nullptr, 0);
++        return;
++    }
++    const int w1 = w - heads;
++    if (w1 < kv_heads) {
++        const long long at = (static_cast<long long>(r) * kv_heads + w1) * kHd;
++        const long long slot = (static_cast<long long>(w1) * sl.cap + p) * kHd;
++        sp_norm_rope<kKind, 8>(keys, at, k_norm, eps, p, theta, nullptr, sl.kv_k, slot);
++        return;
++    }
++    const int w2 = w1 - kv_heads;
++    if (w2 < kv_heads) {
++        const uint16_t* src = static_cast<const uint16_t*>(values) + (static_cast<long long>(r) * kv_heads + w2) * kHd;
++        uint16_t* dst = static_cast<uint16_t*>(sl.kv_v) + (static_cast<long long>(w2) * sl.cap + p) * kHd;
++        *reinterpret_cast<uint4*>(dst + lane * 8) = *reinterpret_cast<const uint4*>(src + lane * 8);
++        return;
++    }
++    const int w3 = w2 - kv_heads;
++    const int idx_stride = (iheads + 1) * kDi;
++    if (w3 < iheads) {
++        const long long at = static_cast<long long>(r) * idx_stride + static_cast<long long>(w3) * kDi;
++        float* out = iq + (static_cast<long long>(r) * iheads + w3) * kDi;
++        sp_norm_rope<kKind, 4>(idx, at, iq_norm, eps, p, theta, out, nullptr, 0);
++        return;
++    }
++    // Single token per stream: every stream r updates its own raw ring and pooled block in parallel.
++    const uint16_t* idx16 = static_cast<const uint16_t*>(idx);
++    uint16_t* raw16 = static_cast<uint16_t*>(sl.raw);
++    const long long src_row = static_cast<long long>(r) * idx_stride + static_cast<long long>(iheads) * kDi;
++    const long long dst_row = static_cast<long long>(p % sl.raw_cap) * kDi;
++    *reinterpret_cast<uint2*>(raw16 + dst_row + lane * 4) =
++        *reinterpret_cast<const uint2*>(idx16 + src_row + lane * 4);
++    const int end = p + 1;
++    if (end % ratio != 0) return;
++    const int b = end / ratio - 1;
++    const long long ring0 = static_cast<long long>((b * ratio) % sl.raw_cap);
++    float x[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const int d = lane + 32 * j;
++        float m = 0.f;
++        for (int k = 0; k < ratio; ++k) m += load(sl.raw, kKind, (ring0 + k) * kDi + d);
++        x[j] = rounded(m / static_cast<float>(ratio), kKind);
++    }
++    const float s0 = sp_wave_sum(x[0] * x[0]);
++    const float s1 = sp_wave_sum(x[1] * x[1]);
++    const float s2 = sp_wave_sum(x[2] * x[2]);
++    const float s3 = sp_wave_sum(x[3] * x[3]);
++    const float rinv = rsqrtf((((s0 + s1) + s2) + s3) / static_cast<float>(kDi) + eps);
++    float nv[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) nv[j] = rounded(x[j] * rinv * ik_norm[lane + 32 * j], kKind);
++    const float freq = 1.f / powf(theta, static_cast<float>(lane) / 32.f);
++    const float ang = static_cast<float>(b * ratio) * freq;
++    const float c = cosf(ang);
++    const float sn = sinf(ang);
++    const long long slot = static_cast<long long>(b) * kDi;
++    store(sl.pooled, kKind, slot + lane, rounded(nv[0] * c - nv[1] * sn, kKind));
++    store(sl.pooled, kKind, slot + 32 + lane, rounded(nv[0] * sn + nv[1] * c, kKind));
++    store(sl.pooled, kKind, slot + 64 + lane, rounded(nv[2], kKind));
++    store(sl.pooled, kKind, slot + 96 + lane, rounded(nv[3], kKind));
++}
++
++}  // namespace
++
++extern "C" __global__ void __launch_bounds__(32)
++tf_fn_sparse_prep_batch(const void* __restrict__ qg, const void* __restrict__ keys, const void* __restrict__ values,
++                        const void* __restrict__ idx, const float* __restrict__ q_norm,
++                        const float* __restrict__ k_norm, const float* __restrict__ iq_norm,
++                        const float* __restrict__ ik_norm, const int* __restrict__ pos, float* __restrict__ q32,
++                        float* __restrict__ iq, const FnSparseSlot* __restrict__ slots, int kind, int heads,
++                        int kv_heads, int iheads, int ratio, float theta, float eps) {
++    if (kind == 2) {
++        sp_prep_batch_impl<2>(qg, keys, values, idx, q_norm, k_norm, iq_norm, ik_norm, pos, q32, iq, slots, heads,
++                              kv_heads, iheads, ratio, theta, eps);
++    } else {
++        sp_prep_batch_impl<1>(qg, keys, values, idx, q_norm, k_norm, iq_norm, ik_norm, pos, q32, iq, slots, heads,
++                              kv_heads, iheads, ratio, theta, eps);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(64)
++tf_fn_idx_scores_batch_bf16_128_h4(const float* __restrict__ q, const FnSparseSlot* __restrict__ slots,
++                                   const int* __restrict__ complete, float* __restrict__ scores, int rows,
++                                   long long stride, int bound, int top) {
++    constexpr int kDims = 128;
++    constexpr int kBlk = 4;
++    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
++    const int r = blockIdx.y;
++    if (r >= rows) return;
++    const int nb = complete[r];
++    if (nb <= top) return;
++    const int b0 = (blockIdx.x * 2 + wave) * kBlk;
++    if (b0 >= nb || b0 >= bound) return;
++
++    float q0[4], q1[4], q2[4], q3[4];
++#pragma unroll
++    for (int h = 0; h < 4; ++h) {
++        const float* qh = q + (static_cast<long long>(r) * 4 + h) * kDims;
++        q0[h] = fn_ld_g(qh + lane + 0);
++        q1[h] = fn_ld_g(qh + lane + 32);
++        q2[h] = fn_ld_g(qh + lane + 64);
++        q3[h] = fn_ld_g(qh + lane + 96);
++    }
++
++    const float norm = sqrtf(static_cast<float>(kDims));
++    const __attribute__((address_space(1))) uint16_t* gp =
++        (const __attribute__((address_space(1))) uint16_t*)slots[r].pooled;
++
++    float res[kBlk];
++#pragma unroll
++    for (int k = 0; k < kBlk; ++k) {
++        const int b = b0 + k;
++        if (b >= nb) {
++            res[k] = 0.f;
++            continue;
++        }
++        const long long base = static_cast<long long>(b) * kDims;
++        const float kv0 = bf16_to_float(gp[base + lane + 0]);
++        const float kv1 = bf16_to_float(gp[base + lane + 32]);
++        const float kv2 = bf16_to_float(gp[base + lane + 64]);
++        const float kv3 = bf16_to_float(gp[base + lane + 96]);
++        float total = 0.f;
++#pragma unroll
++        for (int h = 0; h < 4; ++h) {
++            float dot = 0.f;
++            dot += q0[h] * kv0;
++            dot += q1[h] * kv1;
++            dot += q2[h] * kv2;
++            dot += q3[h] * kv3;
++            dot = fn_wave_sum_dpp(dot);
++            total += fmaxf(dot, 0.f);
++        }
++        res[k] = total / norm;
++    }
++    if (lane == 0) {
++        float* dst = scores + r * stride + b0;
++        if (b0 + 4 <= nb && ((b0 & 3) == 0)) {
++            FnF32x4 v = {res[0], res[1], res[2], res[3]};
++            fn_st_g_f4(dst, v);
++        } else {
++#pragma unroll
++            for (int k = 0; k < kBlk; ++k) {
++                if (b0 + k < nb) dst[k] = res[k];
++            }
++        }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++tf_fn_sparse_vreg1_gate_batch_f16(FnSparseVreg1GateArgs a, const FnSparseSlot* __restrict__ slots) {
++#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
++    const FnSparseSlot sl = slots[blockIdx.y];
++    a.k = sl.kv_k;
++    a.v = sl.kv_v;
++    a.cap = sl.cap;
++    sparse_vreg1_gate_impl<1>(a);
++#else
++    (void)a;
++    (void)slots;
++    __builtin_trap();
++#endif
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++tf_fn_sparse_vreg1_gate_batch_bf16(FnSparseVreg1GateArgs a, const FnSparseSlot* __restrict__ slots) {
++#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
++    const FnSparseSlot sl = slots[blockIdx.y];
++    a.k = sl.kv_k;
++    a.v = sl.kv_v;
++    a.cap = sl.cap;
++    sparse_vreg1_gate_impl<2>(a);
++#else
++    (void)a;
++    (void)slots;
++    __builtin_trap();
++#endif
++}
+diff --git a/zig/kernels/hip/flashnext/streams.hpp b/zig/kernels/hip/flashnext/streams.hpp
+index ca9da8892..2636fabbd 100644
+--- a/zig/kernels/hip/flashnext/streams.hpp
++++ b/zig/kernels/hip/flashnext/streams.hpp
+@@ -471,4 +471,56 @@ tf_fn_ple_conv_bf16(const uint16_t* cin, const float* weight, const uint16_t* ga
+     reinterpret_cast<tf::rocm::u32x4*>(out + row_off)[c8] = ov;
+ }
+ 
++// Batched single-token multi-stream BF16 PLE conv + in-place 1-row tail shift (bit-exact to copy + tf_fn_ple_conv_bf16).
++extern "C" __global__ void __launch_bounds__(256)
++tf_fn_ple_conv_batch_bf16(uint16_t* const* __restrict__ tails, const uint16_t* __restrict__ cur,
++                          const float* __restrict__ weight, const uint16_t* __restrict__ gated,
++                          const uint16_t* __restrict__ h, uint16_t* __restrict__ out, int rows, int width, int taps,
++                          int dilation) {
++    const int r = blockIdx.y;
++    const int c8 = blockIdx.x * 256 + threadIdx.x;
++    const int w8 = width >> 3;
++    if (r >= rows || c8 >= w8) return;
++    const int c0 = c8 << 3;
++    uint16_t* const tail = tails[r];
++    const long long row_off = static_cast<long long>(r) * width;
++    const tf::rocm::u32x4 cur_v = reinterpret_cast<const tf::rocm::u32x4*>(cur + row_off)[c8];
++    float y[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++    for (int j = 0; j < taps; ++j) {
++        const tf::rocm::u32x4 cv =
++            (j + 1 < taps) ? reinterpret_cast<const tf::rocm::u32x4*>(tail + static_cast<long long>(dilation * j) * width)[c8]
++                           : cur_v;
++#pragma unroll
++        for (int e = 0; e < 4; ++e) {
++            y[2 * e] = fmaf(weight[(c0 + 2 * e) * taps + j], bf16_to_float(static_cast<uint16_t>(cv[e] & 0xffffu)), y[2 * e]);
++            y[2 * e + 1] =
++                fmaf(weight[(c0 + 2 * e + 1) * taps + j], bf16_to_float(static_cast<uint16_t>(cv[e] >> 16)), y[2 * e + 1]);
++        }
++    }
++    const tf::rocm::u32x4 gv = reinterpret_cast<const tf::rocm::u32x4*>(gated + row_off)[c8];
++    const tf::rocm::u32x4 hv = reinterpret_cast<const tf::rocm::u32x4*>(h + row_off)[c8];
++    tf::rocm::u32x4 ov;
++#pragma unroll
++    for (int e = 0; e < 4; ++e) {
++        const float yb0 = rounded(y[2 * e], 2);
++        const float a0 = rounded(yb0 * rounded(sigmoid(yb0), 2), 2);
++        const float o0 = bf16_to_float(static_cast<uint16_t>(hv[e] & 0xffffu)) +
++                         rounded(bf16_to_float(static_cast<uint16_t>(gv[e] & 0xffffu)) + a0, 2);
++        const float yb1 = rounded(y[2 * e + 1], 2);
++        const float a1 = rounded(yb1 * rounded(sigmoid(yb1), 2), 2);
++        const float o1 = bf16_to_float(static_cast<uint16_t>(hv[e] >> 16)) +
++                         rounded(bf16_to_float(static_cast<uint16_t>(gv[e] >> 16)) + a1, 2);
++        ov[e] = static_cast<unsigned>(float_to_bf16(o0)) | (static_cast<unsigned>(float_to_bf16(o1)) << 16);
++    }
++    reinterpret_cast<tf::rocm::u32x4*>(out + row_off)[c8] = ov;
++    const int tail_rows = dilation * (taps - 1);
++    if (tail_rows > 0) {
++        for (int t = 0; t < tail_rows - 1; ++t) {
++            reinterpret_cast<tf::rocm::u32x4*>(tail + static_cast<long long>(t) * width)[c8] =
++                reinterpret_cast<const tf::rocm::u32x4*>(tail + static_cast<long long>(t + 1) * width)[c8];
++        }
++        reinterpret_cast<tf::rocm::u32x4*>(tail + static_cast<long long>(tail_rows - 1) * width)[c8] = cur_v;
++    }
++}
++
+ }  // namespace
+diff --git a/zig/src/core/contract/hip_records_exl3.zig b/zig/src/core/contract/hip_records_exl3.zig
+index 9ea37bba5..cb8f4f3d5 100644
+--- a/zig/src/core/contract/hip_records_exl3.zig
++++ b/zig/src/core/contract/hip_records_exl3.zig
+@@ -125,7 +125,7 @@ pub const records = [_]Record{
+     launch("tf_exl3_dense_rot_sk_k8_m4", 256, 0, .{ .{ 58, 49, 16388 }, .{ 56, 51, 16388 }, .{ 56, 51, 16388 }, .{ 56, 50, 16388 } }),
+     launch("tf_exl3_dense_wide_k8_m4", 512, 0, .{ .{ 78, 29, 16384 }, .{ 76, 31, 16384 }, .{ 76, 31, 16384 }, .{ 76, 32, 16384 } }),
+     launch("tf_exl3_dense_sk_k8_m16", 256, 0, .{ .{ 143, 47, 8196 }, .{ 140, 47, 8196 }, .{ 140, 47, 8196 }, .{ 140, 48, 8196 } }),
+-    launch("tf_exl3_dense_rot_sk_k8_m16", 256, 0, .{ .{ 138, 70, 32772 }, .{ 136, 70, 32772 }, .{ 136, 70, 32772 }, .{ 136, 68, 32772 } }),
++    launch("tf_exl3_dense_rot_sk_k8_m16", 256, 0, .{ .{ 158, 69, 32772 }, .{ 158, 69, 32772 }, .{ 158, 69, 32772 }, .{ 158, 69, 32772 } }),
+     launch("tf_exl3_dense_wide_k8_m16", 512, 0, .{ .{ 211, 34, 32768 }, .{ 209, 34, 32768 }, .{ 209, 34, 32768 }, .{ 209, 33, 32768 } }),
+     launch("tf_exl3_dense_sk_k12_m1", 256, 0, .{ .{ 63, 48, 1028 }, .{ 65, 50, 1028 }, .{ 65, 50, 1028 }, .{ 65, 50, 1028 } }),
+     launch("tf_exl3_dense_rot_sk_k12_m1", 256, 0, .{ .{ 68, 52, 4100 }, .{ 67, 54, 4100 }, .{ 67, 54, 4100 }, .{ 67, 54, 4100 } }),
+@@ -134,7 +134,7 @@ pub const records = [_]Record{
+     launch("tf_exl3_dense_rot_sk_k12_m4", 256, 0, .{ .{ 63, 49, 16388 }, .{ 62, 51, 16388 }, .{ 62, 51, 16388 }, .{ 62, 50, 16388 } }),
+     launch("tf_exl3_dense_wide_k12_m4", 512, 0, .{ .{ 79, 29, 16384 }, .{ 84, 32, 16384 }, .{ 84, 30, 16384 }, .{ 84, 30, 16384 } }),
+     launch("tf_exl3_dense_sk_k12_m16", 256, 0, .{ .{ 144, 47, 8196 }, .{ 145, 47, 8196 }, .{ 145, 47, 8196 }, .{ 141, 48, 8196 } }),
+-    launch("tf_exl3_dense_rot_sk_k12_m16", 256, 0, .{ .{ 145, 72, 32772 }, .{ 144, 72, 32772 }, .{ 144, 72, 32772 }, .{ 144, 70, 32772 } }),
++    launch("tf_exl3_dense_rot_sk_k12_m16", 256, 0, .{ .{ 157, 72, 32772 }, .{ 157, 72, 32772 }, .{ 157, 72, 32772 }, .{ 157, 72, 32772 } }),
+     launch("tf_exl3_dense_wide_k12_m16", 512, 0, .{ .{ 223, 34, 32768 }, .{ 215, 34, 32768 }, .{ 215, 34, 32768 }, .{ 215, 33, 32768 } }),
+     launch("tf_exl3_dense_sk_k16_m1", 256, 0, .{ .{ 35, 38, 1028 }, .{ 33, 39, 1028 }, .{ 33, 39, 1028 }, .{ 33, 40, 1028 } }),
+     launch("tf_exl3_dense_rot_sk_k16_m1", 256, 0, .{ .{ 36, 49, 4100 }, .{ 34, 51, 4100 }, .{ 34, 51, 4100 }, .{ 34, 50, 4100 } }),
+@@ -143,7 +143,7 @@ pub const records = [_]Record{
+     launch("tf_exl3_dense_rot_sk_k16_m4", 256, 0, .{ .{ 62, 49, 16388 }, .{ 60, 51, 16388 }, .{ 60, 51, 16388 }, .{ 60, 50, 16388 } }),
+     launch("tf_exl3_dense_wide_k16_m4", 512, 0, .{ .{ 86, 29, 16384 }, .{ 84, 31, 16384 }, .{ 84, 31, 16384 }, .{ 84, 32, 16384 } }),
+     launch("tf_exl3_dense_sk_k16_m16", 256, 0, .{ .{ 146, 47, 8196 }, .{ 143, 47, 8196 }, .{ 143, 47, 8196 }, .{ 143, 48, 8196 } }),
+-    launch("tf_exl3_dense_rot_sk_k16_m16", 256, 0, .{ .{ 142, 70, 32772 }, .{ 140, 70, 32772 }, .{ 140, 70, 32772 }, .{ 140, 68, 32772 } }),
++    launch("tf_exl3_dense_rot_sk_k16_m16", 256, 0, .{ .{ 162, 69, 32772 }, .{ 164, 69, 32772 }, .{ 164, 69, 32772 }, .{ 162, 69, 32772 } }),
+     launch("tf_exl3_dense_wide_k16_m16", 512, 0, .{ .{ 217, 34, 32768 }, .{ 215, 34, 32768 }, .{ 215, 34, 32768 }, .{ 215, 33, 32768 } }),
+     launch("tf_exl3_moe_select_group", 512, 0, .{ .{ 46, 46, 7844 }, .{ 46, 46, 7844 }, .{ 46, 46, 7844 }, .{ 46, 46, 7844 } }),
+     launch("tf_exl3_moe_select_group_m128", 512, 0, .{ .{ 46, 46, 43732 }, .{ 46, 46, 43732 }, .{ 46, 46, 43732 }, .{ 46, 46, 43732 } }),
+diff --git a/zig/src/core/contract/hip_records_sparse.zig b/zig/src/core/contract/hip_records_sparse.zig
+index 26553799e..88c9c350a 100644
+--- a/zig/src/core/contract/hip_records_sparse.zig
++++ b/zig/src/core/contract/hip_records_sparse.zig
+@@ -74,6 +74,8 @@ pub const records = [_]Record{
+     wmma12("tf_fn_sparse_vreg1_bf16", 32, 256, 48, 0),
+     wmma12("tf_fn_sparse_vreg1_gate_f16", 256, 209, 56, 33284),
+     wmma12("tf_fn_sparse_vreg1_gate_bf16", 256, 201, 56, 33284),
++    wmma12("tf_fn_sparse_vreg1_gate_batch_f16", 256, 209, 55, 33284),
++    wmma12("tf_fn_sparse_vreg1_gate_batch_bf16", 256, 201, 55, 33284),
+     .{
+         .launch = .{ .name = "flashnext tf_fn_sparse_merge_vec", .symbol = "tf_fn_sparse_merge_vec", .image = "flashnext", .threads = 32 },
+         .usage = .{
+@@ -83,6 +85,33 @@ pub const records = [_]Record{
+             .{ .vgprs = 48, .sgprs = 45, .lds = 0, .private = 0, .bound = 32, .wave = 32 },
+         },
+     },
++    .{
++        .launch = .{ .name = "flashnext tf_fn_sparse_prep_batch", .symbol = "tf_fn_sparse_prep_batch", .image = "flashnext", .threads = 32 },
++        .usage = .{
++            .{ .vgprs = 44, .sgprs = 64, .lds = 0, .private = 0, .bound = 32, .wave = 32 },
++            .{ .vgprs = 44, .sgprs = 64, .lds = 0, .private = 0, .bound = 32, .wave = 32 },
++            .{ .vgprs = 43, .sgprs = 62, .lds = 0, .private = 0, .bound = 32, .wave = 32 },
++            .{ .vgprs = 43, .sgprs = 66, .lds = 0, .private = 0, .bound = 32, .wave = 32 },
++        },
++    },
++    .{
++        .launch = .{ .name = "flashnext tf_fn_idx_scores_batch_bf16_128_h4", .symbol = "tf_fn_idx_scores_batch_bf16_128_h4", .image = "flashnext", .threads = 64 },
++        .usage = .{
++            .{ .vgprs = 43, .sgprs = 20, .lds = 0, .private = 0, .bound = 64, .wave = 32 },
++            .{ .vgprs = 43, .sgprs = 18, .lds = 0, .private = 0, .bound = 64, .wave = 32 },
++            .{ .vgprs = 43, .sgprs = 18, .lds = 0, .private = 0, .bound = 64, .wave = 32 },
++            .{ .vgprs = 43, .sgprs = 16, .lds = 0, .private = 0, .bound = 64, .wave = 32 },
++        },
++    },
++    .{
++        .launch = .{ .name = "flashnext tf_fn_ple_conv_batch_bf16", .symbol = "tf_fn_ple_conv_batch_bf16", .image = "flashnext", .threads = 256 },
++        .usage = .{
++            .{ .vgprs = 57, .sgprs = 28, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++            .{ .vgprs = 57, .sgprs = 26, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++            .{ .vgprs = 57, .sgprs = 26, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++            .{ .vgprs = 57, .sgprs = 26, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
++        },
++    },
+     .{
+         .launch = .{ .name = "flashnext tf_fn_sparse_prep_at", .symbol = "tf_fn_sparse_prep_at", .image = "flashnext", .threads = 32 },
+         .usage = .{
+diff --git a/zig/src/families/flashnext/hip/forward.zig b/zig/src/families/flashnext/hip/forward.zig
+index 6b77930b5..3acc0f839 100644
+--- a/zig/src/families/flashnext/hip/forward.zig
++++ b/zig/src/families/flashnext/hip/forward.zig
+@@ -104,6 +104,12 @@ pub const Staged = struct {
+     bound: usize = 0,
+     /// Each row's tap ring (u64s; none staged without taps).
+     rings: usize = 0,
++    /// Per-QSA-layer batched FnSparseSlot descriptors for multi-stream single-token windows.
++    sparse_slots: usize = 0,
++    sparse_slot_stride: usize = 0,
++    /// Per-stream PLE tail pointers for single-token multi-stream windows.
++    ple_tails: usize = 0,
++    ple_tail_count: usize = 0,
+ };
+ 
+ /// The staged inputs on the device: token ids (one a stream), positions, ends, complete blocks, n-gram rows.
+@@ -120,6 +126,9 @@ pub const Inputs = struct {
+     ngram_meta: u64 = 0,
+     bound: usize,
+     rings: u64,
++    sparse_slots: u64 = 0,
++    sparse_slot_stride: usize = 0,
++    ple_tails: u64 = 0,
+ };
+ 
+ /// Every host input of a forward of `segs` written into the staging, n-gram rows hashed and gathered: no launch.
+@@ -131,7 +140,29 @@ pub fn stage(m: *const model.Model, host: *Host, segs: []const Seg, window: bool
+     for (segs) |g| rows += g.tokens.len;
+     const pinned = host.ple_pin != null;
+     const n16 = if (pinned) 0 else rows * ngram.heads;
+-    var s: Staged = .{ .from = std.mem.alignForward(usize, host.used, 16) };
++    var n_qsa: usize = 0;
++    var batch_qsa = window and segs.len > 1 and rows == segs.len and m.kv_tier == .device;
++    if (batch_qsa) {
++        for (segs) |g| if (g.tokens.len != 1 or g.c.tier != null or g.c.layout.tiered) {
++            batch_qsa = false;
++            break;
++        };
++        if (batch_qsa) for (m.layers) |l| if (l.mixer == .sparse) {
++            n_qsa += 1;
++        };
++        if (n_qsa == 0) batch_qsa = false;
++    }
++    var batch_ple = window and segs.len > 1 and rows == segs.len and m.act == .bf16 and (d.wide() & 7) == 0 and d.ple_taps > 0 and d.ngram > 0;
++    if (batch_ple) for (segs) |g| if (g.tokens.len != 1 or (g.c.tail() & 15) != 0) {
++        batch_ple = false;
++        break;
++    };
++    const Slot = hip.launches.flashnext.FnSparseSlot;
++    var s: Staged = .{
++        .from = std.mem.alignForward(usize, host.used, 16),
++        .sparse_slot_stride = if (batch_qsa) segs.len else 0,
++        .ple_tail_count = if (batch_ple) segs.len else 0,
++    };
+     var used: usize = 0;
+     inline for (.{
+         .{ "ids", rows * d.streams * 4 },
+@@ -145,6 +176,8 @@ pub fn stage(m: *const model.Model, host: *Host, segs: []const Seg, window: bool
+         .{ "rings", if (m.taps.n > 0) rows * 8 else 0 },
+         .{ "tokens", if (pinned) rows * 4 else 0 },
+         .{ "ngram_meta", if (pinned) segs.len * ple_pin.meta_bytes else 0 },
++        .{ "sparse_slots", if (batch_qsa) n_qsa * segs.len * @sizeOf(Slot) else 0 },
++        .{ "ple_tails", if (batch_ple) segs.len * 8 else 0 },
+     }) |f| {
+         @field(s, f[0]) = used;
+         used = std.mem.alignForward(usize, used + f[1], 16);
+@@ -200,6 +233,22 @@ pub fn stage(m: *const model.Model, host: *Host, segs: []const Seg, window: bool
+             span[s.biases..][0 .. n16 * t.biasBytes()],
+         );
+     }
++    if (batch_qsa) {
++        const dst_slots = @as([*]Slot, @ptrCast(@alignCast(span[s.sparse_slots..].ptr)))[0 .. n_qsa * segs.len];
++        var qi: usize = 0;
++        for (m.layers, 0..) |l, li| {
++            if (l.mixer != .sparse) continue;
++            for (segs, 0..) |g, si| {
++                const kv = g.c.sparse(li);
++                dst_slots[qi * segs.len + si] = .{ .kv_k = kv.k, .kv_v = kv.v, .raw = kv.raw, .pooled = kv.pooled, .cap = @intCast(g.c.layout.cap), .raw_cap = @intCast(g.c.layout.raw_cap) };
++            }
++            qi += 1;
++        }
++    }
++    if (batch_ple) {
++        const dst_tails = @as([*]u64, @ptrCast(@alignCast(span[s.ple_tails..].ptr)))[0..segs.len];
++        for (segs, 0..) |g, si| dst_tails[si] = g.c.tail();
++    }
+     // a window's scores walk every block its caches hold: the launch is the same at any position
+     if (window) for (segs) |g| {
+         s.bound = @max(s.bound, g.c.layout.cap / d.index_ratio);
+@@ -275,6 +324,9 @@ pub fn send(o: Ops, host: *Host, s: Staged) !Inputs {
+         .ngram_meta = dst + s.ngram_meta,
+         .bound = s.bound,
+         .rings = dst + s.rings,
++        .sparse_slots = if (s.sparse_slot_stride > 0) dst + s.sparse_slots else 0,
++        .sparse_slot_stride = s.sparse_slot_stride,
++        .ple_tails = if (s.ple_tail_count > 0) dst + s.ple_tails else 0,
+     };
+ }
+ 
+@@ -355,7 +407,13 @@ pub fn runWithPrefetch(
+         t.in_window = window;
+     };
+     var ple_pf = try decode_m5.PlePrefetch.start(o, m, host, in, segs, rows, window, async_ple);
++    var qsa_idx: usize = 0;
+     for (m.layers, 0..) |layer, i| {
++        const qsa_slots: u64 = if (layer.mixer == .sparse and in.sparse_slots != 0) blk: {
++            const p = in.sparse_slots + qsa_idx * in.sparse_slot_stride * @sizeOf(hip.launches.flashnext.FnSparseSlot);
++            qsa_idx += 1;
++            break :blk p;
++        } else 0;
+         const mark = if (hf.on) @as(usize, 0) else o.arena.mark();
+         defer if (!hf.on) o.arena.release(mark);
+         // Hide QSA 0's NVMe reads behind layers 0..2; later QSA layers chain prefetch inside `fillMisses(sl - 1)`.
+@@ -391,20 +449,27 @@ pub fn runWithPrefetch(
+                 if (next_chunk) |nx| try host.ple_pipe.?.prefetch(nx.stream_id, nx.pos, nx.history, nx.tokens);
+             } else {
+                 const kv_all = (try ple_pf.finish(o)) orelse try pleKv(o, m, host, in, segs, 0, rows);
+-                var off: usize = 0;
+-                for (segs, cins[0..segs.len], 0..) |g, cin, si| {
+-                    try ple(
+-                        o,
+-                        m,
+-                        host,
+-                        g.c,
+-                        at(hf.h_cur, off * d.wide()),
+-                        at(kv_all, off * m.ple.kv.n),
+-                        .{ .tokens = g.tokens, .pos = g.pos, .window = window, .marks = g.marks },
+-                        cin,
+-                        si,
+-                    );
+-                    off += g.tokens.len;
++                const use_ple_batch = window and in.ple_tails != 0 and segs.len > 1 and rows == segs.len and
++                    m.act == .bf16 and m.anchor != null and !m.anchor.?.active and
++                    ((hf.h_cur.ptr | kv_all.ptr) & 15) == 0;
++                if (use_ple_batch) {
++                    try ple_layer.pleBatch(o, m, hf.h_cur, kv_all, in.ple_tails, rows);
++                } else {
++                    var off: usize = 0;
++                    for (segs, cins[0..segs.len], 0..) |g, cin, si| {
++                        try ple(
++                            o,
++                            m,
++                            host,
++                            g.c,
++                            at(hf.h_cur, off * d.wide()),
++                            at(kv_all, off * m.ple.kv.n),
++                            .{ .tokens = g.tokens, .pos = g.pos, .window = window, .marks = g.marks },
++                            cin,
++                            si,
++                        );
++                        off += g.tokens.len;
++                    }
+                 }
+             }
+         }
+@@ -419,7 +484,7 @@ pub fn runWithPrefetch(
+             const mix_mark = o.arena.mark();
+             const branch = switch (layer.mixer) {
+                 .linear => |l| try mixers.linear(o, m, l, segs, i, hf.mix, rows, window),
+-                .sparse => |s| try mixers.sparse(o, m, d, s, segs, i, hf.mix, rows, dev_pos, host, .{ .ends = in.ends, .complete = in.complete, .bound = in.bound }),
++                .sparse => |s| try mixers.sparse(o, m, d, s, segs, i, hf.mix, rows, dev_pos, host, .{ .ends = in.ends, .complete = in.complete, .bound = in.bound, .sparse_slots = qsa_slots }),
+             };
+             try hf.preMoe(o, m, layer.mhc, branch, rows);
+             o.arena.release(mix_mark);
+@@ -445,7 +510,7 @@ pub fn runWithPrefetch(
+                 rows,
+                 dev_pos,
+                 host,
+-                .{ .ends = in.ends, .complete = in.complete, .bound = in.bound },
++                .{ .ends = in.ends, .complete = in.complete, .bound = in.bound, .sparse_slots = qsa_slots },
+             ),
+         };
+         try hcBranch(o, m, h, branch, inject, x, layer.mhc.scale, rows);
+diff --git a/zig/src/families/flashnext/hip/mixers.zig b/zig/src/families/flashnext/hip/mixers.zig
+index 862daa7b1..d2e52ca72 100644
+--- a/zig/src/families/flashnext/hip/mixers.zig
++++ b/zig/src/families/flashnext/hip/mixers.zig
+@@ -10,6 +10,7 @@ const gdn = @import("gdn_replay.zig");
+ const gdn_wy = @import("gdn_wy.zig");
+ const mrope = @import("mixers_mrope.zig");
+ const qsa_prefill = @import("qsa_prefill.zig");
++const qsa_batch = @import("qsa_batch.zig");
+ const sparse_tier = @import("sparse_tier.zig");
+ const decode_m5 = @import("decode_m5.zig");
+ 
+@@ -316,7 +317,7 @@ pub const slice_rows = 64;
+ const parts = 16;
+ 
+ /// The rows' ends and complete blocks on the device, and the blocks a window's scores walk (see forward.Staged).
+-pub const Rows = struct { ends: u64, complete: u64, bound: usize };
++pub const Rows = struct { ends: u64, complete: u64, bound: usize, sparse_slots: u64 = 0 };
+ 
+ /// The sparse attention over every segment's rows; with `staged`, a window's launches read positions from the device.
+ pub fn sparse(
+@@ -402,6 +403,10 @@ pub fn sparseFused(
+     const fused_prep = o.l.fuse and graphed and fused_io == null and !mrope.hasMedia(segs) and
+         hd == 256 and di == 128 and d.rotary == 64 and m.act != .f32 and
+         ((qg.ptr | keys.ptr | values.ptr | idx.ptr) & 15) == 0;
++    if (fused_prep and qsa_batch.canBatch(o, m, d, segs, rows, staged)) {
++        const gated = try qsa_batch.runBatch(o, m, d, s, qg, keys, values, idx, rows, dev_pos, staged.?);
++        return o.project(gated, s.o, rows, s.o.partial);
++    }
+     if (fused_prep) {
+         const gated = try take(o, m.act, rows * d.heads * hd);
+         var off_f: usize = 0;
+diff --git a/zig/src/families/flashnext/hip/ple_layer.zig b/zig/src/families/flashnext/hip/ple_layer.zig
+index 467b89660..76266424f 100644
+--- a/zig/src/families/flashnext/hip/ple_layer.zig
++++ b/zig/src/families/flashnext/hip/ple_layer.zig
+@@ -162,3 +162,41 @@ pub fn pleKv(o: Ops, m: *const model.Model, host: *Host, in: Inputs, segs: []con
+     };
+     return o.project(emb, m.ple.kv, rows, false);
+ }
++
++/// Batched single-token multi-stream BF16 PLE layer (2 launches, 0 copies, in-place tail shift).
++pub fn pleBatch(o: Ops, m: *const model.Model, h: Tensor, kv: Tensor, tails: u64, rows: usize) !void {
++    const d = m.dims;
++    const mark = o.arena.mark();
++    defer o.arena.release(mark);
++    const gated = try take(o, m.act, rows * d.wide());
++    const cin_new = try take(o, m.act, rows * d.wide());
++    try o.l.fn_ple_gate(
++        @ptrFromInt(kv.ptr),
++        @ptrFromInt(h.ptr),
++        @ptrFromInt(m.ple.key_scale),
++        @ptrFromInt(m.ple.query_scale),
++        @ptrFromInt(m.ple.conv_scale),
++        @ptrFromInt(gated.ptr),
++        @ptrFromInt(cin_new.ptr),
++        @backingInt(m.act),
++        @intCast(rows),
++        @intCast(d.streams),
++        @intCast(d.hidden),
++        d.eps,
++        o.stream,
++    );
++    try hip.launches.flashnext.pleConvBatchBf16(
++        o.l,
++        tails,
++        @ptrFromInt(cin_new.ptr),
++        @ptrFromInt(m.ple.conv),
++        @ptrFromInt(gated.ptr),
++        @ptrFromInt(h.ptr),
++        @ptrFromInt(h.ptr),
++        @intCast(rows),
++        @intCast(d.wide()),
++        @intCast(d.ple_taps),
++        @intCast(d.ngram),
++        o.stream,
++    );
++}
+diff --git a/zig/src/families/flashnext/hip/qsa_batch.zig b/zig/src/families/flashnext/hip/qsa_batch.zig
+new file mode 100644
+index 000000000..a35392ee5
+--- /dev/null
++++ b/zig/src/families/flashnext/hip/qsa_batch.zig
+@@ -0,0 +1,148 @@
++//! Single-token multi-stream batched QSA decode (1 launch/op across all M streams instead of M launches).
++const std = @import("std");
++const hip = @import("hip");
++const model = @import("model.zig");
++const forward = @import("forward.zig");
++const mixers = @import("mixers.zig");
++const mrope = @import("mixers_mrope.zig");
++
++const Ops = hip.ops.Ops;
++const Tensor = hip.ops.Tensor;
++const take = forward.take;
++
++/// True when all segments are 1-token non-tiered decode streams eligible for gfx12 batched QSA.
++pub fn canBatch(
++    o: Ops,
++    m: *const model.Model,
++    d: model.Dims,
++    segs: []const forward.Seg,
++    rows: usize,
++    staged: ?mixers.Rows,
++) bool {
++    const st = staged orelse return false;
++    if (st.sparse_slots == 0 or !o.window or !o.l.fuse or !o.l.dense.wmma12) return false;
++    if (segs.len < 2 or rows != segs.len or rows > mixers.slice_rows) return false;
++    if (m.kv_tier != .device or m.act != .bf16 or mrope.hasMedia(segs)) return false;
++    if (d.head_dim != 256 or d.index_dim != 128 or d.rotary != 64 or d.index_heads != 4) return false;
++    if (d.heads != d.kv_heads * 8 or o.l.exl3.flags == 0) return false;
++    if (rows * d.kv_heads > hip.launches.exl3.Fns.flags_cap) return false;
++    for (segs) |g| if (g.tokens.len != 1 or g.c.tier != null or g.c.layout.tiered) return false;
++    return true;
++}
++
++/// Runs prep, indexer scores, indexer select, and gated VREG1 attention across all `rows` streams in 4 launches.
++pub fn runBatch(
++    o: Ops,
++    m: *const model.Model,
++    d: model.Dims,
++    s: model.Sparse,
++    qg: Tensor,
++    keys: Tensor,
++    values: Tensor,
++    idx: Tensor,
++    rows: usize,
++    dev_pos: u64,
++    staged: mixers.Rows,
++) !Tensor {
++    const hd = d.head_dim;
++    const di = d.index_dim;
++    const q32 = try o.arena.of(f32, rows * d.heads * hd);
++    const iq = try o.arena.of(f32, rows * d.index_heads * di);
++    const gated = try take(o, m.act, rows * d.heads * hd);
++
++    try hip.launches.flashnext.sparsePrepBatch(
++        o.l,
++        @ptrFromInt(qg.ptr),
++        @ptrFromInt(keys.ptr),
++        @ptrFromInt(values.ptr),
++        @ptrFromInt(idx.ptr),
++        @ptrFromInt(s.q_norm),
++        @ptrFromInt(s.k_norm),
++        @ptrFromInt(s.iq_norm),
++        @ptrFromInt(s.ik_norm),
++        @ptrFromInt(dev_pos),
++        @ptrFromInt(q32),
++        @ptrFromInt(iq),
++        staged.sparse_slots,
++        @backingInt(m.act),
++        @intCast(rows),
++        @intCast(d.heads),
++        @intCast(d.kv_heads),
++        @intCast(d.index_heads),
++        @intCast(d.index_ratio),
++        d.theta,
++        d.eps,
++        o.stream,
++    );
++
++    const key_stride = d.index_top * d.index_ratio + d.index_ratio;
++    const mark = o.arena.mark();
++    defer o.arena.release(mark);
++    var ids: ?u64 = null;
++    var sparse_flags: ?u64 = null;
++    var count = staged.ends;
++    if (staged.bound > d.index_top) {
++        const nb = staged.bound;
++        const scores = try o.arena.of(f32, rows * nb);
++        try hip.launches.flashnext.idxScoresBatchBf16(
++            o.l,
++            @ptrFromInt(iq),
++            staged.sparse_slots,
++            @ptrFromInt(staged.complete),
++            @ptrFromInt(scores),
++            @intCast(rows),
++            @intCast(nb),
++            @intCast(nb),
++            @intCast(d.index_top),
++            o.stream,
++        );
++        const list = try o.arena.of(i32, rows * key_stride);
++        const counts = try o.arena.of(i32, rows);
++        const flags = try o.arena.of(i32, rows);
++        try o.l.fn_idx_select_work(
++            @ptrFromInt(scores),
++            @intCast(nb),
++            @ptrFromInt(staged.complete),
++            @ptrFromInt(staged.ends),
++            @ptrFromInt(list),
++            @intCast(key_stride),
++            @ptrFromInt(counts),
++            @ptrFromInt(flags),
++            @intCast(rows),
++            @intCast(d.index_top),
++            @intCast(d.index_ratio),
++            if (m.idx_work != 0) @ptrFromInt(m.idx_work) else null,
++            @intCast(nb),
++            o.stream,
++        );
++        ids = list;
++        sparse_flags = flags;
++        count = counts;
++    }
++
++    const parts: usize = 16;
++    const po = try o.arena.of(f32, rows * d.heads * parts * hd);
++    const pm = try o.arena.of(f32, rows * d.heads * parts * 2);
++    const scale: f32 = @floatCast(1.0 / std.math.sqrt(@as(f64, @floatFromInt(hd))));
++    try hip.launches.flashnext.sparseAttentionGatedBatch(
++        o.l,
++        @ptrFromInt(q32),
++        staged.sparse_slots,
++        @backingInt(m.act),
++        if (ids) |i| @ptrFromInt(i) else null,
++        @intCast(key_stride),
++        @ptrFromInt(count),
++        if (sparse_flags) |f| @ptrFromInt(f) else null,
++        @ptrFromInt(po),
++        @ptrFromInt(pm),
++        @ptrFromInt(qg.ptr),
++        @ptrFromInt(gated.ptr),
++        @intCast(rows),
++        @intCast(d.heads),
++        @intCast(d.kv_heads),
++        scale,
++        @intCast(parts),
++        o.stream,
++    );
++    return gated;
++}
+diff --git a/zig/src/hip/launches/flashnext.zig b/zig/src/hip/launches/flashnext.zig
+index aecc3ef23..b52ee2217 100644
+--- a/zig/src/hip/launches/flashnext.zig
++++ b/zig/src/hip/launches/flashnext.zig
+@@ -36,6 +36,11 @@ pub const kvMark = idx.kvMark;
+ pub const kvStage = idx.kvStage;
+ pub const sparseAttentionGated = decode.sparseAttentionGated;
+ pub const sparsePrepAt = decode.sparsePrepAt;
++pub const FnSparseSlot = decode.FnSparseSlot;
++pub const sparsePrepBatch = decode.sparsePrepBatch;
++pub const idxScoresBatchBf16 = decode.idxScoresBatchBf16;
++pub const sparseAttentionGatedBatch = decode.sparseAttentionGatedBatch;
++pub const pleConvBatchBf16 = decode.pleConvBatchBf16;
+ pub const sparsePrepQkvAt = decode.sparsePrepQkvAt;
+ pub const sparsePrepIdxAt = decode.sparsePrepIdxAt;
+ 
+@@ -78,6 +83,10 @@ pub const Fns = struct {
+     sparse_merge: Function,
+     sparse_merge_vec: Function,
+     sparse_prep_at: Function,
++    sparse_prep_batch: Function,
++    idx_scores_batch_bf16_128_h4: Function,
++    sparse_vreg1_gate_batch: [2]Function,
++    ple_conv_batch_bf16: Function,
+ 
+     pub fn load(m: Module) Error!Fns {
+         return .{
+@@ -123,6 +132,10 @@ pub const Fns = struct {
+             .sparse_merge = try m.function("tf_fn_sparse_merge"),
+             .sparse_merge_vec = try m.function("tf_fn_sparse_merge_vec"),
+             .sparse_prep_at = try m.function("tf_fn_sparse_prep_at"),
++            .sparse_prep_batch = try m.function("tf_fn_sparse_prep_batch"),
++            .idx_scores_batch_bf16_128_h4 = try m.function("tf_fn_idx_scores_batch_bf16_128_h4"),
++            .sparse_vreg1_gate_batch = .{ try m.function("tf_fn_sparse_vreg1_gate_batch_f16"), try m.function("tf_fn_sparse_vreg1_gate_batch_bf16") },
++            .ple_conv_batch_bf16 = try m.function("tf_fn_ple_conv_batch_bf16"),
+         };
+     }
+ };
+diff --git a/zig/src/hip/launches/flashnext_decode.zig b/zig/src/hip/launches/flashnext_decode.zig
+index e46947ce9..8ad4f25ca 100644
+--- a/zig/src/hip/launches/flashnext_decode.zig
++++ b/zig/src/hip/launches/flashnext_decode.zig
+@@ -272,3 +272,147 @@ pub fn sparsePrepIdxAt(
+     }) |v| try a.add(v);
+     try l.go(l.fnx.sparse_prep_at, dim(iheads + 1, rows, 1), dim(32, 1, 1), 0, s, &a);
+ }
++
++/// Per-stream QSA cache pointers and capacities for single-token multi-stream batched launches (matches FnSparseSlot).
++pub const FnSparseSlot = extern struct {
++    kv_k: u64,
++    kv_v: u64,
++    raw: u64,
++    pooled: u64,
++    cap: c_int,
++    raw_cap: c_int,
++};
++
++comptime {
++    if (@sizeOf(FnSparseSlot) != 40) @compileError("FnSparseSlot size mismatch");
++}
++
++/// Batched single-token QSA prep across `rows` distinct streams in one launch.
++pub fn sparsePrepBatch(
++    l: *const Launcher,
++    qg: C,
++    keys: C,
++    values: C,
++    idx_in: C,
++    q_norm: CF,
++    k_norm: CF,
++    iq_norm: CF,
++    ik_norm: CF,
++    pos: CI,
++    q32: F,
++    iq: F,
++    slots: u64,
++    kind: c_int,
++    rows: c_int,
++    heads: c_int,
++    kv_heads: c_int,
++    iheads: c_int,
++    ratio: c_int,
++    theta: f32,
++    eps: f32,
++    s: S,
++) Error!void {
++    if (rows <= 0 or rows > 65535 or (kind != 1 and kind != 2) or slots == 0) return util.invalid("sparsePrepBatch");
++    if (heads <= 0 or kv_heads <= 0 or iheads <= 0 or ratio <= 0) return util.invalid("sparsePrepBatch");
++    if ((ad(values) & 15) != 0 or (ad(idx_in) & 7) != 0) return util.invalid("sparsePrepBatch");
++    var a: Args = .{};
++    inline for (.{
++        ad(qg),  ad(keys), ad(values), ad(idx_in), ad(q_norm), ad(k_norm), ad(iq_norm), ad(ik_norm),
++        ad(pos), ad(q32),  ad(iq),     slots,      kind,       heads,      kv_heads,    iheads,
++        ratio,   theta,    eps,
++    }) |v| try a.add(v);
++    try l.go(l.fnx.sparse_prep_batch, dim(heads + 2 * kv_heads + iheads + 1, rows, 1), dim(32, 1, 1), 0, s, &a);
++}
++
++/// Batched bf16 indexer scores (dims=128, heads=4) across `rows` distinct streams in one launch.
++pub fn idxScoresBatchBf16(
++    l: *const Launcher,
++    q: CF,
++    slots: u64,
++    complete: CI,
++    scores: F,
++    rows: c_int,
++    stride: i64,
++    blocks: c_int,
++    top: c_int,
++    s: S,
++) Error!void {
++    if (rows <= 0 or blocks <= 0 or slots == 0) return util.invalid("idxScoresBatchBf16");
++    var a: Args = .{};
++    inline for (.{ ad(q), slots, ad(complete), ad(scores), rows, stride, blocks, top }) |v| try a.add(v);
++    try l.go(l.fnx.idx_scores_batch_bf16_128_h4, dim(util.cdiv(@as(usize, @intCast(blocks)), 8), rows, 1), dim(64, 1, 1), 0, s, &a);
++}
++
++/// Batched gfx12 VREG1 WMMA + Last-Split gate across `rows` distinct streams in one launch.
++pub fn sparseAttentionGatedBatch(
++    l: *const Launcher,
++    q: CF,
++    slots: u64,
++    cache_kind: c_int,
++    ids: CI,
++    id_stride: i64,
++    count: CI,
++    sparse: CI,
++    parts_o: F,
++    parts_ms: F,
++    qg: C,
++    out: P,
++    rows: c_int,
++    heads: c_int,
++    kv_heads: c_int,
++    scale: f32,
++    parts: c_int,
++    s: S,
++) Error!void {
++    const row_kv: usize = @as(usize, @intCast(rows)) * @as(usize, @intCast(kv_heads));
++    if (!gfx12_arch or !l.fuse or (cache_kind != 1 and cache_kind != 2) or slots == 0 or
++        l.exl3.flags == 0 or parts <= 0 or parts > 32 or row_kv > exl3.Fns.flags_cap or
++        ((ad(q) | ad(parts_o) | ad(qg) | ad(out)) & 15) != 0)
++        return util.invalid("sparseAttentionGatedBatch");
++    var gargs: Args = .{};
++    try gargs.add(FnSparseVreg1GateArgs{
++        .q = ad(q),
++        .k = 0,
++        .v = 0,
++        .ids = ad(ids),
++        .id_stride = id_stride,
++        .count = ad(count),
++        .sparse = ad(sparse),
++        .parts_o = ad(parts_o),
++        .parts_ms = ad(parts_ms),
++        .qg = ad(qg),
++        .out = ad(out),
++        .flags = l.exl3.flags,
++        .heads = heads,
++        .kv_heads = kv_heads,
++        .cap = 0,
++        .scale = scale,
++        .parts = parts,
++    });
++    try gargs.add(slots);
++    const kind: usize = @intCast(cache_kind - 1);
++    try l.go(l.fnx.sparse_vreg1_gate_batch[kind], dim(kv_heads, rows, parts), dim(256, 1, 1), 0, s, &gargs);
++}
++
++/// Batched single-token multi-stream BF16 PLE conv + in-place 1-row tail shift.
++pub fn pleConvBatchBf16(
++    l: *const Launcher,
++    tails: u64,
++    cur: C,
++    weight: CF,
++    gated: C,
++    h: C,
++    out: P,
++    rows: c_int,
++    width: c_int,
++    taps: c_int,
++    dilation: c_int,
++    s: S,
++) Error!void {
++    if (rows <= 0 or rows > 65535 or width <= 0 or (width & 7) != 0 or taps <= 0 or dilation <= 0 or tails == 0)
++        return util.invalid("pleConvBatchBf16");
++    if (((ad(cur) | ad(gated) | ad(h) | ad(out)) & 15) != 0) return util.invalid("pleConvBatchBf16 align");
++    var a: Args = .{};
++    inline for (.{ tails, ad(cur), ad(weight), ad(gated), ad(h), ad(out), rows, width, taps, dilation }) |v| try a.add(v);
++    try l.go(l.fnx.ple_conv_batch_bf16, dim(util.cdiv(@as(usize, @intCast(width >> 3)), 256), rows, 1), dim(256, 1, 1), 0, s, &a);
++}
+diff --git a/zig/src/hip/ops/exl3_decode.zig b/zig/src/hip/ops/exl3_decode.zig
+index f127da2cb..3e0ae6b0c 100644
+--- a/zig/src/hip/ops/exl3_decode.zig
++++ b/zig/src/hip/ops/exl3_decode.zig
+@@ -356,7 +356,8 @@ pub fn projectGroupGdn(
+ ) Error!?Tensor {
+     const mm = launch.mm16;
+     if (!o.fused() or !o.l.dense.wmma12 or o.l.exl3.flags == 0) return null;
+-    if (spec.rows == 0 or spec.rows > 16 or spec.rows != spec.slots) return null;
++    // mm16_rot_gdn serializes M slots across only 16 Q/K WGs; M >= 2 uses parallel (4, 32, M) gdn_conv_plan1_128.
++    if (spec.rows != 1 or spec.rows != spec.slots) return null;
+     if (x.kind == .f32 or x.ptr % 16 != 0) return null;
+     const hq = qkv.exl3 orelse return null;
+     const hz = z_proj.exl3 orelse return null;
