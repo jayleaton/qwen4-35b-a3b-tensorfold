@@ -17,7 +17,7 @@ exact upstream TensorFold commit, engine patches, model weights (by SHA-256), bu
 | Hardware | Folder | Quant | Default Serve | Headline Speed | Quality (KL vs HF BF16) | Status |
 | --- | --- | --- | --- | --- | --- | --- |
 | **AMD Radeon AI PRO R9700 (32 GB)** | [`r9700/`](r9700/) | EXL3 4.36 bpw (`v3`) | DFlash2 (`128K` ctx, vision, xgrammar); `400K` on NVMe KV | **335.7** code / **520.9** edit / **620.0** x16 distinct / **11.10K** 8K PF | `0.0206` / `95.91%` top-1 | **Ready** |
-| **Apple Silicon (Metal, M5 Ultra 96 GiB)** | [`mac/`](mac/) | EXL3 4.08 bpw | Auto: DFlash2 + MTP-4 (`32K` ctx, vision); `400K` on NVMe KV (experimental) | **304.5** auto code / **173.8** auto chat / **216.4** MTP-3 code / **4.52K** 8K PF | `0.0228` / `95.68%` top-1 | **Ready** |
+| **Apple Silicon (Metal, M5 Ultra 96 GiB)** | [`mac/`](mac/) | EXL3 4.08 bpw | Auto: DFlash2 + MTP-4 (`32K` ctx, vision); `400K` on NVMe KV (experimental) | **TBD-RC6** auto code / **TBD-RC6** auto chat / **TBD-RC6** MTP-3 code / **TBD-RC6** 8K PF | `TBD-RC6` / `TBD-RC6` top-1 | **Ready** (RC6 numbers pending) |
 | **NVIDIA DGX Spark (GB10)** | `spark/` | Mixed FP8/NVFP4 | — | — | — | In progress |
 
 ---
@@ -64,7 +64,7 @@ drafter licence notes.
 ## Apple Silicon (Metal) — [`mac/`](mac/)
 
 Measured on an Apple M5 Ultra (96 GiB unified memory) serving
-[`jayleaton/Qwen4-35B-A3B-EXL3`](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3) (4.08 bpw, RC4 engine) standalone
+[`jayleaton/Qwen4-35B-A3B-EXL3`](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3) (4.08 bpw, RC6 engine) standalone
 or through [LocalRouter](https://github.com/jayleaton/localrouter), with auto speculative decoding by default (the
 DFlash2 drafter plus `--mtp-drafts 4`; `--mtp-drafts 3` alone without the unlicensed drafter).
 
@@ -72,15 +72,16 @@ DFlash2 drafter plus `--mtp-drafts 4`; `--mtp-drafts 3` alone without the unlice
 
 | Metric | Result |
 | --- | ---: |
-| Decode — code, 1 stream, auto (default, multi-prompt median) | **304.5 tok/s** |
-| Decode — chat, 1 stream, auto (default, multi-prompt median) | **173.8 tok/s** |
-| Decode — code, 1 stream, `--mtp-drafts 3` (no drafter) | 216.4 tok/s |
-| Decode — plain code, 1 stream / 4 streams (total) | 119.5 / 291.1 tok/s |
-| Prefill — 8K / 32K-token prompt | **4,518 / 4,327 tok/s** |
-| 400K profile (experimental) — first token / decode at 400K | 139.3 s / 84.5 tok/s |
-| Memory — 32K / 400K profile, booked | 31.00 GiB (29.83 GiB soak peak) / 54.25 GiB |
-| Quality — KL / top-1 vs HF BF16 | **0.02275 / 95.68%** |
-| Parity & soak | Drafts == plain `18/18` (MTP, DFlash2, auto), cached == uncached, 400K needles, **705/705** over a 66.6-min OpenCode soak (`0` restarts, warm TTFT `0.53 s`) |
+| Decode — code, 1 stream, auto (default, multi-prompt median) | **TBD-RC6** (RC4: 304.5 tok/s) |
+| Decode — chat, 1 stream, auto (default, multi-prompt median) | **TBD-RC6** (RC4: 173.8 tok/s) |
+| Decode — code, 1 stream, `--mtp-drafts 3` (no drafter) / DFlash2 alone | TBD-RC6 / TBD-RC6 |
+| Decode — plain code, 1 stream | TBD-RC6 (RC4: 119.5 tok/s) |
+| Decode — total over 1 / 4 / 8 / 16 / 32 streams | TBD-RC6 |
+| Prefill — 8K / 32K-token prompt | **TBD-RC6** (RC4: 4,518 / 4,327 tok/s) |
+| First token — fresh 128K / 400K prompt (400K profile experimental) | TBD-RC6 (RC4 400K: 139.3 s) |
+| Memory — 32K / 400K profile, booked | TBD-RC6 (RC4: 31.00 / 54.25 GiB) |
+| Quality — KL / top-1 vs HF BF16 (internal / public wikitext-2) | **TBD-RC6** (RC4 internal: 0.02275 / 95.68%) |
+| Parity & soak | TBD-RC6 (RC4: drafts == plain `18/18`, **705/705** over a 66.6-min OpenCode soak) |
 
 ### Quick Start (`mac/`)
 

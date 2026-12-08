@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 10:30:21 +0800
-Subject: [PATCH 03/17] qwen4 metal: presence and frequency penalties
+Subject: [PATCH 03/21] qwen4 metal: presence and frequency penalties
 
 The lanes adapter applies OpenAI's presence_penalty and frequency_penalty
 before each draw, greedy or sampled, over the reply's tokens only; drafted
@@ -18,7 +18,7 @@ replies equal undrafted ones with them.
  create mode 100644 zig/src/families/qwen4/lanes_penalty_test.zig
 
 diff --git a/docs/api.md b/docs/api.md
-index 4b9b61c17f..3c02e88510 100644
+index 4b9b61c17..3c02e8851 100644
 --- a/docs/api.md
 +++ b/docs/api.md
 @@ -601,7 +601,7 @@ delete runs gets 503, an id that is not a number 400, and an id the graph does n
@@ -31,7 +31,7 @@ index 4b9b61c17f..3c02e88510 100644
  | `stream` | Server-sent events; the last event carries usage | Both |
  | `stream_options.include_usage` | Usage in its own final event with `"choices": []`, not on the finish event | Both |
 diff --git a/zig/src/families/qwen4/draw_recording_test.zig b/zig/src/families/qwen4/draw_recording_test.zig
-index f816ee66d5..e7465951f1 100644
+index f816ee66d..e7465951f 100644
 --- a/zig/src/families/qwen4/draw_recording_test.zig
 +++ b/zig/src/families/qwen4/draw_recording_test.zig
 @@ -40,6 +40,7 @@ const R = struct {
@@ -115,7 +115,7 @@ index f816ee66d5..e7465951f1 100644
          try t.expectError(error.PlantedDrawPipeline, D.load(a, &b, 33, 4, 2));
          try t.expectEqual(input.bytes.len, b.held);
 diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
-index 870286bc77..031a64c37e 100644
+index 870286bc7..031a64c37 100644
 --- a/zig/src/families/qwen4/lanes_adapter.zig
 +++ b/zig/src/families/qwen4/lanes_adapter.zig
 @@ -10,6 +10,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
@@ -190,7 +190,7 @@ index 870286bc77..031a64c37e 100644
                  }
 diff --git a/zig/src/families/qwen4/lanes_penalty_test.zig b/zig/src/families/qwen4/lanes_penalty_test.zig
 new file mode 100644
-index 0000000000..5550a10df9
+index 000000000..5550a10df
 --- /dev/null
 +++ b/zig/src/families/qwen4/lanes_penalty_test.zig
 @@ -0,0 +1,70 @@
@@ -265,7 +265,7 @@ index 0000000000..5550a10df9
 +    b.release(&plain);
 +}
 diff --git a/zig/src/families/qwen4/metal_draw.zig b/zig/src/families/qwen4/metal_draw.zig
-index c8c4282017..6313e1b9cc 100644
+index c8c428201..6313e1b9c 100644
 --- a/zig/src/families/qwen4/metal_draw.zig
 +++ b/zig/src/families/qwen4/metal_draw.zig
 @@ -13,6 +13,7 @@ pub fn source(a: std.mem.Allocator, index: usize, replay: []const u8) ![]u8 {
@@ -372,7 +372,7 @@ index c8c4282017..6313e1b9cc 100644
              if (offset % 4 != 0 or offset > d.output.length() or out.len * 4 > d.output.length() - offset) return error.Qwen4DrawBuffer;
              try d.backend.drain();
 diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
-index b82a0cd677..283b0ab517 100644
+index b82a0cd67..283b0ab51 100644
 --- a/zig/src/families/qwen4/native_host.zig
 +++ b/zig/src/families/qwen4/native_host.zig
 @@ -164,7 +164,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
@@ -385,7 +385,7 @@ index b82a0cd677..283b0ab517 100644
              h.host.explain = .{ .ctx = h, .text = explain };
              h.host.cache = if (cache > 0) &h.store else null;
 diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
-index 84abb79723..ebed6e2ae9 100644
+index 84abb7972..ebed6e2ae 100644
 --- a/zig/src/families/qwen4/qwen4.zig
 +++ b/zig/src/families/qwen4/qwen4.zig
 @@ -77,6 +77,7 @@ test {

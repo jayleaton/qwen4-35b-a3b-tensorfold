@@ -39,7 +39,8 @@ serve_flag = "--drafter {drafter}"
 repo = "https://github.com/ashhart/TensorFold.git"
 base = "df7412d48269ce802e0e5a02d4b86c54d790d4c0"           # upstream main, 2026-12-04
 base_tree = "2de6040c3f44ee0bfbc51fc497ce539120f8bfb9"
-patched_tree = "4e770849aec877d78c8e624f2128102e674dd3dc"   # git rev-parse HEAD^{tree} after the series (RC4)
+patched_tree = "24e3f09866bd9797a8f9c102877733901f72ca1c"   # git rev-parse HEAD^{tree} after the series (RC6)
+# 0021 adds only licence notices: the code is the gated RC6 tree 17f75f108740 (0001-0020), so its gates apply.
 patches = [
   "patches/metal/0001-qwen4-metal-serve-the-routed-qwen4_moe-EXL3-checkpoi.patch",
   "patches/metal/0002-qwen4-metal-images-vision-with-M-RoPE-positions.patch",
@@ -58,12 +59,16 @@ patches = [
   "patches/metal/0015-qwen4-DFlash2-single-command-buffer-decode-auto-path.patch",
   "patches/metal/0016-qwen4-speculative-trees-confidence-gated-MTP-depth-b.patch",
   "patches/metal/0017-qwen4-the-default-prompt-cache-fits-a-whole-long-con.patch",
+  "patches/metal/0018-qwen4-metal-multi-stream-decode-fused-router-top-k-d.patch",
+  "patches/metal/0019-qwen4-metal-prompt-passes-on-Metal-4-tensor-units-NA.patch",
+  "patches/metal/0020-qwen4-metal-RC6-prefill-WY-GDN-scan-single-dispatch-.patch",
+  "patches/metal/0021-docs-add-mote-and-oMLX-third-party-notices-for-Qwen4.patch",
 ]
 steps = [
   "git clone --filter=blob:none --no-checkout https://github.com/ashhart/TensorFold.git ENGINE_DIR",
   "git -C ENGINE_DIR checkout --detach df7412d48269ce802e0e5a02d4b86c54d790d4c0",
   "git -C ENGINE_DIR am --committer-date-is-author-date patches/metal/*.patch",
-  "test \"$(git -C ENGINE_DIR rev-parse 'HEAD^{tree}')\" = 4e770849aec877d78c8e624f2128102e674dd3dc",
+  "test \"$(git -C ENGINE_DIR rev-parse 'HEAD^{tree}')\" = 24e3f09866bd9797a8f9c102877733901f72ca1c",
 ]
 setup = "./setup.sh ENGINE_DIR"   # all of [engine] and [build]
 
@@ -105,31 +110,31 @@ plain = "drop the drafting flags (or pass --mtp-drafts 0)"
 command = """{binary} serve {model} --name qwen4-35b-a3b --host 127.0.0.1 --port 8080 \
 --context 409600 --parallel 1 --vision --prompt-cache-disk {spill_dir} --spill-gib 32 \
 --drafter {drafter} --mtp-drafts 4 --no-update-check"""
-memory_peak_gib = 52.61           # 407,694-token text prompt, default cache + disk tier, drafter + MTP 4 + vision
-memory_booked_gib = 54.25         # peak + 1.5 GiB, rounded up to 0.25 GiB
+memory_peak_gib = "TBD-RC6"     # 400K text prompt, default cache + disk tier (RC4: 52.61)
+memory_booked_gib = "TBD-RC6"   # (RC4: 54.25)
 memory_booked_gib_no_ram_cache = 37.25   # --prompt-cache-gib 0 and no disk tier (2560x1440 image + 406,193 tokens)
 spill_gb = 32
-first_token_400k_s = 139.3
-decode_400k_tok_s = 84.5
+first_token_400k_s = "TBD-RC6"  # (RC4: 139.3)
+decode_400k_tok_s = "TBD-RC6"   # (RC4: 84.5)
 
 [verify]
 kl_reference = "python3 -I tools/kl.py --make-ref HF_BF16_DIR REF.safetensors"   # Qwen/Qwen4-35B-A3B, see README
 kl_serve = "TF_QWEN4_LOGITS=/tmp/kl-dump.bin {binary} serve {model} --name qwen4-35b-a3b --port 8899 --context 16384 --parallel 4 --prompt-cache-gib 0 --no-update-check"
 kl_score = "python3 -I tools/kl.py http://127.0.0.1:8899 qwen4-35b-a3b REF.safetensors /tmp/kl-dump.bin"
-kl_expected = "KL 0.02275, top-1 95.68% on an internal 8 x 2048 chat/math reference (not reproducible publicly); RC3 0.02130 / 95.78%; exllamav3's own EXL3 build: 0.02195 / 95.85%"
-kl_public = "the public wikitext-2 8 x 2048 reference that kl_reference builds: not yet re-measured on RC4 (RC3: KL 0.05332, top-1 90.55%)"
-drafted_equals_plain = "18/18 sequences token-identical with and without drafts, for --mtp-drafts 3, DFlash2, and auto (--drafter + --mtp-drafts 4)"
+kl_expected = "TBD-RC6 (internal 8 x 2048 chat/math reference, not reproducible publicly); RC4 0.02275 / 95.68%; exllamav3's own EXL3 build: 0.02195 / 95.85%"
+kl_public = "TBD-RC6 on the public wikitext-2 8 x 2048 reference that kl_reference builds (RC3: KL 0.05332, top-1 90.55%)"
+drafted_equals_plain = "TBD-RC6 of 18 sequences token-identical with and without drafts, for --mtp-drafts 3, DFlash2, and auto (--drafter + --mtp-drafts 4)"
 cached_equals_uncached = "a multi-turn chat with --prompt-cache-gib 4 equals the same chat with 0"
 long_context = "a number needle at 50% depth answered at 128K and 400K; identical 32K and 400K resends resume from the cache"
 disk_round_trip = "a conversation evicted to --prompt-cache-disk and read back resumes with replies == uncached (16K: first token 0.23 s, 3.53 s with no cache; 400K profile: 4.84 s)"
 smoke = "python3 -I tools/smoke.py http://127.0.0.1:8080 qwen4-35b-a3b: a text, a PNG and a JPEG request all pass"
-soak = "66.6 min of OpenCode on the 32K profile with auto: 705/705 HTTP 200, 0 leaked tags, 0 restarts, peak 29.83 GiB"
+soak = "TBD-RC6 (RC4: 66.6 min of OpenCode on the 32K profile with auto, 705/705 HTTP 200, 0 leaked tags, 0 restarts, peak 29.83 GiB)"
 
 [hardware]
 measured_on = "Apple M5 Ultra, 96 GiB unified memory"
-memory_peak_gib = 29.83           # 32K profile, OpenCode soak with the drafter, MTP 4 and vision
-memory_booked_gib = 31.00         # peak + 1.5 GiB, rounded up to 0.25 GiB; the 400K profile books 54.25 ([serve.long_context])
-prefill_tok_s = "4,518 / 4,327 at 8K / 32K"
-decode_x1_tok_s = "plain code 119.5; MTP-3 code 216.4; auto code 304.5, auto chat 173.8 (multi-prompt medians); plain code x4 291.1"
+memory_peak_gib = "TBD-RC6"     # 32K profile soak peak (RC4: 29.83)
+memory_booked_gib = "TBD-RC6"   # peak + 1.5 GiB, rounded up to 0.25 GiB (RC4: 31.00); 400K: [serve.long_context]
+prefill_tok_s = "TBD-RC6 at 8K / 32K (RC4: 4,518 / 4,327)"
+decode_x1_tok_s = "TBD-RC6 plain / MTP-3 / auto / DFlash2 code, multi-prompt medians (RC4: plain 119.5, MTP-3 216.4, auto 304.5)"
 disk_gb = 64                      # checkpoint and drafter; the engine checkout and build need a few GB more; 400K adds spill_gb
 note = "only the M5 Ultra has been measured; numbers from one chip do not predict another or a smaller memory size"

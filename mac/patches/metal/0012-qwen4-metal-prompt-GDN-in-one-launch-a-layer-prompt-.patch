@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 12:00:00 +0700
-Subject: [PATCH 12/17] qwen4 metal: prompt GDN in one launch a layer, prompt
+Subject: [PATCH 12/21] qwen4 metal: prompt GDN in one launch a layer, prompt
  hyper-connection kernels
 
 A prompt forward's GDN recurrence runs as one launch a layer: each
@@ -30,7 +30,7 @@ reimplemented, no code copied.
  create mode 100644 zig/kernels/metal/qwen4/gdn_prompt.metal
 
 diff --git a/zig/kernels/metal/qwen4/exl3_units.metal b/zig/kernels/metal/qwen4/exl3_units.metal
-index a6f8434efa..20e4565824 100644
+index a6f8434ef..20e456582 100644
 --- a/zig/kernels/metal/qwen4/exl3_units.metal
 +++ b/zig/kernels/metal/qwen4/exl3_units.metal
 @@ -60,12 +60,22 @@ inline void q4_writeback(device void* H, const device float* INJ, constant Q4MWb
@@ -66,7 +66,7 @@ index a6f8434efa..20e4565824 100644
  }
  [[kernel, max_total_threads_per_threadgroup(32)]] void q4u_rot_out(
 diff --git a/zig/kernels/metal/qwen4/exl3_units_fused.metal b/zig/kernels/metal/qwen4/exl3_units_fused.metal
-index 6a91e77e9a..f8fe2962b5 100644
+index 6a91e77e9..f8fe2962b 100644
 --- a/zig/kernels/metal/qwen4/exl3_units_fused.metal
 +++ b/zig/kernels/metal/qwen4/exl3_units_fused.metal
 @@ -29,7 +29,14 @@ inline void q4f_mm1r_rot(const device void* X, const device TfExl3Expert* D, coh
@@ -87,7 +87,7 @@ index 6a91e77e9a..f8fe2962b5 100644
      const device void* X [[buffer(0)]], const device TfExl3Expert* D [[buffer(1)]], coherent(device) device float* SUMS [[buffer(2)]],
 diff --git a/zig/kernels/metal/qwen4/gdn_prompt.metal b/zig/kernels/metal/qwen4/gdn_prompt.metal
 new file mode 100644
-index 0000000000..4b5fc26025
+index 000000000..4b5fc2602
 --- /dev/null
 +++ b/zig/kernels/metal/qwen4/gdn_prompt.metal
 @@ -0,0 +1,125 @@
@@ -217,7 +217,7 @@ index 0000000000..4b5fc26025
 +  }
 +}
 diff --git a/zig/kernels/metal/qwen4/hc32_prefill.metal b/zig/kernels/metal/qwen4/hc32_prefill.metal
-index 0abf61e708..832a9f5ae9 100644
+index 0abf61e70..832a9f5ae 100644
 --- a/zig/kernels/metal/qwen4/hc32_prefill.metal
 +++ b/zig/kernels/metal/qwen4/hc32_prefill.metal
 @@ -1,69 +1,68 @@
@@ -415,7 +415,7 @@ index 0abf61e708..832a9f5ae9 100644
        const float m = total * scale;
        if (a.x_f32) reinterpret_cast<device float*>(MIXED)[at] = m;
 diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
-index 2a24983c9e..ab6957ada2 100644
+index 2a24983c9..ab6957ada 100644
 --- a/zig/src/families/qwen4/gpu_ops.zig
 +++ b/zig/src/families/qwen4/gpu_ops.zig
 @@ -6,6 +6,12 @@ const arena_ = @import("arena.zig");
@@ -441,7 +441,7 @@ index 2a24983c9e..ab6957ada2 100644
              if (b == .attention and layer > 0) try o.tap(layer - 1, m.mixed);
              return m;
 diff --git a/zig/src/families/qwen4/metal_gdn.zig b/zig/src/families/qwen4/metal_gdn.zig
-index cf830c15a5..eaac1a8bf6 100644
+index cf830c15a..eaac1a8bf 100644
 --- a/zig/src/families/qwen4/metal_gdn.zig
 +++ b/zig/src/families/qwen4/metal_gdn.zig
 @@ -16,6 +16,8 @@ pub fn Kernels(comptime metal: type) type {
@@ -521,7 +521,7 @@ index cf830c15a5..eaac1a8bf6 100644
          }
          pub fn encode(self: *Self, encoder: metal.ComputeEncoder, p: gdn.Params, views: [10]View) !void {
 diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
-index 14286c1414..65d3c06414 100644
+index 14286c141..65d3c0641 100644
 --- a/zig/src/families/qwen4/metal_gpu.zig
 +++ b/zig/src/families/qwen4/metal_gpu.zig
 @@ -126,7 +126,7 @@ pub fn Gpu(comptime M: type) type {
@@ -552,7 +552,7 @@ index 14286c1414..65d3c06414 100644
              var first: usize = 0;
              while (first < x.rows) : (first += step) {
 diff --git a/zig/src/families/qwen4/metal_hc32_prefill.zig b/zig/src/families/qwen4/metal_hc32_prefill.zig
-index 32b189e55d..879ace1d2b 100644
+index 32b189e55..879ace1d2 100644
 --- a/zig/src/families/qwen4/metal_hc32_prefill.zig
 +++ b/zig/src/families/qwen4/metal_hc32_prefill.zig
 @@ -1,12 +1,18 @@
@@ -595,7 +595,7 @@ index 32b189e55d..879ace1d2b 100644
          }
      };
 diff --git a/zig/tests/qwen4/gdn_launch_test.zig b/zig/tests/qwen4/gdn_launch_test.zig
-index a8ac6ca172..c5d939a008 100644
+index a8ac6ca17..c5d939a00 100644
 --- a/zig/tests/qwen4/gdn_launch_test.zig
 +++ b/zig/tests/qwen4/gdn_launch_test.zig
 @@ -145,7 +145,7 @@ const Recording = struct {

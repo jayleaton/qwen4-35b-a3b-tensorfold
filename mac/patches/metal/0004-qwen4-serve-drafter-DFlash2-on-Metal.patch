@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 10:30:21 +0800
-Subject: [PATCH 04/17] qwen4: serve --drafter (DFlash2) on Metal
+Subject: [PATCH 04/21] qwen4: serve --drafter (DFlash2) on Metal
 
 The qwen27 DFlash runtime binds to a foreign target with causal blocks and
 reads Qwen4-35B-A3B's DFlash2 config (a causal config off the Qwen4 shape is
@@ -40,7 +40,7 @@ ones token for token.
  create mode 100644 zig/src/native/qwen4_dflash2.zig
 
 diff --git a/zig/qwen4_metal_device.zig b/zig/qwen4_metal_device.zig
-index 5f2f52a795..869e80c08a 100644
+index 5f2f52a79..869e80c08 100644
 --- a/zig/qwen4_metal_device.zig
 +++ b/zig/qwen4_metal_device.zig
 @@ -28,6 +28,7 @@ pub fn main(init: std.process.Init) !void {
@@ -52,7 +52,7 @@ index 5f2f52a795..869e80c08a 100644
      if (nodes.different != 0) return error.Qwen4NodeMismatch;
      try F.device_gate.Gate(G, D, @import("lanes"), read).runAll(init.gpa, init.io, &b, Loader{}, &d);
 diff --git a/zig/src/families/qwen27/dflash/config.zig b/zig/src/families/qwen27/dflash/config.zig
-index 3501821683..faa857f83f 100644
+index 350182168..faa857f83 100644
 --- a/zig/src/families/qwen27/dflash/config.zig
 +++ b/zig/src/families/qwen27/dflash/config.zig
 @@ -8,6 +8,8 @@ pub const tap_ids = [max_taps]u32{ 5, 19, 33, 47, 61, 0, 0, 0 };
@@ -205,7 +205,7 @@ index 3501821683..faa857f83f 100644
 +    }
 +}
 diff --git a/zig/src/families/qwen27/dflash/runtime_backend.zig b/zig/src/families/qwen27/dflash/runtime_backend.zig
-index 889e528809..44514abb01 100644
+index 889e52880..44514abb0 100644
 --- a/zig/src/families/qwen27/dflash/runtime_backend.zig
 +++ b/zig/src/families/qwen27/dflash/runtime_backend.zig
 @@ -87,10 +87,11 @@ pub const Backend = struct {
@@ -223,7 +223,7 @@ index 889e528809..44514abb01 100644
          return .{ .allocator = a, .target = target, .checkpoint = checkpoint, .config = c, .primitives = primitives, .attention = attention, .attention_full = attention_full, .topk = topk, .head = head, .frame = .{ .allocator = a, .device = target.device, .queue = target.queue }, .caches = caches };
      }
 diff --git a/zig/src/families/qwen27/dflash/runtime_callbacks.zig b/zig/src/families/qwen27/dflash/runtime_callbacks.zig
-index 00d6938484..e95ce92075 100644
+index 00d693848..e95ce9207 100644
 --- a/zig/src/families/qwen27/dflash/runtime_callbacks.zig
 +++ b/zig/src/families/qwen27/dflash/runtime_callbacks.zig
 @@ -53,6 +53,16 @@ fn norm(ptr: *anyopaque, epoch: u64, x: op.View, p: op.Norm) !op.View {
@@ -258,7 +258,7 @@ index 00d6938484..e95ce92075 100644
      const input = try b.frame.ref(x);
      const output = try b.frame.ref(y);
 diff --git a/zig/src/families/qwen27/dflash/runtime_context.zig b/zig/src/families/qwen27/dflash/runtime_context.zig
-index f50cd9f453..e75fff9b32 100644
+index f50cd9f45..e75fff9b3 100644
 --- a/zig/src/families/qwen27/dflash/runtime_context.zig
 +++ b/zig/src/families/qwen27/dflash/runtime_context.zig
 @@ -136,7 +136,7 @@ fn attendRows(b: *Backend, e: @import("metal").ComputeEncoder, p: op.Attention,
@@ -328,7 +328,7 @@ index f50cd9f453..e75fff9b32 100644
 +    }
 +}
 diff --git a/zig/src/families/qwen27/dflash/runtime_model.zig b/zig/src/families/qwen27/dflash/runtime_model.zig
-index c6a33b83b0..c7f356c0e4 100644
+index c6a33b83b..c7f356c0e 100644
 --- a/zig/src/families/qwen27/dflash/runtime_model.zig
 +++ b/zig/src/families/qwen27/dflash/runtime_model.zig
 @@ -437,11 +437,11 @@ pub const Context = struct {
@@ -359,7 +359,7 @@ index c6a33b83b0..c7f356c0e4 100644
      const stem = try std.mem.concat(a, u8, &.{ prefix, module });
      const w = try @import("runtime_target.zig").wordView(Backend.cpu(try target.checkpoint.get(try std.mem.concat(a, u8, &.{ stem, ".weight" }))));
 diff --git a/zig/src/families/qwen27/dflash/runtime_target.zig b/zig/src/families/qwen27/dflash/runtime_target.zig
-index cb7693d579..d79cc3c54d 100644
+index cb7693d57..d79cc3c54 100644
 --- a/zig/src/families/qwen27/dflash/runtime_target.zig
 +++ b/zig/src/families/qwen27/dflash/runtime_target.zig
 @@ -2,6 +2,12 @@
@@ -384,7 +384,7 @@ index cb7693d579..d79cc3c54d 100644
      pub fn qwen(m: *@import("../model.zig").Model) Target {
          return .{ .device = m.device, .queue = m.queue, .checkpoint = &m.checkpoint, .config = .{ .hidden = m.config.hidden, .vocab = m.config.vocab, .layers = m.config.layers }, .weights = .{ .embed = m.weights.embed, .head = m.weights.head }, .kernels = &m.kernels, .glue = &m.glue, .dims = m.frame.get(.dims) };
 diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
-index ead79739ab..3c0b80299b 100644
+index ead79739a..3c0b80299 100644
 --- a/zig/src/families/qwen4/engine.zig
 +++ b/zig/src/families/qwen4/engine.zig
 @@ -33,6 +33,7 @@ pub fn Engine(comptime G: type) type {
@@ -452,7 +452,7 @@ index ead79739ab..3c0b80299b 100644
              slot.has_logits = false;
          }
 diff --git a/zig/src/families/qwen4/engine_test.zig b/zig/src/families/qwen4/engine_test.zig
-index 81571ca07d..f60528f0a8 100644
+index 81571ca07..f60528f0a 100644
 --- a/zig/src/families/qwen4/engine_test.zig
 +++ b/zig/src/families/qwen4/engine_test.zig
 @@ -66,14 +66,26 @@ pub const G = struct {
@@ -499,7 +499,7 @@ index 81571ca07d..f60528f0a8 100644
          const range = state.layout.layers[layer].ple;
          const src = try state.current(range);
 diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
-index 3b39ddf1e3..87e3fc001e 100644
+index 3b39ddf1e..87e3fc001 100644
 --- a/zig/src/families/qwen4/gpu_ops.zig
 +++ b/zig/src/families/qwen4/gpu_ops.zig
 @@ -19,6 +19,9 @@ pub fn Ops(comptime G: type) type {
@@ -538,7 +538,7 @@ index 3b39ddf1e3..87e3fc001e 100644
              if (comptime !@hasDecl(G, "hc32")) return o.hyperSteps(layer, b, h, eps, inject);
              if (!o.gpu.hasHc32()) return o.hyperSteps(layer, b, h, eps, inject);
 diff --git a/zig/src/families/qwen4/lane_snapshots_test.zig b/zig/src/families/qwen4/lane_snapshots_test.zig
-index f2b9fd7e24..34a174bf20 100644
+index f2b9fd7e2..34a174bf2 100644
 --- a/zig/src/families/qwen4/lane_snapshots_test.zig
 +++ b/zig/src/families/qwen4/lane_snapshots_test.zig
 @@ -44,6 +44,10 @@ test "Qwen4 native serve admission: unsupported switches name their refusal befo
@@ -553,7 +553,7 @@ index f2b9fd7e24..34a174bf20 100644
      const cases = [_]Case{
          .{ .field = "--tp", .value = blk: {
 diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
-index 031a64c37e..75ce20c2f3 100644
+index 031a64c37..75ce20c2f 100644
 --- a/zig/src/families/qwen4/lanes_adapter.zig
 +++ b/zig/src/families/qwen4/lanes_adapter.zig
 @@ -12,6 +12,8 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
@@ -619,7 +619,7 @@ index 031a64c37e..75ce20c2f3 100644
              const l = self(p);
              const lane = l.find(s) catch return;
 diff --git a/zig/src/families/qwen4/lanes_adapter_test.zig b/zig/src/families/qwen4/lanes_adapter_test.zig
-index e173dd48aa..c32fd398b9 100644
+index e173dd48a..c32fd398b 100644
 --- a/zig/src/families/qwen4/lanes_adapter_test.zig
 +++ b/zig/src/families/qwen4/lanes_adapter_test.zig
 @@ -37,6 +37,10 @@ pub const Fixture = struct {
@@ -644,7 +644,7 @@ index e173dd48aa..c32fd398b9 100644
          b.* = .{};
 diff --git a/zig/src/families/qwen4/lanes_taps_test.zig b/zig/src/families/qwen4/lanes_taps_test.zig
 new file mode 100644
-index 0000000000..d4e53025aa
+index 000000000..d4e53025a
 --- /dev/null
 +++ b/zig/src/families/qwen4/lanes_taps_test.zig
 @@ -0,0 +1,75 @@
@@ -724,7 +724,7 @@ index 0000000000..d4e53025aa
 +    b.release(&s);
 +}
 diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
-index b04ab711ff..5f726d7837 100644
+index b04ab711f..5f726d783 100644
 --- a/zig/src/families/qwen4/metal_gpu.zig
 +++ b/zig/src/families/qwen4/metal_gpu.zig
 @@ -35,6 +35,7 @@ pub fn Gpu(comptime M: type) type {
@@ -767,7 +767,7 @@ index b04ab711ff..5f726d7837 100644
          }
 diff --git a/zig/src/families/qwen4/metal_taps.zig b/zig/src/families/qwen4/metal_taps.zig
 new file mode 100644
-index 0000000000..c1bdb2b1b6
+index 000000000..c1bdb2b1b
 --- /dev/null
 +++ b/zig/src/families/qwen4/metal_taps.zig
 @@ -0,0 +1,93 @@
@@ -865,7 +865,7 @@ index 0000000000..c1bdb2b1b6
 +    for (got[2 * width ..]) |v| if (v != 0) return error.Qwen4TapMismatch; // n rows only
 +}
 diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
-index 283b0ab517..0d679837db 100644
+index 283b0ab51..0d679837d 100644
 --- a/zig/src/families/qwen4/native_host.zig
 +++ b/zig/src/families/qwen4/native_host.zig
 @@ -2,14 +2,15 @@
@@ -1013,7 +1013,7 @@ index 283b0ab517..0d679837db 100644
                  try e.close();
                  h.e = null;
 diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
-index ebed6e2ae9..95fa2c2080 100644
+index ebed6e2ae..95fa2c208 100644
 --- a/zig/src/families/qwen4/qwen4.zig
 +++ b/zig/src/families/qwen4/qwen4.zig
 @@ -9,6 +9,7 @@ pub const gpu_ops = @import("gpu_ops.zig");
@@ -1043,7 +1043,7 @@ index ebed6e2ae9..95fa2c2080 100644
      _ = @import("draw_inputs.zig");
 diff --git a/zig/src/families/qwen4/taps.zig b/zig/src/families/qwen4/taps.zig
 new file mode 100644
-index 0000000000..bd0225b5d6
+index 000000000..bd0225b5d
 --- /dev/null
 +++ b/zig/src/families/qwen4/taps.zig
 @@ -0,0 +1,120 @@
@@ -1169,7 +1169,7 @@ index 0000000000..bd0225b5d6
 +}
 diff --git a/zig/src/families/qwen4/window_costs.zig b/zig/src/families/qwen4/window_costs.zig
 new file mode 100644
-index 0000000000..bcfd6b40b6
+index 000000000..bcfd6b40b
 --- /dev/null
 +++ b/zig/src/families/qwen4/window_costs.zig
 @@ -0,0 +1,40 @@
@@ -1215,7 +1215,7 @@ index 0000000000..bcfd6b40b6
 +}
 diff --git a/zig/src/native/qwen4_dflash2.zig b/zig/src/native/qwen4_dflash2.zig
 new file mode 100644
-index 0000000000..25a1091482
+index 000000000..25a109148
 --- /dev/null
 +++ b/zig/src/native/qwen4_dflash2.zig
 @@ -0,0 +1,268 @@
@@ -1488,7 +1488,7 @@ index 0000000000..25a1091482
 +    }
 +};
 diff --git a/zig/src/native/qwen4_metal.zig b/zig/src/native/qwen4_metal.zig
-index 99d9a88f81..89fbf561f1 100644
+index 99d9a88f8..89fbf561f 100644
 --- a/zig/src/native/qwen4_metal.zig
 +++ b/zig/src/native/qwen4_metal.zig
 @@ -12,6 +12,8 @@ const P = struct {

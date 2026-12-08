@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 12:00:00 +0700
-Subject: [PATCH 15/17] qwen4: DFlash2 single-command-buffer decode, auto path
+Subject: [PATCH 15/21] qwen4: DFlash2 single-command-buffer decode, auto path
  pricing, 16-row verify
 
 The DFlash2 drafter's tensor-unit adapters sum lanes inline, its KV, QKV and
@@ -38,7 +38,7 @@ fused verify path (mm16_rot, route_group, gu_glu16, window copy) extends to
  create mode 100644 zig/src/families/qwen27/dflash/runtime_opt.zig
 
 diff --git a/zig/kernels/metal/qwen4/exl3_units_fused.metal b/zig/kernels/metal/qwen4/exl3_units_fused.metal
-index f8fe2962b5..1346ee02dc 100644
+index f8fe2962b..1346ee02d 100644
 --- a/zig/kernels/metal/qwen4/exl3_units_fused.metal
 +++ b/zig/kernels/metal/qwen4/exl3_units_fused.metal
 @@ -179,7 +179,7 @@ inline void q4f_down_comb(const device float* SUMS_GU, const device TfExl3Expert
@@ -94,7 +94,7 @@ index f8fe2962b5..1346ee02dc 100644
 +  q4f_gu_glu<16u>(PLANE, D, SUMS_GU, PLANE_D, a, m, list, CNT, tg, t, sg, lane, part, &flag);
 +}
 diff --git a/zig/kernels/metal/qwen4/exl3_units_moe.metal b/zig/kernels/metal/qwen4/exl3_units_moe.metal
-index 784337458b..5fd62f5ba8 100644
+index 784337458..5fd62f5ba 100644
 --- a/zig/kernels/metal/qwen4/exl3_units_moe.metal
 +++ b/zig/kernels/metal/qwen4/exl3_units_moe.metal
 @@ -306,7 +306,7 @@ inline void q4m_combine_body(SP SUMS, const device TfExl3Expert* D, const device
@@ -137,7 +137,7 @@ index 784337458b..5fd62f5ba8 100644
    threadgroup uint start[257], first[258], sg_s[8], sg_g[8];
    q4m_select_group_body(LOGITS, PICK, WEIGHT, UNITS, a, ORDER, t, row, lane, v, ex, id, pk, fill, start, first, sg_s, sg_g);
 diff --git a/zig/kernels/metal/qwen4/hc32_verify.metal b/zig/kernels/metal/qwen4/hc32_verify.metal
-index 58e4035a50..a459f42353 100644
+index 58e4035a5..a459f4235 100644
 --- a/zig/kernels/metal/qwen4/hc32_verify.metal
 +++ b/zig/kernels/metal/qwen4/hc32_verify.metal
 @@ -125,6 +125,175 @@ inline void q4v_hdown4_body(const device float* X, const device half* DOWN, cons
@@ -317,7 +317,7 @@ index 58e4035a50..a459f42353 100644
  [[kernel, max_total_threads_per_threadgroup(256)]] void q4v_hmix4(
      const device float* ACT [[buffer(0)]], const device half* UP [[buffer(1)]], const device float* NORMED [[buffer(2)]],
 diff --git a/zig/src/core/affine4_lane.zig b/zig/src/core/affine4_lane.zig
-index 90a7fd2785..6ac0491767 100644
+index 90a7fd278..6ac049176 100644
 --- a/zig/src/core/affine4_lane.zig
 +++ b/zig/src/core/affine4_lane.zig
 @@ -9,7 +9,18 @@ pub const Adapter = struct {
@@ -341,7 +341,7 @@ index 90a7fd2785..6ac0491767 100644
          const words = try device.buffer(layout.weightWords() * 4, mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
          errdefer words.deinit();
 diff --git a/zig/src/families/qwen27/dflash/runtime_backend.zig b/zig/src/families/qwen27/dflash/runtime_backend.zig
-index 44514abb01..beb82bd431 100644
+index 44514abb0..beb82bd43 100644
 --- a/zig/src/families/qwen27/dflash/runtime_backend.zig
 +++ b/zig/src/families/qwen27/dflash/runtime_backend.zig
 @@ -9,6 +9,7 @@ pub const Target = @import("runtime_target.zig").Target;
@@ -401,7 +401,7 @@ index 44514abb01..beb82bd431 100644
 +    }
  };
 diff --git a/zig/src/families/qwen27/dflash/runtime_context.zig b/zig/src/families/qwen27/dflash/runtime_context.zig
-index e75fff9b32..0bd847e232 100644
+index e75fff9b3..0bd847e23 100644
 --- a/zig/src/families/qwen27/dflash/runtime_context.zig
 +++ b/zig/src/families/qwen27/dflash/runtime_context.zig
 @@ -132,8 +132,9 @@ fn attendRows(b: *Backend, e: @import("metal").ComputeEncoder, p: op.Attention,
@@ -417,7 +417,7 @@ index e75fff9b32..0bd847e232 100644
      const mask_ref = try b.frame.ref(mask);
      try fillMask(mask_ref.buf.contents()[mask_ref.off..][0 .. @as(usize, rows) * keys], context_rows, rows, window, b.config.block, b.config.causal);
 diff --git a/zig/src/families/qwen27/dflash/runtime_model.zig b/zig/src/families/qwen27/dflash/runtime_model.zig
-index c7f356c0e4..041eeddbc1 100644
+index c7f356c0e..041eeddbc 100644
 --- a/zig/src/families/qwen27/dflash/runtime_model.zig
 +++ b/zig/src/families/qwen27/dflash/runtime_model.zig
 @@ -159,10 +159,28 @@ pub const Model = struct {
@@ -574,7 +574,7 @@ index c7f356c0e4..041eeddbc1 100644
  };
 diff --git a/zig/src/families/qwen27/dflash/runtime_opt.zig b/zig/src/families/qwen27/dflash/runtime_opt.zig
 new file mode 100644
-index 0000000000..eb43d9c0f0
+index 000000000..eb43d9c0f
 --- /dev/null
 +++ b/zig/src/families/qwen27/dflash/runtime_opt.zig
 @@ -0,0 +1,261 @@
@@ -840,7 +840,7 @@ index 0000000000..eb43d9c0f0
 +    return .{ .kv = kv, .qkv = qkv, .gate_up = gate_up };
 +}
 diff --git a/zig/src/families/qwen27/residency.zig b/zig/src/families/qwen27/residency.zig
-index befe67410e..0e4871ca3a 100644
+index befe67410..0e4871ca3 100644
 --- a/zig/src/families/qwen27/residency.zig
 +++ b/zig/src/families/qwen27/residency.zig
 @@ -39,6 +39,14 @@ pub fn appendDraft(b: anytype, a: std.mem.Allocator, list: *std.ArrayList(mtl.Bu
@@ -875,7 +875,7 @@ index befe67410e..0e4871ca3a 100644
  
  pub fn prepared(adapter: anytype, hook: mtl.ResidencySet.Follow, joining: bool) void {
 diff --git a/zig/src/families/qwen4/auto_drafter.zig b/zig/src/families/qwen4/auto_drafter.zig
-index 144422634b..7b53362f63 100644
+index 144422634..7b53362f6 100644
 --- a/zig/src/families/qwen4/auto_drafter.zig
 +++ b/zig/src/families/qwen4/auto_drafter.zig
 @@ -16,6 +16,7 @@ pub fn Auto(comptime A: type, comptime L: type) type {
@@ -941,7 +941,7 @@ index 144422634b..7b53362f63 100644
              return true;
          }
 diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
-index d0d3b80d43..444e4ff11b 100644
+index d0d3b80d4..444e4ff11 100644
 --- a/zig/src/families/qwen4/gpu_ops.zig
 +++ b/zig/src/families/qwen4/gpu_ops.zig
 @@ -10,7 +10,8 @@ const flush_layers = 4;
@@ -955,7 +955,7 @@ index d0d3b80d43..444e4ff11b 100644
  pub fn Ops(comptime G: type) type {
      const B = G.Storage;
 diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
-index e57c95221f..26b6ff8137 100644
+index e57c95221..26b6ff813 100644
 --- a/zig/src/families/qwen4/metal_attention.zig
 +++ b/zig/src/families/qwen4/metal_attention.zig
 @@ -25,7 +25,7 @@ const copy_rows =
@@ -968,7 +968,7 @@ index e57c95221f..26b6ff8137 100644
  const Prefill = @import("metal_attention_prefill.zig");
  pub fn Kernels(comptime metal: type) type {
 diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
-index e5cabd731e..d2bec22a0b 100644
+index e5cabd731..d2bec22a0 100644
 --- a/zig/src/families/qwen4/metal_gpu.zig
 +++ b/zig/src/families/qwen4/metal_gpu.zig
 @@ -228,6 +228,12 @@ pub fn Gpu(comptime M: type) type {
@@ -997,7 +997,7 @@ index e5cabd731e..d2bec22a0b 100644
              if (mats.len > m.len) return false;
              for (mats, 0..) |w, i| {
 diff --git a/zig/src/families/qwen4/metal_hc32_verify.zig b/zig/src/families/qwen4/metal_hc32_verify.zig
-index d86b0ce005..0d1f3d04b6 100644
+index d86b0ce00..0d1f3d04b 100644
 --- a/zig/src/families/qwen4/metal_hc32_verify.zig
 +++ b/zig/src/families/qwen4/metal_hc32_verify.zig
 @@ -6,17 +6,24 @@ const source = @embedFile("../../../kernels/metal/qwen4/hc32.metal") ++ "\n" ++
@@ -1097,7 +1097,7 @@ index d86b0ce005..0d1f3d04b6 100644
      try std.testing.expect(!takes(try hc32.args(64, 4, 2048, 256, 4, 1e-6)));
  }
 diff --git a/zig/src/families/qwen4/metal_op_time.zig b/zig/src/families/qwen4/metal_op_time.zig
-index 26af6006cc..a1c5810fc0 100644
+index 26af6006c..a1c5810fc 100644
 --- a/zig/src/families/qwen4/metal_op_time.zig
 +++ b/zig/src/families/qwen4/metal_op_time.zig
 @@ -1,7 +1,7 @@
@@ -1196,7 +1196,7 @@ index 26af6006cc..a1c5810fc0 100644
              }
              if (t.mode != .step) return;
 diff --git a/zig/src/families/qwen4/metal_units.zig b/zig/src/families/qwen4/metal_units.zig
-index 9773748267..d35a3021e4 100644
+index 977374826..d35a3021e 100644
 --- a/zig/src/families/qwen4/metal_units.zig
 +++ b/zig/src/families/qwen4/metal_units.zig
 @@ -35,14 +35,14 @@ pub const fuse_default: u32 = ~@as(u32, 16 | 32);
@@ -1256,7 +1256,7 @@ index 9773748267..d35a3021e4 100644
                  e.setBuffer(table, 0, 1);
                  bind1(e, t.sums_gu, 2);
 diff --git a/zig/src/families/qwen4/spec_choice.zig b/zig/src/families/qwen4/spec_choice.zig
-index 73c1e71df1..69167c8321 100644
+index 73c1e71df..69167c832 100644
 --- a/zig/src/families/qwen4/spec_choice.zig
 +++ b/zig/src/families/qwen4/spec_choice.zig
 @@ -12,9 +12,9 @@ pub const Costs = struct {

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 15:53:23 +0800
-Subject: [PATCH 09/17] qwen4 metal: one-row decode launch fusions
+Subject: [PATCH 09/21] qwen4 metal: one-row decode launch fusions
 
 At one row the decode is bound by dependent launches, not bytes. One-row
 launches now hand off to their follower in the last group: a matmul's last
@@ -38,7 +38,7 @@ one-row decode. TF_QWEN4_OP_TIME=4 counts each op's dispatches a forward.
  create mode 100644 zig/src/families/qwen4/metal_attention_fused.zig
 
 diff --git a/zig/kernels/metal/qwen4/exl3_units.metal b/zig/kernels/metal/qwen4/exl3_units.metal
-index b5dd533150..279c0fbc0f 100644
+index b5dd53315..279c0fbc0 100644
 --- a/zig/kernels/metal/qwen4/exl3_units.metal
 +++ b/zig/kernels/metal/qwen4/exl3_units.metal
 @@ -62,8 +62,8 @@ inline void q4_writeback(device void* H, const device float* INJ, constant Q4MWb
@@ -176,7 +176,7 @@ index b5dd533150..279c0fbc0f 100644
        if (a.out_f32) reinterpret_cast<device float*>(OUT)[at] = acc;
 diff --git a/zig/kernels/metal/qwen4/exl3_units_fused.metal b/zig/kernels/metal/qwen4/exl3_units_fused.metal
 new file mode 100644
-index 0000000000..86c170aff7
+index 000000000..86c170aff
 --- /dev/null
 +++ b/zig/kernels/metal/qwen4/exl3_units_fused.metal
 @@ -0,0 +1,147 @@
@@ -329,7 +329,7 @@ index 0000000000..86c170aff7
 +}
 diff --git a/zig/kernels/metal/qwen4/exl3_units_hc.metal b/zig/kernels/metal/qwen4/exl3_units_hc.metal
 new file mode 100644
-index 0000000000..833c6503ea
+index 000000000..833c6503e
 --- /dev/null
 +++ b/zig/kernels/metal/qwen4/exl3_units_hc.metal
 @@ -0,0 +1,57 @@
@@ -391,7 +391,7 @@ index 0000000000..833c6503ea
 +  if (sg == 0) q4m_select_row(LOGITS, PICK, WEIGHT, UNITS, m, ORDER, 0u, lane, vals, ex, id);
 +}
 diff --git a/zig/kernels/metal/qwen4/exl3_units_moe.metal b/zig/kernels/metal/qwen4/exl3_units_moe.metal
-index 0f5c01589a..791355a136 100644
+index 0f5c01589..791355a13 100644
 --- a/zig/kernels/metal/qwen4/exl3_units_moe.metal
 +++ b/zig/kernels/metal/qwen4/exl3_units_moe.metal
 @@ -27,17 +27,14 @@ inline void q4m_units(device Q4Unit* UNITS, constant Q4MArgs& a, uint e, uint sr
@@ -531,7 +531,7 @@ index 0f5c01589a..791355a136 100644
  
  // q4m_select (a simdgroup a row, its arithmetic) then q4m_group's sort in one launch: up to 8 rows, 256 experts.
 diff --git a/zig/kernels/metal/qwen4/hc32.metal b/zig/kernels/metal/qwen4/hc32.metal
-index 5236266599..fa653c9b89 100644
+index 523626659..fa653c9b8 100644
 --- a/zig/kernels/metal/qwen4/hc32.metal
 +++ b/zig/kernels/metal/qwen4/hc32.metal
 @@ -55,9 +55,9 @@ inline float q4h_rinv(const device void* H, uint h_f32, ulong base, uint hidden,
@@ -648,7 +648,7 @@ index 5236266599..fa653c9b89 100644
 +  }
 +}
 diff --git a/zig/src/core/contract/qwen4_units_records.zig b/zig/src/core/contract/qwen4_units_records.zig
-index 82d44e3c3a..5a4a389d8d 100644
+index 82d44e3c3..5a4a389d8 100644
 --- a/zig/src/core/contract/qwen4_units_records.zig
 +++ b/zig/src/core/contract/qwen4_units_records.zig
 @@ -8,6 +8,7 @@ const hc32 = [_]limits.MetalLaunch{
@@ -673,7 +673,7 @@ index 82d44e3c3a..5a4a389d8d 100644
  };
  pub const metal = hc32 ++ units;
 diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
-index d724b293f7..ebd3ba5cb9 100644
+index d724b293f..ebd3ba5cb 100644
 --- a/zig/src/families/qwen4/gpu_ops.zig
 +++ b/zig/src/families/qwen4/gpu_ops.zig
 @@ -29,6 +29,9 @@ pub fn Ops(comptime G: type) type {
@@ -784,7 +784,7 @@ index d724b293f7..ebd3ba5cb9 100644
                  try o.note(layer, "mlp", "routed", y);
                  return y;
 diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
-index 7ef4b53ac3..ee69cbf81a 100644
+index 7ef4b53ac..ee69cbf81 100644
 --- a/zig/src/families/qwen4/metal_attention.zig
 +++ b/zig/src/families/qwen4/metal_attention.zig
 @@ -2,6 +2,7 @@
@@ -940,7 +940,7 @@ index 7ef4b53ac3..ee69cbf81a 100644
  }
 diff --git a/zig/src/families/qwen4/metal_attention_fused.zig b/zig/src/families/qwen4/metal_attention_fused.zig
 new file mode 100644
-index 0000000000..f8c8187ff8
+index 000000000..f8c8187ff
 --- /dev/null
 +++ b/zig/src/families/qwen4/metal_attention_fused.zig
 @@ -0,0 +1,146 @@
@@ -1091,7 +1091,7 @@ index 0000000000..f8c8187ff8
 +    try std.testing.expect(std.mem.indexOf(u8, sel, "const int r = 0;") != null);
 +}
 diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
-index dcac3ba942..cef5c033fb 100644
+index dcac3ba94..cef5c033f 100644
 --- a/zig/src/families/qwen4/metal_gpu.zig
 +++ b/zig/src/families/qwen4/metal_gpu.zig
 @@ -42,6 +42,7 @@ pub fn Gpu(comptime M: type) type {
@@ -1206,7 +1206,7 @@ index dcac3ba942..cef5c033fb 100644
              try g.pointwise.?.encode(try g.encoder(), pt, .{ .{ .buffer = v[17].buffer, .offset = v[17].offset, .len = v[17].len }, try view(Pointwise.View, x), raw(Pointwise.View, w.qn.buffer), try view(Pointwise.View, y) });
          }
 diff --git a/zig/src/families/qwen4/metal_hc32.zig b/zig/src/families/qwen4/metal_hc32.zig
-index 3d3438adde..487837175f 100644
+index 3d3438add..487837175 100644
 --- a/zig/src/families/qwen4/metal_hc32.zig
 +++ b/zig/src/families/qwen4/metal_hc32.zig
 @@ -15,9 +15,11 @@ pub const fold_rows = 2;
@@ -1295,7 +1295,7 @@ index 3d3438adde..487837175f 100644
      };
  }
 diff --git a/zig/src/families/qwen4/metal_op_time.zig b/zig/src/families/qwen4/metal_op_time.zig
-index 5e36d56b3c..26af6006cc 100644
+index 5e36d56b3..26af6006c 100644
 --- a/zig/src/families/qwen4/metal_op_time.zig
 +++ b/zig/src/families/qwen4/metal_op_time.zig
 @@ -1,7 +1,7 @@
@@ -1343,7 +1343,7 @@ index 5e36d56b3c..26af6006cc 100644
              const cb = session.pending.items[session.pending.items.len - 1];
              if (t.mode == .stamp) {
 diff --git a/zig/src/families/qwen4/metal_units.zig b/zig/src/families/qwen4/metal_units.zig
-index 377c568b35..38ecd06631 100644
+index 377c568b3..38ecd0663 100644
 --- a/zig/src/families/qwen4/metal_units.zig
 +++ b/zig/src/families/qwen4/metal_units.zig
 @@ -2,9 +2,11 @@
@@ -1580,7 +1580,7 @@ index 377c568b35..38ecd06631 100644
                  e.setPipeline(k.pipes[17]);
                  bind1(e, t.sums_gu, 0);
 diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
-index 91eb293251..1aff943c02 100644
+index 91eb29325..1aff943c0 100644
 --- a/zig/src/families/qwen4/qwen4.zig
 +++ b/zig/src/families/qwen4/qwen4.zig
 @@ -59,6 +59,7 @@ test {
@@ -1592,7 +1592,7 @@ index 91eb293251..1aff943c02 100644
      _ = @import("cuda_node_test.zig");
      _ = @import("config_test.zig");
 diff --git a/zig/src/families/qwen4/source_test.zig b/zig/src/families/qwen4/source_test.zig
-index 79c32e056b..7b89a7d6c8 100644
+index 79c32e056..7b89a7d6c 100644
 --- a/zig/src/families/qwen4/source_test.zig
 +++ b/zig/src/families/qwen4/source_test.zig
 @@ -286,5 +286,5 @@ test "Qwen4 EXL3 resource sources: every registered hc32 and unit launch names a
@@ -1603,7 +1603,7 @@ index 79c32e056b..7b89a7d6c8 100644
 +    try std.testing.expectEqual(@as(usize, 29), seen);
  }
 diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
-index 584c533859..3a8fa078f5 100644
+index 584c53385..3a8fa078f 100644
 --- a/zig/src/platform/environment.zig
 +++ b/zig/src/platform/environment.zig
 @@ -301,7 +301,8 @@ const stock_rules = [_]Rule{
@@ -1617,7 +1617,7 @@ index 584c533859..3a8fa078f5 100644
      .{ .name = "TF_FLASHNEXT_PREFILL_MTP_LEAN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 keeps only MTP KV/indexer caches during prefill)" },
      .{ .name = "TF_FLASHNEXT_DRAFTS", .scope = .flashnext, .kind = .size, .forms = "a whole draft count from 0 to the native size maximum (default 6; clamped to 1 through 15)" },
 diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
-index 99fd84e4bd..e142453927 100644
+index 99fd84e4b..e14245392 100644
 --- a/zig/src/platform/environment_valid_cases.zig
 +++ b/zig/src/platform/environment_valid_cases.zig
 @@ -299,6 +299,7 @@ pub const valid = [_]Case{

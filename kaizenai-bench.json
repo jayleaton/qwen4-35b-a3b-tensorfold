@@ -12,14 +12,18 @@
     {
       "backend": "hip",
       "status": "supported",
-      "hardware": ["r9700"],
+      "hardware": [
+        "r9700"
+      ],
       "notes": "r9700/: EXL3 4.36 bpw (v3); measured only on the R9700 (gfx1201)"
     },
     {
       "backend": "metal",
       "status": "supported",
-      "hardware": ["apple-m5-ultra-96gb"],
-      "notes": "mac/: EXL3 4.08 bpw; measured on an Apple M5 Ultra, 96 GiB"
+      "hardware": [
+        "apple-m5-ultra-96gb"
+      ],
+      "notes": "mac/: EXL3 4.08 bpw, RC6 engine; measured on an Apple M5 Ultra, 96 GiB"
     }
   ],
   "benchmarks": [
@@ -32,8 +36,13 @@
       "context_capacity": 131072,
       "slots": 1,
       "rate_scope": "per-stream",
-      "decode": { "1": 335.7 },
-      "prefill": { "8k": 11100, "32k": 10380 },
+      "decode": {
+        "1": 335.7
+      },
+      "prefill": {
+        "8k": 11100,
+        "32k": 10380
+      },
       "notes": "r9700/README.md Speed, default serve (DFlash2), engine bench, greedy, code prompt. Same table: edit 520.9; --mtp-drafts 3 code/edit 220.7/399.1; plain 143.8 tok/s; long arm (kv=nvme) 400K prompt prefill 5,433 tok/s, decode 189.8 tok/s."
     },
     {
@@ -43,31 +52,49 @@
       "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0012 (rc3h)",
       "drafting": "dflash2",
       "rate_scope": "aggregate",
-      "decode": { "1": 201.2, "4": 315.9, "8": 445.4, "16": 536.0 },
+      "decode": {
+        "1": 201.2,
+        "4": 315.9,
+        "8": 445.4,
+        "16": 536.0
+      },
       "notes": "r9700/README.md Speed: total decode over 1/4/8/16 distinct prompts at once; with more than one request in flight decode runs plain. Same table: 16 streams same prompt 921.6, 16 distinct sent all at once (mean) 620.0 tok/s."
     },
     {
       "hardware": "apple-m5-ultra-96gb",
       "hardware_count": 1,
       "backend": "metal",
-      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0010",
-      "drafting": "mtp",
+      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0021 (RC6)",
+      "drafting": "auto",
       "context_capacity": 32768,
       "slots": 1,
       "rate_scope": "per-stream",
-      "decode": { "1": 185.9 },
-      "prefill": { "2k": 2909, "8k": 2733, "32k": 2649 },
-      "notes": "mac/README.md Engine bench, default serve (--mtp-drafts 3), code prompt (179.8 on the recipe's own check). Same table: plain decode 109.3 tok/s. Through LocalRouter: code with --drafter 188.5 tok/s."
+      "ttft_ms": "TBD-RC6",
+      "decode": {
+        "1": "TBD-RC6"
+      },
+      "prefill": {
+        "8k": "TBD-RC6",
+        "32k": "TBD-RC6",
+        "128k": "TBD-RC6"
+      },
+      "notes": "mac/README.md Engine bench, default serve (auto: --drafter + --mtp-drafts 4), code prompt, multi-prompt median. TBD-RC6: plain, MTP-3 and DFlash2 code; auto chat; 400K first token and decode."
     },
     {
       "hardware": "apple-m5-ultra-96gb",
       "hardware_count": 1,
       "backend": "metal",
-      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0010",
-      "drafting": "dflash2",
+      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0021 (RC6)",
+      "drafting": "auto",
       "rate_scope": "aggregate",
-      "decode": { "4": 356.0 },
-      "notes": "mac/README.md Engine bench: DFlash2 (--drafter), code, four streams, aggregate."
+      "decode": {
+        "1": "TBD-RC6",
+        "4": "TBD-RC6",
+        "8": "TBD-RC6",
+        "16": "TBD-RC6",
+        "32": "TBD-RC6"
+      },
+      "notes": "mac/README.md Concurrency: total decode over C distinct prompts at once, 32K profile. TBD-RC6."
     }
   ],
   "repo": "jayleaton/qwen4-35b-a3b-tensorfold"

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 12:00:00 +0700
-Subject: [PATCH 14/17] qwen4 metal: prompt passes on the tensor units
+Subject: [PATCH 14/21] qwen4 metal: prompt passes on the tensor units
 
 A prompt pass's forwards take the prompt kernels at every width, so a row's
 kernels no longer depend on how the prompt is cut into forwards; the prompt
@@ -46,7 +46,7 @@ idea only, no code copied.
 
 diff --git a/zig/kernels/metal/qwen4/attn_prefill.metal b/zig/kernels/metal/qwen4/attn_prefill.metal
 new file mode 100644
-index 0000000000..0f2ecc6f0b
+index 000000000..0f2ecc6f0
 --- /dev/null
 +++ b/zig/kernels/metal/qwen4/attn_prefill.metal
 @@ -0,0 +1,147 @@
@@ -198,7 +198,7 @@ index 0000000000..0f2ecc6f0b
 +  }
 +}
 diff --git a/zig/kernels/metal/qwen4/exl3_prefill.metal b/zig/kernels/metal/qwen4/exl3_prefill.metal
-index 0b352a6e49..9ddde8f186 100644
+index 0b352a6e4..9ddde8f18 100644
 --- a/zig/kernels/metal/qwen4/exl3_prefill.metal
 +++ b/zig/kernels/metal/qwen4/exl3_prefill.metal
 @@ -1,4 +1,5 @@
@@ -335,7 +335,7 @@ index 0b352a6e49..9ddde8f186 100644
 +  }
 +}
 diff --git a/zig/kernels/metal/qwen4/exl3_units_moe.metal b/zig/kernels/metal/qwen4/exl3_units_moe.metal
-index daf3e77f2f..784337458b 100644
+index daf3e77f2..784337458 100644
 --- a/zig/kernels/metal/qwen4/exl3_units_moe.metal
 +++ b/zig/kernels/metal/qwen4/exl3_units_moe.metal
 @@ -33,34 +33,89 @@ inline void q4m_select_row(LP LOGITS, device uint* PICK, device float* WEIGHT, d
@@ -452,7 +452,7 @@ index daf3e77f2f..784337458b 100644
    if (lane < slots) {
      const uint k = lane, pair = row * slots + k;
 diff --git a/zig/kernels/metal/qwen4/hc32_prefill.metal b/zig/kernels/metal/qwen4/hc32_prefill.metal
-index 832a9f5ae9..047818fd01 100644
+index 832a9f5ae..047818fd0 100644
 --- a/zig/kernels/metal/qwen4/hc32_prefill.metal
 +++ b/zig/kernels/metal/qwen4/hc32_prefill.metal
 @@ -66,6 +66,70 @@ inline void q4p_w8(const device half* p, thread half4& w0, thread half4& w1) {
@@ -574,7 +574,7 @@ index 832a9f5ae9..047818fd01 100644
 +  }
 +}
 diff --git a/zig/kernels/metal/qwen4/int8_dense.metal b/zig/kernels/metal/qwen4/int8_dense.metal
-index 09a4e33081..a858706706 100644
+index 09a4e3308..a85870670 100644
 --- a/zig/kernels/metal/qwen4/int8_dense.metal
 +++ b/zig/kernels/metal/qwen4/int8_dense.metal
 @@ -43,16 +43,25 @@ inline void q4i_decode(const device uchar* t, ushort lane, thread tfp::frag<half
@@ -612,7 +612,7 @@ index 09a4e33081..a858706706 100644
  
  // Group (64 outputs, job * blocks + 128-row block), simdgroup s rows 16 s ..: int32 sums a K group, scaled into SUMS.
 diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
-index b103150a85..a6777d0f96 100644
+index b103150a8..a6777d0f9 100644
 --- a/zig/src/families/qwen4/engine.zig
 +++ b/zig/src/families/qwen4/engine.zig
 @@ -194,6 +194,7 @@ pub fn Engine(comptime G: type) type {
@@ -646,7 +646,7 @@ index b103150a85..a6777d0f96 100644
          };
          pub const PromptDraw = LastRows;
 diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
-index ab6957ada2..d0d3b80d43 100644
+index ab6957ada..d0d3b80d4 100644
 --- a/zig/src/families/qwen4/gpu_ops.zig
 +++ b/zig/src/families/qwen4/gpu_ops.zig
 @@ -181,7 +181,7 @@ pub fn Ops(comptime G: type) type {
@@ -695,7 +695,7 @@ index ab6957ada2..d0d3b80d43 100644
                  .plane_gu = view(try o.scratch.take(2 * slots, c.hidden / 2, .f32)),
                  .sums_gu = view(try o.scratch.take(2 * slots, c.intermediate, .f32)),
 diff --git a/zig/src/families/qwen4/lane_snapshots.zig b/zig/src/families/qwen4/lane_snapshots.zig
-index 226134905a..a9bf3fc186 100644
+index 226134905..a9bf3fc18 100644
 --- a/zig/src/families/qwen4/lane_snapshots.zig
 +++ b/zig/src/families/qwen4/lane_snapshots.zig
 @@ -100,7 +100,8 @@ pub fn Hooks(comptime A: type, comptime PC: type) type {
@@ -709,7 +709,7 @@ index 226134905a..a9bf3fc186 100644
              snap.* = Snap.open(l.a, &slot.state, l.key, bytes(p, at)) catch |err| {
                  l.a.destroy(snap);
 diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
-index 103740063b..697827312c 100644
+index 103740063..697827312 100644
 --- a/zig/src/families/qwen4/lanes_adapter.zig
 +++ b/zig/src/families/qwen4/lanes_adapter.zig
 @@ -133,7 +133,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
@@ -731,7 +731,7 @@ index 103740063b..697827312c 100644
              l.e.backend.drain() catch |err| {
                  l.e.fail();
 diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
-index 78374a4ed6..e57c95221f 100644
+index 78374a4ed..e57c95221 100644
 --- a/zig/src/families/qwen4/metal_attention.zig
 +++ b/zig/src/families/qwen4/metal_attention.zig
 @@ -27,6 +27,7 @@ const copy_rows =
@@ -811,7 +811,7 @@ index 78374a4ed6..e57c95221f 100644
              e.barrier();
 diff --git a/zig/src/families/qwen4/metal_attention_prefill.zig b/zig/src/families/qwen4/metal_attention_prefill.zig
 new file mode 100644
-index 0000000000..9117bb2700
+index 000000000..9117bb270
 --- /dev/null
 +++ b/zig/src/families/qwen4/metal_attention_prefill.zig
 @@ -0,0 +1,30 @@
@@ -846,7 +846,7 @@ index 0000000000..9117bb2700
 +    try std.testing.expect(std.mem.indexOf(u8, text, "q4p_attn_parts") != null);
 +}
 diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
-index 65d3c06414..e5cabd731e 100644
+index 65d3c0641..e5cabd731 100644
 --- a/zig/src/families/qwen4/metal_gpu.zig
 +++ b/zig/src/families/qwen4/metal_gpu.zig
 @@ -36,8 +36,8 @@ pub fn Gpu(comptime M: type) type {
@@ -1093,7 +1093,7 @@ index 65d3c06414..e5cabd731e 100644
              var first: usize = 0;
              while (first < h.rows) : (first += step) {
 diff --git a/zig/src/families/qwen4/metal_hc32_prefill.zig b/zig/src/families/qwen4/metal_hc32_prefill.zig
-index 879ace1d2b..7d205d2c59 100644
+index 879ace1d2..7d205d2c5 100644
 --- a/zig/src/families/qwen4/metal_hc32_prefill.zig
 +++ b/zig/src/families/qwen4/metal_hc32_prefill.zig
 @@ -3,24 +3,33 @@ const std = @import("std");
@@ -1214,7 +1214,7 @@ index 879ace1d2b..7d205d2c59 100644
 +    try std.testing.expect(!takes(false, window) and takes(true, window));
  }
 diff --git a/zig/src/families/qwen4/metal_int8_dense.zig b/zig/src/families/qwen4/metal_int8_dense.zig
-index 5476ba4662..9c27c51955 100644
+index 5476ba466..9c27c5195 100644
 --- a/zig/src/families/qwen4/metal_int8_dense.zig
 +++ b/zig/src/families/qwen4/metal_int8_dense.zig
 @@ -1,11 +1,11 @@
@@ -1294,7 +1294,7 @@ index 5476ba4662..9c27c51955 100644
              e.setPipeline(k.pipes[2]);
              e.setBuffer(q, 0, 0);
 diff --git a/zig/src/families/qwen4/metal_ple.zig b/zig/src/families/qwen4/metal_ple.zig
-index 45915b09d3..1143146aa0 100644
+index 45915b09d..1143146aa 100644
 --- a/zig/src/families/qwen4/metal_ple.zig
 +++ b/zig/src/families/qwen4/metal_ple.zig
 @@ -67,11 +67,18 @@ pub fn Kernels(comptime metal: type) type {
@@ -1327,7 +1327,7 @@ index 45915b09d3..1143146aa0 100644
          }
      };
 diff --git a/zig/src/families/qwen4/metal_prefill.zig b/zig/src/families/qwen4/metal_prefill.zig
-index 395d79d7ed..73fbf2f502 100644
+index 395d79d7e..73fbf2f50 100644
 --- a/zig/src/families/qwen4/metal_prefill.zig
 +++ b/zig/src/families/qwen4/metal_prefill.zig
 @@ -3,12 +3,17 @@ const std = @import("std");
@@ -1486,7 +1486,7 @@ index 395d79d7ed..73fbf2f502 100644
              e = try stage.next(e, "moe_combine");
              declare(u, e);
 diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
-index d0e0c719d4..f78c721b56 100644
+index d0e0c719d..f78c721b5 100644
 --- a/zig/src/families/qwen4/native_host.zig
 +++ b/zig/src/families/qwen4/native_host.zig
 @@ -241,6 +241,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
@@ -1509,7 +1509,7 @@ index d0e0c719d4..f78c721b56 100644
              return switch (err) {
                  error.Qwen4Context => "the prompt and reply exceed --context",
 diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
-index 1aff943c02..eb96e58f8b 100644
+index 1aff943c0..eb96e58f8 100644
 --- a/zig/src/families/qwen4/qwen4.zig
 +++ b/zig/src/families/qwen4/qwen4.zig
 @@ -60,6 +60,7 @@ test {
@@ -1521,7 +1521,7 @@ index 1aff943c02..eb96e58f8b 100644
      _ = @import("cuda_node_test.zig");
      _ = @import("config_test.zig");
 diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
-index 17cd6c7aa7..20a4c2ee47 100644
+index 17cd6c7aa..20a4c2ee4 100644
 --- a/zig/src/platform/environment.zig
 +++ b/zig/src/platform/environment.zig
 @@ -301,7 +301,7 @@ const stock_rules = [_]Rule{

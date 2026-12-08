@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 12:00:00 +0700
-Subject: [PATCH 17/17] qwen4: the default prompt cache fits a whole long
+Subject: [PATCH 17/21] qwen4: the default prompt cache fits a whole long
  context
 
 Without --prompt-cache-gib the budget is at least one whole-context state
@@ -23,7 +23,7 @@ newest-first is unchanged.
  6 files changed, 46 insertions(+), 5 deletions(-)
 
 diff --git a/zig/src/core/lane_host_warm_test.zig b/zig/src/core/lane_host_warm_test.zig
-index 1effc5338c..b7c1c8b7e6 100644
+index 1effc5338..b7c1c8b7e 100644
 --- a/zig/src/core/lane_host_warm_test.zig
 +++ b/zig/src/core/lane_host_warm_test.zig
 @@ -267,11 +267,11 @@ test "a one-snapshot store keeps the warm pass's usable mark over an unusable en
@@ -41,7 +41,7 @@ index 1effc5338c..b7c1c8b7e6 100644
  }
  
 diff --git a/zig/src/core/prompt_cache_keep.zig b/zig/src/core/prompt_cache_keep.zig
-index 319203cea5..0fbe60ff70 100644
+index 319203cea..0fbe60ff7 100644
 --- a/zig/src/core/prompt_cache_keep.zig
 +++ b/zig/src/core/prompt_cache_keep.zig
 @@ -19,6 +19,17 @@ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*any
@@ -76,7 +76,7 @@ index 319203cea5..0fbe60ff70 100644
      while (s.entries.items.len > 0) {
          if (s.family.vtable.reuses) |f| if (s.entries.items.len < slots and (promised.bytes == 0 or s.held + bytes <= limit) and f(s.family.ptr, at)) break;
 diff --git a/zig/src/core/prompt_cache_newest_test.zig b/zig/src/core/prompt_cache_newest_test.zig
-index 7cfcc3a46f..d2c474c649 100644
+index 7cfcc3a46..d2c474c64 100644
 --- a/zig/src/core/prompt_cache_newest_test.zig
 +++ b/zig/src/core/prompt_cache_newest_test.zig
 @@ -100,3 +100,16 @@ test "newest cache: a re-rendered reply does not pin its equal-born endpoint as
@@ -97,7 +97,7 @@ index 7cfcc3a46f..d2c474c649 100644
 +    try std.testing.expectEqual(@as(u64, 0), s.counts.evicted);
 +}
 diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
-index 298bcf5222..46475eba07 100644
+index 298bcf522..46475eba0 100644
 --- a/zig/src/families/qwen4/native_host.zig
 +++ b/zig/src/families/qwen4/native_host.zig
 @@ -151,7 +151,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
@@ -113,7 +113,7 @@ index 298bcf5222..46475eba07 100644
              var digest: [32]u8 = undefined;
              std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
 diff --git a/zig/src/families/qwen4/snapshot.zig b/zig/src/families/qwen4/snapshot.zig
-index 2d2119f38c..b250a0a8bf 100644
+index 2d2119f38..b250a0a8b 100644
 --- a/zig/src/families/qwen4/snapshot.zig
 +++ b/zig/src/families/qwen4/snapshot.zig
 @@ -28,10 +28,17 @@ pub fn Snapshot(comptime B: type) type {
@@ -137,7 +137,7 @@ index 2d2119f38c..b250a0a8bf 100644
          /// Open queues no work. A failed capture leaves this owner available for close or a successful drain retry.
          pub fn open(a: std.mem.Allocator, s: *const State, key: [32]u8, budget: u64) !Self {
 diff --git a/zig/src/families/qwen4/state.zig b/zig/src/families/qwen4/state.zig
-index 647b7001cb..f2cfe4846e 100644
+index 647b7001c..f2cfe4846 100644
 --- a/zig/src/families/qwen4/state.zig
 +++ b/zig/src/families/qwen4/state.zig
 @@ -5,6 +5,7 @@ const layout_ = @import("state_layout.zig");

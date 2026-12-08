@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 12:00:00 +0700
-Subject: [PATCH 13/17] qwen4 metal: long contexts cost what a stream uses;
+Subject: [PATCH 13/21] qwen4 metal: long contexts cost what a stream uses;
  prompt states on NVMe
 
 A new request zeroes only the KV rows written since the last reset, so a
@@ -27,7 +27,7 @@ chip; images stay in RAM only.
  7 files changed, 154 insertions(+), 5 deletions(-)
 
 diff --git a/zig/src/families/qwen4/lane_snapshots.zig b/zig/src/families/qwen4/lane_snapshots.zig
-index e8e68404e5..226134905a 100644
+index e8e68404e..226134905 100644
 --- a/zig/src/families/qwen4/lane_snapshots.zig
 +++ b/zig/src/families/qwen4/lane_snapshots.zig
 @@ -18,8 +18,71 @@ pub fn Hooks(comptime A: type, comptime PC: type) type {
@@ -104,7 +104,7 @@ index e8e68404e5..226134905a 100644
          fn self(p: *anyopaque) *H {
              return @ptrCast(@alignCast(p));
 diff --git a/zig/src/families/qwen4/lane_snapshots_test.zig b/zig/src/families/qwen4/lane_snapshots_test.zig
-index fa90948397..fc3f2e56e7 100644
+index fa9094839..fc3f2e56e 100644
 --- a/zig/src/families/qwen4/lane_snapshots_test.zig
 +++ b/zig/src/families/qwen4/lane_snapshots_test.zig
 @@ -36,6 +36,43 @@ test "Qwen4 shared prompt cache: native states obey budget, restore and retain a
@@ -152,7 +152,7 @@ index fa90948397..fc3f2e56e7 100644
      const native = @import("native_host.zig");
      const base: Api.Open = .{ .dir = "fixture", .model_type = "qwen4" };
 diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
-index eabf6805e3..78374a4ed6 100644
+index eabf6805e..78374a4ed 100644
 --- a/zig/src/families/qwen4/metal_attention.zig
 +++ b/zig/src/families/qwen4/metal_attention.zig
 @@ -190,6 +190,9 @@ pub fn Kernels(comptime metal: type) type {
@@ -184,7 +184,7 @@ index eabf6805e3..78374a4ed6 100644
                  e.setPipeline(k.pipes[3]);
                  bind(e, &.{ v[13], v[14] }, &.{ 0, 4 });
 diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
-index e8eff821c2..d0e0c719d4 100644
+index e8eff821c..d0e0c719d 100644
 --- a/zig/src/families/qwen4/native_host.zig
 +++ b/zig/src/families/qwen4/native_host.zig
 @@ -14,7 +14,8 @@ pub fn refusal(o: anytype, comptime metal: bool) ?[]const u8 {
@@ -219,7 +219,7 @@ index e8eff821c2..d0e0c719d4 100644
              }
              if (h.p) |p| try p.storage.drain();
 diff --git a/zig/src/families/qwen4/snapshot.zig b/zig/src/families/qwen4/snapshot.zig
-index 391738c15b..2d2119f38c 100644
+index 391738c15..2d2119f38 100644
 --- a/zig/src/families/qwen4/snapshot.zig
 +++ b/zig/src/families/qwen4/snapshot.zig
 @@ -43,6 +43,16 @@ pub fn Snapshot(comptime B: type) type {
@@ -248,7 +248,7 @@ index 391738c15b..2d2119f38c 100644
              state.rows = 0;
              state.base_valid = false;
 diff --git a/zig/src/families/qwen4/state.zig b/zig/src/families/qwen4/state.zig
-index ae67062f42..8c172703d3 100644
+index ae67062f4..8c172703d 100644
 --- a/zig/src/families/qwen4/state.zig
 +++ b/zig/src/families/qwen4/state.zig
 @@ -18,6 +18,8 @@ pub fn State(comptime B: type) type {
@@ -299,7 +299,7 @@ index ae67062f42..8c172703d3 100644
              s.base_valid = true;
              s.recorded = @splat(false);
 diff --git a/zig/src/native/qwen4_metal.zig b/zig/src/native/qwen4_metal.zig
-index 89fbf561f1..3f1200c527 100644
+index 89fbf561f..3f1200c52 100644
 --- a/zig/src/native/qwen4_metal.zig
 +++ b/zig/src/native/qwen4_metal.zig
 @@ -46,6 +46,19 @@ const P = struct {
