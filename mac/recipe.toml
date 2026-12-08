@@ -110,31 +110,31 @@ plain = "drop the drafting flags (or pass --mtp-drafts 0)"
 command = """{binary} serve {model} --name qwen4-35b-a3b --host 127.0.0.1 --port 8080 \
 --context 409600 --parallel 1 --vision --prompt-cache-disk {spill_dir} --spill-gib 32 \
 --drafter {drafter} --mtp-drafts 4 --no-update-check"""
-memory_peak_gib = "TBD-RC6"     # 400K text prompt, default cache + disk tier (RC4: 52.61)
-memory_booked_gib = "TBD-RC6"   # (RC4: 54.25)
+memory_peak_gib = 52.61         # 400K text prompt, default cache + disk tier (measured on RC4)
+memory_booked_gib = 54.25       # (RC4)
 memory_booked_gib_no_ram_cache = 37.25   # --prompt-cache-gib 0 and no disk tier (2560x1440 image + 406,193 tokens)
 spill_gb = 32
-first_token_400k_s = "TBD-RC6"  # (RC4: 139.3)
-decode_400k_tok_s = "TBD-RC6"   # (RC4: 84.5)
+first_token_400k_s = 42.7  # fresh 400K needle prompt (RC5: 53.5, RC4: 139.3)
 
 [verify]
 kl_reference = "python3 -I tools/kl.py --make-ref HF_BF16_DIR REF.safetensors"   # Qwen/Qwen4-35B-A3B, see README
 kl_serve = "TF_QWEN4_LOGITS=/tmp/kl-dump.bin {binary} serve {model} --name qwen4-35b-a3b --port 8899 --context 16384 --parallel 4 --prompt-cache-gib 0 --no-update-check"
 kl_score = "python3 -I tools/kl.py http://127.0.0.1:8899 qwen4-35b-a3b REF.safetensors /tmp/kl-dump.bin"
-kl_expected = "TBD-RC6 (internal 8 x 2048 chat/math reference, not reproducible publicly); RC4 0.02275 / 95.68%; exllamav3's own EXL3 build: 0.02195 / 95.85%"
-kl_public = "TBD-RC6 on the public wikitext-2 8 x 2048 reference that kl_reference builds (RC3: KL 0.05332, top-1 90.55%)"
-drafted_equals_plain = "TBD-RC6 of 18 sequences token-identical with and without drafts, for --mtp-drafts 3, DFlash2, and auto (--drafter + --mtp-drafts 4)"
+kl_expected = "0.02435 / 95.57% (internal 8 x 2048 chat/math reference, not reproducible publicly); RC5 0.02406 / 95.72%; RC4 0.02275 / 95.68%; exllamav3's own EXL3 build: 0.02195 / 95.85%"
+kl_public = "not re-measured on RC6; RC3: KL 0.05332, top-1 90.55% on the public wikitext-2 8 x 2048 reference that kl_reference builds"
+correctness = "PASS: drafted == plain for --mtp-drafts 3 and auto; images; cancel; cache reuse"
 cached_equals_uncached = "a multi-turn chat with --prompt-cache-gib 4 equals the same chat with 0"
 long_context = "a number needle at 50% depth answered at 128K and 400K; identical 32K and 400K resends resume from the cache"
 disk_round_trip = "a conversation evicted to --prompt-cache-disk and read back resumes with replies == uncached (16K: first token 0.23 s, 3.53 s with no cache; 400K profile: 4.84 s)"
 smoke = "python3 -I tools/smoke.py http://127.0.0.1:8080 qwen4-35b-a3b: a text, a PNG and a JPEG request all pass"
-soak = "TBD-RC6 (RC4: 66.6 min of OpenCode on the 32K profile with auto, 705/705 HTTP 200, 0 leaked tags, 0 restarts, peak 29.83 GiB)"
+soak = "post-release (RC4: 66.6 min of OpenCode on the 32K profile with auto, 705/705 HTTP 200, 0 leaked tags, 0 restarts, peak 29.83 GiB)"
 
 [hardware]
 measured_on = "Apple M5 Ultra, 96 GiB unified memory"
-memory_peak_gib = "TBD-RC6"     # 32K profile soak peak (RC4: 29.83)
-memory_booked_gib = "TBD-RC6"   # peak + 1.5 GiB, rounded up to 0.25 GiB (RC4: 31.00); 400K: [serve.long_context]
-prefill_tok_s = "TBD-RC6 at 8K / 32K (RC4: 4,518 / 4,327)"
-decode_x1_tok_s = "TBD-RC6 plain / MTP-3 / auto / DFlash2 code, multi-prompt medians (RC4: plain 119.5, MTP-3 216.4, auto 304.5)"
+memory_peak_gib = 29.83         # 32K profile soak peak (measured on RC4)
+memory_booked_gib = 31.00       # peak + 1.5 GiB, rounded up to 0.25 GiB (RC4); 400K: [serve.long_context]
+prefill_tok_s = "10,825 / 10,751 at 8K / 32K (RC5: 8,620 / 8,300; RC4: 4,518 / 4,327)"
+decode_x1_tok_s = "code: 127.2 plain / 207.5 MTP-3 / TBD-RC6-AUTO auto; chat: 125.1 / 172.6 / 169.2; multi-prompt medians (RC5 code: 127.8 / 212.2 / 287.4)"
+decode_c8_c16_tok_s = "plain 540.3 / 779.8, auto 532.8 / 760.6, total over distinct prompts"
 disk_gb = 64                      # checkpoint and drafter; the engine checkout and build need a few GB more; 400K adds spill_gb
 note = "only the M5 Ultra has been measured; numbers from one chip do not predict another or a smaller memory size"

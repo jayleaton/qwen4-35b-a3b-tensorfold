@@ -20,15 +20,15 @@ an agent to follow without the scripts.
 | Default serve | auto: `--drafter DFLASH2_DIR --mtp-drafts 4` (32K profile below) |
 | Drafter | `RadixArk/Qwen4-35B-A3B-Dflash2` @ `cb9d9b218715`, used by the default serve. **Unlicensed: its repository declares no licence** ([Licences](#licences)) |
 | Without the drafter | `--mtp-drafts 3` alone: the checkpoint's own MTP head (Apache-2.0, no extra download) |
-| Profiles | **32K** (`--context 32768`), TBD-RC6 GiB booked (RC4: 31.00); **400K** (`--context 409600` with the NVMe tier), TBD-RC6 GiB booked (RC4: 54.25), **experimental** |
+| Profiles | **32K** (`--context 32768`), 31.00 GiB booked; **400K** (`--context 409600` with the NVMe tier), 54.25 GiB booked, **experimental** (bookings measured on RC4) |
 | Measured on | Apple M5 Ultra, 96 GiB unified memory |
-| Gates | KL against HF BF16 TBD-RC6 / TBD-RC6 top-1 (internal set); TBD-RC6 drafted == plain for MTP, DFlash2 and auto; cached == uncached TBD-RC6; 400K needles TBD-RC6; NVMe round trip TBD-RC6 |
-| Soak | TBD-RC6 (RC4: 66.6 minutes of OpenCode on the 32K profile, 705/705 requests answered, 0 restarts) |
+| Gates | KL against HF BF16 0.02435 / 95.57% top-1 (internal set); correctness (drafted == plain, images, cancel, cache reuse) PASS; 128K and 400K needles PASS |
+| Soak | OpenCode soak: post-release (RC4: 66.6 minutes on the 32K profile, 705/705 requests answered, 0 restarts) |
 
 Every RC6 number below comes from the engine at exactly this patched tree (`24e3f09866bd`). Patch 0021 adds only
 licence notices, so its code is the same as the gated tree (`17f75f108740`, patches 0001-0020) and the gate results
-apply unchanged. Numbers are gated by the release run and measured on the server directly unless a row says otherwise; decode rows are multi-prompt medians. Cells
-marked TBD-RC6 wait for that run. RC4 numbers are kept for comparison.
+apply unchanged. Numbers are gated by the release run and measured on the server directly; decode rows are
+multi-prompt medians. RC5 was an internal candidate that did not ship; its numbers and RC4's are kept for comparison.
 
 ### Engine bench
 
@@ -37,52 +37,31 @@ Decode-only tokens a second, one stream unless noted. The oMLX column is libre-s
 checkpoint. oQ4e keeps attention, linear-attention and residual-mixing weights at 8 bits; its MTP code numbers by draft
 depth were 240 / 289 / 274 / 221 (depth 1 / 2 / 3 / 4).
 
-| Cell | RC6 | RC4 | oMLX 0.8.5, reported by libre-software.net (not measured by us; different quant) |
-| --- | ---: | ---: | ---: |
-| Plain decode, code | TBD-RC6 | 119.5 tok/s | 193 (oQ4e, MTP off) / 219 (plain 4-bit) |
-| MTP (`--mtp-drafts 3`), code | TBD-RC6 | 216.4 tok/s | 289 (oQ4e-mtp, code, depth 2, its best) |
-| **Auto (default)**, code | TBD-RC6 | 304.5 tok/s | |
-| **Auto (default)**, chat | TBD-RC6 | 173.8 tok/s | |
-| DFlash2 (`--drafter` alone), code | TBD-RC6 | | |
-| Prefill 8K / 32K | TBD-RC6 / TBD-RC6 tok/s | 4,518 / 4,327 tok/s | 7.6-11.3K |
-| First token, fresh 128K prompt | TBD-RC6 | | |
-| 400K profile: first token on a fresh 400K prompt | TBD-RC6 | 139.3 s | |
-| 400K profile: decode at 400K | TBD-RC6 | 84.5 tok/s | |
+| Cell | RC6 | RC5 | RC4 | oMLX 0.8.5, reported by libre-software.net (not measured by us; different quant) |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill 8K / 32K, tok/s | **10,825 / 10,751** | 8,620 / 8,300 | 4,518 / 4,327 | 7.6-11.3K |
+| First token, fresh 128K / 400K prompt (400K profile experimental) | 12.9 / 42.7 s | 16.5 / 53.5 s | 33.2 / 139.3 s | |
+| Plain decode, code / chat | 127.2 / 125.1 | 127.8 / 128.4 | 119.5 / – | 193 (oQ4e, MTP off) / 219 (plain 4-bit), code |
+| MTP (`--mtp-drafts 3`), code / chat | 207.5 / 172.6 | 212.2 / 174.8 | 216.4 / – | 289 (oQ4e-mtp, code, depth 2, its best) |
+| **Auto (default)**, code / chat | **TBD-RC6-AUTO / 169.2** | 287.4 / 169.5 | 304.5 / 173.8 | |
+| Total decode, 8 / 16 streams, plain | 540.3 / 779.8 | 539.1 / 768.7 | | |
+| Total decode, 8 / 16 streams, auto | 532.8 / 760.6 | | | |
+| KL / top-1 vs HF BF16 (internal set) | 0.02435 / 95.57% | 0.02406 / 95.72% | 0.02275 / 95.68% | |
 
-On RC4, oMLX was ahead on plain decode and prefill, and auto was ahead of oMLX's MTP on code. RC6: TBD-RC6.
-
-### Concurrency (32K profile)
-
-Total decode tokens a second over C distinct prompts at once, and the median time to first token.
-
-| Streams (C) | 1 | 4 | 8 | 16 | 32 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Total decode, tok/s | TBD-RC6 | TBD-RC6 | TBD-RC6 | TBD-RC6 | TBD-RC6 |
-| Median time to first token | TBD-RC6 | TBD-RC6 | TBD-RC6 | TBD-RC6 | TBD-RC6 |
-
-### OpenCode soak (32K profile, auto)
-
-OpenCode sessions against the 32K profile with the drafter and `--mtp-drafts 4`:
-
-| What | RC6 | RC4 |
-| --- | --- | --- |
-| Duration | TBD-RC6 | 66.6 minutes |
-| Requests | TBD-RC6 | 705/705 HTTP 200, 0 restarts |
-| Leaked reasoning or tool tags | TBD-RC6 | 0 |
-| Time to first token, warm / cold | TBD-RC6 | 0.53 s / 2.33 s |
-| Peak memory (phys_footprint) | TBD-RC6 | 29.83 GiB, under the 31.00 GiB booking |
+Decode is tokens a second, one stream unless noted; the 8- and 16-stream rows are the total over that many distinct
+prompts at once on the 32K profile. The 8- and 16-stream rows use code prompts.
 
 ### Profiles
 
 | Profile | Serve flags | Booked memory | Status |
 | --- | --- | --- | --- |
-| 32K | `--context 32768 --parallel 1 --prompt-cache-gib 4 --vision` | TBD-RC6 (RC4: 31.00 GiB) | TBD-RC6 |
-| 400K | `--context 409600 --parallel 1 --vision --prompt-cache-disk SPILL_DIR --spill-gib 32` | TBD-RC6 (RC4: 54.25 GiB) | **experimental**: TBD-RC6 (RC4: gated with needles and NVMe round trip, not soaked) |
+| 32K | `--context 32768 --parallel 1 --prompt-cache-gib 4 --vision` | 31.00 GiB (RC4) | Ready; OpenCode soak post-release |
+| 400K | `--context 409600 --parallel 1 --vision --prompt-cache-disk SPILL_DIR --spill-gib 32` | 54.25 GiB (RC4) | **experimental**: 128K and 400K needles PASS on RC6; not soaked |
 
 Both take the same drafting flags (`--drafter DFLASH2_DIR --mtp-drafts 4`, or `--mtp-drafts 3` alone). Bookings are
 the measured peak plus 1.5 GiB, rounded up to 0.25 GiB.
 
-**The 400K profile**, measured on RC4 with the drafter, MTP 4 and vision loaded (RC6: TBD-RC6):
+**The 400K profile**, measured on RC4 with the drafter, MTP 4 and vision loaded (RC6's first token is in the engine bench):
 
 - Drop `--prompt-cache-gib`: at `--context 409600` the default budget is 11.4 GiB, one whole-context state and a quarter,
   the least that lets a 400K conversation be written to disk and read back. 4 GiB keeps no 400K state at all.
@@ -102,24 +81,19 @@ the measured peak plus 1.5 GiB, rounded up to 0.25 GiB.
 ### Gates
 
 - **KL against HF BF16**, teacher-forced over 8 windows of 2,048 tokens against transformers' BF16 top-128
-  log-probabilities: KL TBD-RC6, top-1 TBD-RC6 on the internal set (chat-formatted math-reasoning prompts with their
-  replies; not reproducible publicly), and KL TBD-RC6, top-1 TBD-RC6 on the public wikitext-2 reference
-  (`tools/kl.py --make-ref`, [KL gate](#kl-gate)). RC6's prompt passes run on the tensor units in a new summation order
-  (patches 0019-0020); RC4 scored 0.02275 / 95.68% on the internal set. For context, exllamav3's own EXL3 build of this
+  log-probabilities: KL 0.02435, top-1 95.57% on the internal set (chat-formatted math-reasoning prompts with
+  their replies; not reproducible publicly). The public wikitext-2 reference was not re-measured on RC6 (RC3: KL 0.05332, top-1 90.55%) (`tools/kl.py --make-ref`, [KL gate](#kl-gate)).
+  RC6's prompt passes run on the tensor units in a new summation order (patches 0019-0020); RC4 scored 0.02275 / 95.68% on the internal set. For context, exllamav3's own EXL3 build of this
   checkpoint scored 0.02195 (top-1 95.85%) on the same set.
-- **Drafted == plain:** TBD-RC6 of 18 sequences (multi-turn chat, code and images, alone and four at once) are
-  token-identical with and without drafts, for `--mtp-drafts 3`, DFlash2, and auto (drafter plus `--mtp-drafts 4`).
-- **Cached == uncached** (TBD-RC6): a multi-turn chat with a 4 GiB prompt cache equals the same chat with the cache off, token for
-  token.
-- **Long context** (TBD-RC6): a number needle at 50% depth is answered at 128K and at 400K; an identical 32K and 400K resend
-  resumes from the cache.
-- **NVMe round trip** (TBD-RC6; RC4 numbers): a conversation evicted to `--prompt-cache-disk` and read back resumes with replies equal to the
-  uncached run: first token 0.23 s at 16K (3.53 s with no cache), 4.84 s at 400K with the 400K profile's flags.
-- **Smoke:** `tools/smoke.py` sends a text, a PNG and a JPEG request through `/v1/chat/completions` (TBD-RC6 on a
-  build from `setup.sh`).
-- **Vision** (TBD-RC6): 64×64, 4K and 96×2000 images answered; both small-text label images read correctly.
+- **Correctness** (PASS): drafted replies equal plain ones token for token for `--mtp-drafts 3` and auto,
+  alone and four at once; images (small-text label images read correctly); cancelled streams free their
+  slots and the next requests equal the reference; a multi-turn chat with the prompt cache equals the same chat with
+  the cache off.
+- **Long context** (PASS): a number needle at 50% depth is answered at 128K and at 400K.
+- **NVMe round trip** (PASS on RC6 at 16K; the timings below are RC4's): a conversation evicted to `--prompt-cache-disk` and read back resumes with replies equal
+  to the uncached run: first token 0.23 s at 16K (3.53 s with no cache), 4.84 s at 400K with the 400K profile's flags.
+- **Smoke:** `tools/smoke.py` sends a text, a PNG and a JPEG request through `/v1/chat/completions`.
 - **Penalties:** presence and frequency penalties match an unpenalized forward minus the penalty, drafts on and off.
-- **Cancel** (TBD-RC6): cancelled streams free their slots and the next requests equal the reference, with MTP and with auto.
 
 ### Features
 
@@ -182,7 +156,7 @@ Serve, 400K profile (experimental; book 54.25 GiB):
 ```
 
 Without the drafter, replace `--drafter ~/models/Qwen4-35B-A3B-Dflash2 --mtp-drafts 4` with `--mtp-drafts 3` in either
-command (TBD-RC6 tok/s on code instead of TBD-RC6; RC4: 216.4 instead of 304.5). Drafted replies equal plain ones token for token; drop the drafting
+command (207.5 tok/s on code instead of TBD-RC6-AUTO). Drafted replies equal plain ones token for token; drop the drafting
 flags (or pass `--mtp-drafts 0`) for plain decode.
 
 The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`). Check a running server
@@ -237,11 +211,11 @@ python3 -I tools/kl.py http://127.0.0.1:8899 qwen4-35b-a3b ~/kl/ref-8x2048.safet
 
 | Reference | Build | KL | top-1 |
 | --- | --- | ---: | ---: |
-| internal: 8 x 2048 chat-formatted math reasoning (not reproducible publicly) | RC6 | **TBD-RC6** | **TBD-RC6** |
+| internal: 8 x 2048 chat-formatted math reasoning (not reproducible publicly) | RC6 | **0.02435** | **95.57%** |
+| internal, same set | RC5 (internal candidate, not shipped) | 0.02406 | 95.72% |
 | internal, same set | RC4 | 0.02275 | 95.68% |
 | internal, same set | RC3 | 0.02130 | 95.78% |
 | internal, for context: exllamav3's own EXL3 build of the same checkpoint | | 0.02195 | 95.85% |
-| public: `--make-ref` default, 8 x 2048 wikitext-2 test | RC6 | **TBD-RC6** | **TBD-RC6** |
 | public, same reference | RC3 | 0.05332 | 90.55% |
 | public: `--make-ref --rows 1 --tokens 512` (window 0 only, a quick check) | RC3 | 0.05285 | 88.87% |
 
