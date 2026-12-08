@@ -56,6 +56,11 @@ The 400K row ran with 19.5 GiB of host memory in use at peak (resident set) and 
 Thirty-two streams at a 4K context, plain: 1,057 tok/s total on one prompt and 763 tok/s on 32 distinct prompts
 (rc3m, same batch).
 
+Drafted, distinct prompts at once, total, greedy (rc3m, same batch; 2-16 at a 16K context, 32 at 4K): DFlash2
+340 / 335 / 499 / 631 / 765 tok/s at 2 / 4 / 8 / 16 / 32 (the second run agreed within 8%), and `--mtp-drafts 3`
+218 / 322 / 432 / 503 / 632 / 765 tok/s at 1 / 2 / 4 / 8 / 16 / 32 (one run). Past a few streams the drafts add
+little over plain, because the batch already fills the card. Every reply equals the same prompt served alone.
+
 Undervolt and clock results, if any, come later and are labelled separately: every number in this folder is stock.
 
 ## Gates
