@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 10:30:21 +0800
-Subject: [PATCH 01/10] qwen4 metal: serve the routed qwen4_moe EXL3 checkpoint
+Subject: [PATCH 01/23] qwen4 metal: serve the routed qwen4_moe EXL3 checkpoint
 
 Admits the qwen4_moe config with EXL3 recipes and serves Qwen4-35B-A3B in
 EXL3 on Metal: trellis projections and per-layer expert stacks placed from
@@ -84,7 +84,7 @@ dispatches. The new launches are registered with the kernel contract.
  create mode 100644 zig/src/families/qwen4/metal_units.zig
 
 diff --git a/docs/environment.md b/docs/environment.md
-index b0a40abaf3..7846873f8d 100644
+index b0a40abaf..7846873f8 100644
 --- a/docs/environment.md
 +++ b/docs/environment.md
 @@ -269,6 +269,8 @@ stops the start with the variable, the supplied text and the accepted forms.
@@ -97,7 +97,7 @@ index b0a40abaf3..7846873f8d 100644
  | `TF_FLASHNEXT_PREFILL_MTP_LEAN` | Exactly `0` or `1`; default off. For eligible lane-free prompt-only MTP rounds, `1` keeps only the KV/indexer caches, skips unread proposal work and graph capture, and bounds each prompt piece by 3,072 rows and one quarter of the admitted scratch capacity; capacity permitting, pieces remain wider than the default 256 rows |
  | `TF_FLASHNEXT_DRAFTS` | Whole draft count; default 6, then clamped to 1 through 15 |
 diff --git a/zig/kernels/metal/core/weight_only.h b/zig/kernels/metal/core/weight_only.h
-index a81d29ba54..549a41a643 100644
+index a81d29ba5..549a41a64 100644
 --- a/zig/kernels/metal/core/weight_only.h
 +++ b/zig/kernels/metal/core/weight_only.h
 @@ -36,6 +36,7 @@ TF_INLINE float tf_wo_weight(TF_DATA const unsigned char* w, TF_DATA const unsig
@@ -110,7 +110,7 @@ index a81d29ba54..549a41a643 100644
          const unsigned code = (w[at / 2] >> ((at & 1) * 4)) & 15;
 diff --git a/zig/kernels/metal/qwen4/exl3_moe.metal b/zig/kernels/metal/qwen4/exl3_moe.metal
 new file mode 100644
-index 0000000000..57f88f64cb
+index 000000000..57f88f64c
 --- /dev/null
 +++ b/zig/kernels/metal/qwen4/exl3_moe.metal
 @@ -0,0 +1,89 @@
@@ -205,7 +205,7 @@ index 0000000000..57f88f64cb
 +}
 diff --git a/zig/kernels/metal/qwen4/exl3_units.metal b/zig/kernels/metal/qwen4/exl3_units.metal
 new file mode 100644
-index 0000000000..4fd86cb8b7
+index 000000000..4fd86cb8b
 --- /dev/null
 +++ b/zig/kernels/metal/qwen4/exl3_units.metal
 @@ -0,0 +1,303 @@
@@ -514,7 +514,7 @@ index 0000000000..4fd86cb8b7
 +}
 diff --git a/zig/kernels/metal/qwen4/exl3_units_moe.metal b/zig/kernels/metal/qwen4/exl3_units_moe.metal
 new file mode 100644
-index 0000000000..fcf7cd7d06
+index 000000000..fcf7cd7d0
 --- /dev/null
 +++ b/zig/kernels/metal/qwen4/exl3_units_moe.metal
 @@ -0,0 +1,191 @@
@@ -711,7 +711,7 @@ index 0000000000..fcf7cd7d06
 +}
 diff --git a/zig/kernels/metal/qwen4/hc32.metal b/zig/kernels/metal/qwen4/hc32.metal
 new file mode 100644
-index 0000000000..5aae61be48
+index 000000000..5aae61be4
 --- /dev/null
 +++ b/zig/kernels/metal/qwen4/hc32.metal
 @@ -0,0 +1,139 @@
@@ -855,7 +855,7 @@ index 0000000000..5aae61be48
 +  else reinterpret_cast<device bfloat*>(H)[i] = bfloat(v);
 +}
 diff --git a/zig/qwen4_core_metal.zig b/zig/qwen4_core_metal.zig
-index 5189208e16..40ce672233 100644
+index 5189208e1..40ce67223 100644
 --- a/zig/qwen4_core_metal.zig
 +++ b/zig/qwen4_core_metal.zig
 @@ -6,6 +6,7 @@ pub const Checkpoint = checkpoint.Checkpoint;
@@ -868,7 +868,7 @@ index 5189208e16..40ce672233 100644
  pub const hc_activation_metal_adapter = owner.hc_activation_metal_adapter;
 diff --git a/zig/src/core/contract/qwen4_units_records.zig b/zig/src/core/contract/qwen4_units_records.zig
 new file mode 100644
-index 0000000000..6f2304bc67
+index 000000000..6f2304bc6
 --- /dev/null
 +++ b/zig/src/core/contract/qwen4_units_records.zig
 @@ -0,0 +1,25 @@
@@ -898,7 +898,7 @@ index 0000000000..6f2304bc67
 +};
 +pub const metal = hc32 ++ units;
 diff --git a/zig/src/core/contract/registry_joins.zig b/zig/src/core/contract/registry_joins.zig
-index fa70ae7a8e..41e038c819 100644
+index fa70ae7a8..41e038c81 100644
 --- a/zig/src/core/contract/registry_joins.zig
 +++ b/zig/src/core/contract/registry_joins.zig
 @@ -114,6 +114,7 @@ pub const all_metal = @import("penalties_records.zig").records ++
@@ -910,7 +910,7 @@ index fa70ae7a8e..41e038c819 100644
      @import("q27_stack_records.zig").records ++
      @import("lfm2_records.zig").records ++
 diff --git a/zig/src/core/contract/weight_only.zig b/zig/src/core/contract/weight_only.zig
-index fb6d3af9ff..41a66d8b24 100644
+index fb6d3af9f..41a66d8b2 100644
 --- a/zig/src/core/contract/weight_only.zig
 +++ b/zig/src/core/contract/weight_only.zig
 @@ -5,11 +5,12 @@ const quant = @import("../quant/quant.zig");
@@ -953,7 +953,7 @@ index fb6d3af9ff..41a66d8b24 100644
              .nvfp4 => blk: {
                  const code: u4 = @truncate(f.weight[at / 2] >> @as(u3, @intCast((at % 2) * 4)));
 diff --git a/zig/src/core/weight_only.zig b/zig/src/core/weight_only.zig
-index a1c5ba802d..9c916401d0 100644
+index a1c5ba802..9c916401d 100644
 --- a/zig/src/core/weight_only.zig
 +++ b/zig/src/core/weight_only.zig
 @@ -1,6 +1,6 @@
@@ -983,7 +983,7 @@ index a1c5ba802d..9c916401d0 100644
              .mlx8, .fp8 => nk,
          },
 diff --git a/zig/src/families/flashnext/forward_graph.zig b/zig/src/families/flashnext/forward_graph.zig
-index 39f7463c9e..6c4fd9e7f1 100644
+index 39f7463c9..6c4fd9e7f 100644
 --- a/zig/src/families/flashnext/forward_graph.zig
 +++ b/zig/src/families/flashnext/forward_graph.zig
 @@ -51,6 +51,11 @@ fn Mixed(comptime O: type) type {
@@ -999,7 +999,7 @@ index 39f7463c9e..6c4fd9e7f1 100644
      const down = try o.hcProject(layer, boundary, .down, normed);
      const low = try o.hcActivate(down, g.streams);
 diff --git a/zig/src/families/qwen4/batch_state.zig b/zig/src/families/qwen4/batch_state.zig
-index f8afe5e4c3..aa2017f9f3 100644
+index f8afe5e4c..aa2017f9f 100644
 --- a/zig/src/families/qwen4/batch_state.zig
 +++ b/zig/src/families/qwen4/batch_state.zig
 @@ -12,7 +12,7 @@ pub fn Batch(comptime S: type) type {
@@ -1012,7 +1012,7 @@ index f8afe5e4c3..aa2017f9f3 100644
                  total = try std.math.add(usize, total, item.tokens.len);
              }
 diff --git a/zig/src/families/qwen4/config.zig b/zig/src/families/qwen4/config.zig
-index 0c1f37fc64..25dfe95d76 100644
+index 0c1f37fc6..25dfe95d7 100644
 --- a/zig/src/families/qwen4/config.zig
 +++ b/zig/src/families/qwen4/config.zig
 @@ -2,6 +2,10 @@
@@ -1112,7 +1112,7 @@ index 0c1f37fc64..25dfe95d76 100644
      if (c.streams <= 1) return p.reject("hc_count");
 diff --git a/zig/src/families/qwen4/config_moe_test.zig b/zig/src/families/qwen4/config_moe_test.zig
 new file mode 100644
-index 0000000000..ef4cc4421e
+index 000000000..ef4cc4421
 --- /dev/null
 +++ b/zig/src/families/qwen4/config_moe_test.zig
 @@ -0,0 +1,71 @@
@@ -1188,7 +1188,7 @@ index 0000000000..ef4cc4421e
 +    try std.testing.expectEqualStrings("num_experts", p.name());
 +}
 diff --git a/zig/src/families/qwen4/device_weights.zig b/zig/src/families/qwen4/device_weights.zig
-index 55a3fbad14..8e93388925 100644
+index 55a3fbad1..8e9338892 100644
 --- a/zig/src/families/qwen4/device_weights.zig
 +++ b/zig/src/families/qwen4/device_weights.zig
 @@ -6,6 +6,8 @@ const Reader = @import("reader.zig").Reader;
@@ -1323,7 +1323,7 @@ index 55a3fbad14..8e93388925 100644
                          const code = (w.bytes[at * bits / 8] >> @as(u3, @intCast((at * bits) % 8))) & (if (bits == 4) @as(u8, 15) else 255);
                          const g = id * (width / recipe.group) + i / recipe.group;
 diff --git a/zig/src/families/qwen4/device_weights_test.zig b/zig/src/families/qwen4/device_weights_test.zig
-index e612208a7b..9a8b4a2f6e 100644
+index e612208a7..9a8b4a2f6 100644
 --- a/zig/src/families/qwen4/device_weights_test.zig
 +++ b/zig/src/families/qwen4/device_weights_test.zig
 @@ -105,7 +105,7 @@ test "Qwen4 placement: real MLX4 MLX8 FP8 and NVFP4 storage retains A16 maps and
@@ -1336,7 +1336,7 @@ index e612208a7b..9a8b4a2f6e 100644
          try std.testing.expect(model.layers[0].attention.norm.centered);
          try std.testing.expect(model.layers[0].attention.norm.prepared);
 diff --git a/zig/src/families/qwen4/draw_recording_test.zig b/zig/src/families/qwen4/draw_recording_test.zig
-index 9737d7c2b7..f816ee66d5 100644
+index 9737d7c2b..f816ee66d 100644
 --- a/zig/src/families/qwen4/draw_recording_test.zig
 +++ b/zig/src/families/qwen4/draw_recording_test.zig
 @@ -50,7 +50,7 @@ const R = struct {
@@ -1381,7 +1381,7 @@ index 9737d7c2b7..f816ee66d5 100644
          try t.expectError(error.PlantedDrawPipeline, D.load(a, &b, 33, 4, 2));
          try t.expectEqual(input.bytes.len, b.held);
 diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
-index 6101f935b5..9682e0982c 100644
+index 6101f935b..9682e0982 100644
 --- a/zig/src/families/qwen4/engine.zig
 +++ b/zig/src/families/qwen4/engine.zig
 @@ -64,14 +64,17 @@ pub fn Engine(comptime G: type) type {
@@ -1428,7 +1428,7 @@ index 6101f935b5..9682e0982c 100644
          pub fn keep(e: *Self, slot: *Slot, count: usize) !void {
 diff --git a/zig/src/families/qwen4/exl3_placed.zig b/zig/src/families/qwen4/exl3_placed.zig
 new file mode 100644
-index 0000000000..922ff89a9d
+index 000000000..922ff89a9
 --- /dev/null
 +++ b/zig/src/families/qwen4/exl3_placed.zig
 @@ -0,0 +1,108 @@
@@ -1542,7 +1542,7 @@ index 0000000000..922ff89a9d
 +}
 diff --git a/zig/src/families/qwen4/exl3_stored.zig b/zig/src/families/qwen4/exl3_stored.zig
 new file mode 100644
-index 0000000000..52f6c5f5a0
+index 000000000..52f6c5f5a
 --- /dev/null
 +++ b/zig/src/families/qwen4/exl3_stored.zig
 @@ -0,0 +1,124 @@
@@ -1671,7 +1671,7 @@ index 0000000000..52f6c5f5a0
 +    try std.testing.expectEqualStrings("m.mlp.shared_expert.down_proj", try expert(&b, "m.mlp", 256, 256, "down_proj"));
 +}
 diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
-index fe060ffae7..bee500ed56 100644
+index fe060ffae..bee500ed5 100644
 --- a/zig/src/families/qwen4/gpu_ops.zig
 +++ b/zig/src/families/qwen4/gpu_ops.zig
 @@ -10,6 +10,7 @@ pub fn Ops(comptime G: type) type {
@@ -1873,7 +1873,7 @@ index fe060ffae7..bee500ed56 100644
          /// Every boundary writes the persistent residual in place before temporary ranges can be reused.
          pub fn finishLayer(o: *Self, h: Tensor) !void {
 diff --git a/zig/src/families/qwen4/graph.zig b/zig/src/families/qwen4/graph.zig
-index c8144e682d..dc8c583d1d 100644
+index c8144e682..dc8c583d1 100644
 --- a/zig/src/families/qwen4/graph.zig
 +++ b/zig/src/families/qwen4/graph.zig
 @@ -11,14 +11,14 @@ pub fn layers(c: *const cfg.Config, out: []Layer) ![]const Layer {
@@ -1894,7 +1894,7 @@ index c8144e682d..dc8c583d1d 100644
          if (l.kind != kind or l.ple != c.ple[i]) return error.WrongLayerLayout;
      }
 diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
-index 355822a130..1399da1898 100644
+index 355822a13..1399da189 100644
 --- a/zig/src/families/qwen4/lanes_adapter.zig
 +++ b/zig/src/families/qwen4/lanes_adapter.zig
 @@ -41,7 +41,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
@@ -1925,7 +1925,7 @@ index 355822a130..1399da1898 100644
              try l.d.draw(x, l.outputOffset(lane), &.{pos}, s.sampling, bits);
              try l.e.gpu.submit();
 diff --git a/zig/src/families/qwen4/limits_sources.zig b/zig/src/families/qwen4/limits_sources.zig
-index 2f1e8d6e46..5e85234edb 100644
+index 2f1e8d6e4..5e85234ed 100644
 --- a/zig/src/families/qwen4/limits_sources.zig
 +++ b/zig/src/families/qwen4/limits_sources.zig
 @@ -16,6 +16,12 @@ pub fn source(a: std.mem.Allocator, label: []const u8) ![]u8 {
@@ -1943,7 +1943,7 @@ index 2f1e8d6e46..5e85234edb 100644
      if (std.mem.startsWith(u8, label, "qwen4-native gdn-")) return @import("../flashnext/hybrid_sources.zig").Gdn.metal(a, @embedFile("../../../kernels/metal/decode/fn_gdn.metal"), @embedFile("../../../kernels/metal/flashnext/q4_gdn_step_af87f500308a9afb.metal"), 16, 48, std.mem.indexOf(u8, label, "gdn-sigmoid ") != null);
 diff --git a/zig/src/families/qwen4/logit_dump.zig b/zig/src/families/qwen4/logit_dump.zig
 new file mode 100644
-index 0000000000..fd3b9ddb97
+index 000000000..fd3b9ddb9
 --- /dev/null
 +++ b/zig/src/families/qwen4/logit_dump.zig
 @@ -0,0 +1,82 @@
@@ -2030,7 +2030,7 @@ index 0000000000..fd3b9ddb97
 +    return @bitCast(bits << 16);
 +}
 diff --git a/zig/src/families/qwen4/metal_draw.zig b/zig/src/families/qwen4/metal_draw.zig
-index 0ef1bda086..c8c4282017 100644
+index 0ef1bda08..c8c428201 100644
 --- a/zig/src/families/qwen4/metal_draw.zig
 +++ b/zig/src/families/qwen4/metal_draw.zig
 @@ -4,11 +4,34 @@ const edit = @import("../flashnext/geometry_source.zig");
@@ -2148,7 +2148,7 @@ index 0ef1bda086..c8c4282017 100644
              if (active) {
 diff --git a/zig/src/families/qwen4/metal_exl3.zig b/zig/src/families/qwen4/metal_exl3.zig
 new file mode 100644
-index 0000000000..c31acd8fdf
+index 000000000..c31acd8fd
 --- /dev/null
 +++ b/zig/src/families/qwen4/metal_exl3.zig
 @@ -0,0 +1,158 @@
@@ -2311,7 +2311,7 @@ index 0000000000..c31acd8fdf
 +    };
 +}
 diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
-index 1d8bb5680b..5e4687916a 100644
+index 1d8bb5680..5e4687916 100644
 --- a/zig/src/families/qwen4/metal_gpu.zig
 +++ b/zig/src/families/qwen4/metal_gpu.zig
 @@ -11,9 +11,12 @@ pub fn Gpu(comptime M: type) type {
@@ -2578,7 +2578,7 @@ index 1d8bb5680b..5e4687916a 100644
  }
 diff --git a/zig/src/families/qwen4/metal_hc32.zig b/zig/src/families/qwen4/metal_hc32.zig
 new file mode 100644
-index 0000000000..c057be41c8
+index 000000000..c057be41c
 --- /dev/null
 +++ b/zig/src/families/qwen4/metal_hc32.zig
 @@ -0,0 +1,87 @@
@@ -2671,7 +2671,7 @@ index 0000000000..c057be41c8
 +}
 diff --git a/zig/src/families/qwen4/metal_op_time.zig b/zig/src/families/qwen4/metal_op_time.zig
 new file mode 100644
-index 0000000000..5e36d56b3c
+index 000000000..5e36d56b3
 --- /dev/null
 +++ b/zig/src/families/qwen4/metal_op_time.zig
 @@ -0,0 +1,178 @@
@@ -2854,7 +2854,7 @@ index 0000000000..5e36d56b3c
 +    };
 +}
 diff --git a/zig/src/families/qwen4/metal_storage.zig b/zig/src/families/qwen4/metal_storage.zig
-index 3788b2b652..a41f61d734 100644
+index 3788b2b65..a41f61d73 100644
 --- a/zig/src/families/qwen4/metal_storage.zig
 +++ b/zig/src/families/qwen4/metal_storage.zig
 @@ -54,6 +54,14 @@ pub fn Backend(comptime metal: type) type {
@@ -2874,7 +2874,7 @@ index 3788b2b652..a41f61d734 100644
              try self.span(to, offset, bytes.len);
 diff --git a/zig/src/families/qwen4/metal_units.zig b/zig/src/families/qwen4/metal_units.zig
 new file mode 100644
-index 0000000000..5a96f93323
+index 000000000..5a96f9332
 --- /dev/null
 +++ b/zig/src/families/qwen4/metal_units.zig
 @@ -0,0 +1,325 @@
@@ -3204,7 +3204,7 @@ index 0000000000..5a96f93323
 +/// A dense trellis matrix as the units see it: its trellis buffer's GPU address names its descriptor.
 +pub const Mat = struct { trellis: u64, n: usize, k: usize };
 diff --git a/zig/src/families/qwen4/model.zig b/zig/src/families/qwen4/model.zig
-index 821cd82eaa..ba4a3f5cc9 100644
+index 821cd82ea..ba4a3f5cc 100644
 --- a/zig/src/families/qwen4/model.zig
 +++ b/zig/src/families/qwen4/model.zig
 @@ -13,7 +13,9 @@ pub fn Model(comptime B: type) type {
@@ -3229,7 +3229,7 @@ index 821cd82eaa..ba4a3f5cc9 100644
                          .linear_attention => .{ .linear = try loader.linear(stem) },
                          .indexed_attention => .{ .indexed = try loader.indexed(stem) },
 diff --git a/zig/src/families/qwen4/native_admission.zig b/zig/src/families/qwen4/native_admission.zig
-index 4a21dc0125..b824148a55 100644
+index 4a21dc012..b824148a5 100644
 --- a/zig/src/families/qwen4/native_admission.zig
 +++ b/zig/src/families/qwen4/native_admission.zig
 @@ -9,6 +9,9 @@ pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geome
@@ -3306,7 +3306,7 @@ index 4a21dc0125..b824148a55 100644
  };
  
 diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
-index ad8543d16c..1addec5ac4 100644
+index ad8543d16..1addec5ac 100644
 --- a/zig/src/families/qwen4/native_host.zig
 +++ b/zig/src/families/qwen4/native_host.zig
 @@ -1,7 +1,7 @@
@@ -3377,7 +3377,7 @@ index ad8543d16c..1addec5ac4 100644
              h.host.explain = .{ .ctx = h, .text = explain };
              h.host.cache = if (cache > 0) &h.store else null;
 diff --git a/zig/src/families/qwen4/quant.zig b/zig/src/families/qwen4/quant.zig
-index ec02e5e157..35c9f9db9c 100644
+index ec02e5e15..35c9f9db9 100644
 --- a/zig/src/families/qwen4/quant.zig
 +++ b/zig/src/families/qwen4/quant.zig
 @@ -2,15 +2,16 @@
@@ -3431,7 +3431,7 @@ index ec02e5e157..35c9f9db9c 100644
      try f.known(o, &.{ "quant_algo", "group_size", "weight_scale_encoding" }, p);
      return modelopt(o, p);
 diff --git a/zig/src/families/qwen4/qwen4.zig b/zig/src/families/qwen4/qwen4.zig
-index b7684ff15b..efddcfea04 100644
+index b7684ff15..efddcfea0 100644
 --- a/zig/src/families/qwen4/qwen4.zig
 +++ b/zig/src/families/qwen4/qwen4.zig
 @@ -57,6 +57,9 @@ test {
@@ -3445,7 +3445,7 @@ index b7684ff15b..efddcfea04 100644
      _ = @import("graph_test.zig");
      _ = @import("reader_test.zig");
 diff --git a/zig/src/families/qwen4/reader.zig b/zig/src/families/qwen4/reader.zig
-index 3caf69e75c..103c675e03 100644
+index 3caf69e75..103c675e0 100644
 --- a/zig/src/families/qwen4/reader.zig
 +++ b/zig/src/families/qwen4/reader.zig
 @@ -17,6 +17,8 @@ pub const Reader = struct {
@@ -3458,7 +3458,7 @@ index 3caf69e75c..103c675e03 100644
          errdefer if (!transferred) header.deinit(a);
          for (ck.files.items) |file| {
 diff --git a/zig/src/families/qwen4/snapshot.zig b/zig/src/families/qwen4/snapshot.zig
-index 5c18916379..08143d910c 100644
+index 5c1891637..08143d910 100644
 --- a/zig/src/families/qwen4/snapshot.zig
 +++ b/zig/src/families/qwen4/snapshot.zig
 @@ -19,8 +19,16 @@ pub fn Snapshot(comptime B: type) type {
@@ -3515,7 +3515,7 @@ index 5c18916379..08143d910c 100644
      };
  }
 diff --git a/zig/src/families/qwen4/snapshot_test.zig b/zig/src/families/qwen4/snapshot_test.zig
-index 02ebc34bd9..0a20845fba 100644
+index 02ebc34bd..0a20845fb 100644
 --- a/zig/src/families/qwen4/snapshot_test.zig
 +++ b/zig/src/families/qwen4/snapshot_test.zig
 @@ -102,3 +102,31 @@ test "Qwen4 prompt state: a full prompt includes its own last logits, with no ta
@@ -3551,7 +3551,7 @@ index 02ebc34bd9..0a20845fba 100644
 +    for (buffer, 0..) |byte, i| try std.testing.expectEqual(@as(u8, @truncate(i *% 7 + 1)), byte);
 +}
 diff --git a/zig/src/families/qwen4/source_test.zig b/zig/src/families/qwen4/source_test.zig
-index b3e2109da5..3c0a02c7ff 100644
+index b3e2109da..3c0a02c7f 100644
 --- a/zig/src/families/qwen4/source_test.zig
 +++ b/zig/src/families/qwen4/source_test.zig
 @@ -274,3 +274,17 @@ test "Qwen4 native resource sources: every registered launch resolves its actual
@@ -3573,7 +3573,7 @@ index b3e2109da5..3c0a02c7ff 100644
 +    try std.testing.expectEqual(@as(usize, 16), seen);
 +}
 diff --git a/zig/src/families/qwen4/state.zig b/zig/src/families/qwen4/state.zig
-index 13f7d60b8a..6919198875 100644
+index 13f7d60b8..691919887 100644
 --- a/zig/src/families/qwen4/state.zig
 +++ b/zig/src/families/qwen4/state.zig
 @@ -14,6 +14,8 @@ pub fn State(comptime B: type) type {
@@ -3641,7 +3641,7 @@ index 13f7d60b8a..6919198875 100644
              try s.backend.copy(s.buffer, s.layout.kv_bytes, s.buffer, s.layout.kv_bytes + source * s.layout.state_bytes, s.layout.state_bytes);
              s.pos = s.base_pos + count;
 diff --git a/zig/src/families/qwen4/state_test.zig b/zig/src/families/qwen4/state_test.zig
-index b896bf717d..5dd49875d7 100644
+index b896bf717..5dd49875d 100644
 --- a/zig/src/families/qwen4/state_test.zig
 +++ b/zig/src/families/qwen4/state_test.zig
 @@ -115,3 +115,26 @@ test "Qwen4 frames: missing rows, cancellation, phase, capacity and failed drain
@@ -3672,7 +3672,7 @@ index b896bf717d..5dd49875d7 100644
 +    try stateIs(&s, 26);
 +}
 diff --git a/zig/src/families/qwen4/weights.zig b/zig/src/families/qwen4/weights.zig
-index c1e5b4923e..a86bb3c88c 100644
+index c1e5b4923..a86bb3c88 100644
 --- a/zig/src/families/qwen4/weights.zig
 +++ b/zig/src/families/qwen4/weights.zig
 @@ -4,6 +4,7 @@ const cfg = @import("config.zig");
@@ -3793,7 +3793,7 @@ index c1e5b4923e..a86bb3c88c 100644
              .fp8 => &.{ "weight", "weight_scale" },
              .nvfp4 => &.{ "weight", "weight_scale", "weight_scale_2" },
 diff --git a/zig/src/metal/command.zig b/zig/src/metal/command.zig
-index 0b5e3dbb25..188b2d1245 100644
+index 0b5e3dbb2..188b2d124 100644
 --- a/zig/src/metal/command.zig
 +++ b/zig/src/metal/command.zig
 @@ -81,6 +81,10 @@ pub const Queue = struct {
@@ -3846,7 +3846,7 @@ index 0b5e3dbb25..188b2d1245 100644
          if (self.slot()) |s| s.dispatched(self.id);
      }
 diff --git a/zig/src/metal/metal.zig b/zig/src/metal/metal.zig
-index f75be52263..2a6321cf93 100644
+index f75be5226..2a6321cf9 100644
 --- a/zig/src/metal/metal.zig
 +++ b/zig/src/metal/metal.zig
 @@ -16,6 +16,7 @@ pub const CompileOptions = @import("library.zig").CompileOptions;
@@ -3858,7 +3858,7 @@ index f75be52263..2a6321cf93 100644
  pub const CommandBuffer = @import("command.zig").CommandBuffer;
  pub const ComputeEncoder = @import("command.zig").ComputeEncoder;
 diff --git a/zig/src/native/metal.zig b/zig/src/native/metal.zig
-index e21dd5ceec..220278febd 100644
+index e21dd5cee..220278feb 100644
 --- a/zig/src/native/metal.zig
 +++ b/zig/src/native/metal.zig
 @@ -44,7 +44,7 @@ const affine_widths = blk: {
@@ -3879,7 +3879,7 @@ index e21dd5ceec..220278febd 100644
      if (std.mem.eql(u8, o.model_type, "hy_v4_flash")) return @import("hy4_metal.zig").open(a, gpa, io, o, problem);
      const dense = q27_eng.isSenseNova(o.model_type) or q27_eng.ownsQwen27(a, io, o.model_type, o.dir);
 diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
-index 15328b0afd..19198c47a1 100644
+index 15328b0af..19198c47a 100644
 --- a/zig/src/platform/environment.zig
 +++ b/zig/src/platform/environment.zig
 @@ -299,6 +299,8 @@ const stock_rules = [_]Rule{
@@ -3892,7 +3892,7 @@ index 15328b0afd..19198c47a1 100644
      .{ .name = "TF_FLASHNEXT_PREFILL_MTP_LEAN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 keeps only MTP KV/indexer caches during prefill)" },
      .{ .name = "TF_FLASHNEXT_DRAFTS", .scope = .flashnext, .kind = .size, .forms = "a whole draft count from 0 to the native size maximum (default 6; clamped to 1 through 15)" },
 diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
-index 4152b3a677..85d3aa719a 100644
+index 4152b3a67..85d3aa719 100644
 --- a/zig/src/platform/environment_valid_cases.zig
 +++ b/zig/src/platform/environment_valid_cases.zig
 @@ -297,6 +297,8 @@ pub const valid = [_]Case{
@@ -3905,7 +3905,7 @@ index 4152b3a677..85d3aa719a 100644
      .{ .name = "TF_Q35_DFLASH_TRACE", .raw = "/fixture/dflash/trace.jsonl", .n = 0 },
      .{ .name = "TF_LORA_CACHE_MIB", .raw = "4096", .n = 4096 },
 diff --git a/zig/tests/contract/metal_limits.zig b/zig/tests/contract/metal_limits.zig
-index a550db9de7..ed7824ed03 100644
+index a550db9de..ed7824ed0 100644
 --- a/zig/tests/contract/metal_limits.zig
 +++ b/zig/tests/contract/metal_limits.zig
 @@ -160,6 +160,11 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
@@ -3921,7 +3921,7 @@ index a550db9de7..ed7824ed03 100644
          if (!assemble) return undefined;
          const body = try @import("metal_hc_pointwise.zig").text(a);
 diff --git a/zig/tests/qwen4/weight_only_test.zig b/zig/tests/qwen4/weight_only_test.zig
-index b4bd57d55f..c77a2f6b17 100644
+index b4bd57d55..c77a2f6b1 100644
 --- a/zig/tests/qwen4/weight_only_test.zig
 +++ b/zig/tests/qwen4/weight_only_test.zig
 @@ -17,6 +17,7 @@ fn asBytes(bits: []const u16) []const u8 {

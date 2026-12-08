@@ -17,7 +17,7 @@ exact upstream TensorFold commit, engine patches, model weights (by SHA-256), bu
 | Hardware | Folder | Quant | Default Serve | Headline Speed | Quality (KL vs HF BF16) | Status |
 | --- | --- | --- | --- | --- | --- | --- |
 | **AMD Radeon AI PRO R9700 (32 GB)** | [`r9700/`](r9700/) | EXL3 4.36 bpw (`v3`) | DFlash2 (`128K` ctx, vision, xgrammar); `400K` on NVMe KV | **335.7** code / **520.9** edit / **620.0** x16 distinct / **11.10K** 8K PF | `0.0206` / `95.91%` top-1 | **Ready** |
-| **Apple Silicon (Metal, M5 Ultra 96 GiB)** | [`mac/`](mac/) | EXL3 4.08 bpw | MTP-3 (`32K` ctx, vision) | **185.9** MTP code / **109.3** plain (`188.5` via LocalRouter + DFlash2) | `0.0213` / `95.78%` top-1 | **Ready** |
+| **Apple Silicon (Metal, M5 Ultra 96 GiB)** | [`mac/`](mac/) | EXL3 4.08 bpw | Auto: DFlash2 + MTP-4 (`32K` ctx, vision); `400K` on NVMe KV (experimental) | **277.5** auto code / **176.4** auto chat / **214.4** MTP-3 code / **10,833** 8K PF | `0.02435` / `95.57%` top-1 | **Ready** |
 | **NVIDIA DGX Spark (GB10)** | `spark/` | Mixed FP8/NVFP4 | — | — | — | In progress |
 
 ---
@@ -64,34 +64,41 @@ drafter licence notes.
 ## Apple Silicon (Metal) — [`mac/`](mac/)
 
 Measured on an Apple M5 Ultra (96 GiB unified memory) serving
-[`jayleaton/Qwen4-35B-A3B-EXL3`](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3) (4.08 bpw) standalone or through
-[LocalRouter](https://github.com/jayleaton/localrouter), with `--mtp-drafts 3` by default (optional DFlash2 drafter).
+[`jayleaton/Qwen4-35B-A3B-EXL3`](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3) (4.08 bpw, RC6 engine) standalone
+or through [LocalRouter](https://github.com/jayleaton/localrouter), with auto speculative decoding by default (the
+DFlash2 drafter plus `--mtp-drafts 4`; `--mtp-drafts 3` alone without the unlicensed drafter).
 
 ### Measured Stats (`mac/`)
 
 | Metric | Result |
 | --- | ---: |
-| Engine bench — MTP-3 (default), code, 1 stream | **185.9 tok/s** (`179.8` on recipe check) |
-| Engine bench — plain decode, 1 stream | 109.3 tok/s |
-| LocalRouter end-to-end — code with `--drafter` | **188.5 tok/s** |
-| LocalRouter TTFT — 3.1K / 9.5K / 31.6K prompts | 1.46 / 3.80 / 12.7 s |
-| Peak memory (`phys_footprint`, 31.6K prompt + image + 4 GiB cache) | 29.48 GiB (`31.00 GiB` booked) |
-| Quality & parity | KL `0.02130` / `95.78%` top-1 (wikitext-2 public: `0.05332` / `90.55%`); `18/18` MTP == plain |
+| Prefill — 8K / 32K-token prompt | **10,833 / 10,750 tok/s** (RC5: 8,620 / 8,300; RC4: 4,518 / 4,327) |
+| First token — fresh 128K / 400K prompt (400K profile experimental) | 13.3 / 42.25 s (RC5: 16.5 / 53.5 s; RC4: 34.3 / 139.3 s) |
+| Decode — 1 stream, plain, code / chat | 127.7 / 127.4 tok/s (RC5: 127.8 / 128.4; RC4 code: 119.5) |
+| Decode — 1 stream, `--mtp-drafts 3` (no drafter), code / chat | 214.4 / 175.1 tok/s (RC5: 212.2 / 174.8; RC4 code: 216.4) |
+| Decode — 1 stream, auto (default), code / chat | **277.5 / 176.4 tok/s** (RC5: 287.4 / 169.5; RC4: 304.5 / 173.8) |
+| Decode — total over 8 / 16 streams, plain / auto | code: 540.3 / 779.8 plain, 532.8 / 760.6 auto; chat: 516.2 / 771.8 plain, 444.8 / 674.5 auto (RC5 plain code: 539.1 / 768.7)¹ |
+| Quality — KL / top-1 vs HF BF16 (internal set) | **0.02435 / 95.57%** (RC5: 0.02406 / 95.72%; RC4: 0.02275 / 95.68%) |
+| Correctness — drafted == plain, images, cancel, cache reuse | PASS |
+| OpenCode soak | post-release (RC4: **705/705** over 66.6 minutes) |
+
+¹ Measured on RC6 `737dfdfbe9` (patches 0001-0020, load 1.7); auto A/B-checked as neutral at C=8/16; plain is unaffected by patch 0021.
 
 ### Quick Start (`mac/`)
 
 ```bash
 cd mac
-./fetch.sh ~/models            # checkpoint at pinned revision, SHA-256 verified (~62 GB); pass --with-drafter for DFlash2
-./setup.sh ~/src/tensorfold    # clones TensorFold pin, applies patches/metal, builds engine
+./fetch.sh ~/models --with-drafter   # checkpoint + DFlash2 drafter, SHA-256 verified (~63 GB); drop --with-drafter for MTP-3 only
+./setup.sh ~/src/tensorfold          # clones TensorFold pin, applies patches/metal, builds engine + libjpeg-turbo 3.1.4.1 (needs cmake)
 
 ~/src/tensorfold/zig-out/native/bin/tensorfold-native serve \
   ~/models/Qwen4-35B-A3B-EXL3 \
   --name qwen4-35b-a3b --context 32768 --parallel 1 \
-  --prompt-cache-gib 4 --vision --mtp-drafts 3
+  --prompt-cache-gib 4 --vision --drafter ~/models/Qwen4-35B-A3B-Dflash2 --mtp-drafts 4
 ```
 
-See [`mac/README.md`](mac/README.md) for the full recipe card, LocalRouter setup, xgrammar option, and gates.
+See [`mac/README.md`](mac/README.md) for the full recipe card, the 400K profile, the drafter licence note, the oMLX
+comparison (as reported by libre-software.net), xgrammar option, gates and credits.
 
 ---
 

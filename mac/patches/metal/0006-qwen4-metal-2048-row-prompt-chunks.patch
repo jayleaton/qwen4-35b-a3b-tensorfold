@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 10:30:21 +0800
-Subject: [PATCH 06/10] qwen4 metal: 2048-row prompt chunks
+Subject: [PATCH 06/23] qwen4 metal: 2048-row prompt chunks
 
 Prompt forwards run in 2048-row chunks and read out only a chunk's last
 row; prompt EXL3 products decode each trellis tile once for 64 to 128 rows;
@@ -34,7 +34,7 @@ and drafted and plain replies stay identical.
 
 diff --git a/zig/kernels/metal/qwen4/exl3_prefill.metal b/zig/kernels/metal/qwen4/exl3_prefill.metal
 new file mode 100644
-index 0000000000..afe138fb00
+index 000000000..afe138fb0
 --- /dev/null
 +++ b/zig/kernels/metal/qwen4/exl3_prefill.metal
 @@ -0,0 +1,235 @@
@@ -275,7 +275,7 @@ index 0000000000..afe138fb00
 +}
 diff --git a/zig/kernels/metal/qwen4/hc32_prefill.metal b/zig/kernels/metal/qwen4/hc32_prefill.metal
 new file mode 100644
-index 0000000000..fd9ce1c236
+index 000000000..fd9ce1c23
 --- /dev/null
 +++ b/zig/kernels/metal/qwen4/hc32_prefill.metal
 @@ -0,0 +1,139 @@
@@ -419,7 +419,7 @@ index 0000000000..fd9ce1c236
 +  }
 +}
 diff --git a/zig/src/families/flashnext/forward_graph.zig b/zig/src/families/flashnext/forward_graph.zig
-index b1086d3687..62dcb99a0a 100644
+index b1086d368..62dcb99a0 100644
 --- a/zig/src/families/flashnext/forward_graph.zig
 +++ b/zig/src/families/flashnext/forward_graph.zig
 @@ -44,6 +44,8 @@ pub fn forward(o: anytype, g: Geometry, state: anytype, tokens: []const u32) !@T
@@ -432,7 +432,7 @@ index b1086d3687..62dcb99a0a 100644
      const logits = try o.head(readout.mixed);
      try state.advanced(tokens);
 diff --git a/zig/src/families/qwen4/batch_state.zig b/zig/src/families/qwen4/batch_state.zig
-index 460bbcf7de..4fce560a55 100644
+index 460bbcf7d..4fce560a5 100644
 --- a/zig/src/families/qwen4/batch_state.zig
 +++ b/zig/src/families/qwen4/batch_state.zig
 @@ -12,11 +12,10 @@ pub fn Batch(comptime S: type) type {
@@ -449,7 +449,7 @@ index 460bbcf7de..4fce560a55 100644
          }
          pub fn begin(b: *Self) !void {
 diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
-index 3c0b80299b..a15d147457 100644
+index 3c0b80299..a15d14745 100644
 --- a/zig/src/families/qwen4/engine.zig
 +++ b/zig/src/families/qwen4/engine.zig
 @@ -186,16 +186,23 @@ pub fn Engine(comptime G: type) type {
@@ -492,7 +492,7 @@ index 3c0b80299b..a15d147457 100644
      };
  }
 diff --git a/zig/src/families/qwen4/gpu_ops.zig b/zig/src/families/qwen4/gpu_ops.zig
-index 3f4a5a8a42..5be42fc2bf 100644
+index 3f4a5a8a4..5be42fc2b 100644
 --- a/zig/src/families/qwen4/gpu_ops.zig
 +++ b/zig/src/families/qwen4/gpu_ops.zig
 @@ -3,6 +3,9 @@ const std = @import("std");
@@ -540,7 +540,7 @@ index 3f4a5a8a42..5be42fc2bf 100644
              if (x.width != o.model.head.params.k or (x.kind != .bf16 and !o.units())) return error.Qwen4ProjectionShape;
              const wide = cfg.logitBytes(o.model.c) == 4;
 diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
-index 75ce20c2f3..6c9f4872d7 100644
+index 75ce20c2f..6c9f4872d 100644
 --- a/zig/src/families/qwen4/lanes_adapter.zig
 +++ b/zig/src/families/qwen4/lanes_adapter.zig
 @@ -42,7 +42,7 @@ pub fn WithVision(comptime E: type, comptime D: type, comptime L: type, comptime
@@ -562,7 +562,7 @@ index 75ce20c2f3..6c9f4872d7 100644
              l.e.backend.drain() catch |err| {
                  l.e.fail();
 diff --git a/zig/src/families/qwen4/metal_attention.zig b/zig/src/families/qwen4/metal_attention.zig
-index 01544ede57..2a13c15e98 100644
+index 01544ede5..2a13c15e9 100644
 --- a/zig/src/families/qwen4/metal_attention.zig
 +++ b/zig/src/families/qwen4/metal_attention.zig
 @@ -16,6 +16,15 @@ pub fn sizes(g: qsa.Geometry, p: qsa.Call) !Sizes {
@@ -648,7 +648,7 @@ index 01544ede57..2a13c15e98 100644
                  e.setPipeline(k.pipes[1]);
                  bind(e, &.{ v[11], v[4], v[5] }, &.{ 0, 2, 4 });
 diff --git a/zig/src/families/qwen4/metal_gdn.zig b/zig/src/families/qwen4/metal_gdn.zig
-index 09da8ddc55..90224fb30c 100644
+index 09da8ddc5..90224fb30 100644
 --- a/zig/src/families/qwen4/metal_gdn.zig
 +++ b/zig/src/families/qwen4/metal_gdn.zig
 @@ -12,6 +12,8 @@ pub fn Kernels(comptime metal: type) type {
@@ -715,7 +715,7 @@ index 09da8ddc55..90224fb30c 100644
              for (views[0..7], 0..) |view, i| encoder.setBuffer(view.buffer, view.offset, i);
              encoder.setBytes(std.mem.asBytes(&p.eps), 7);
 diff --git a/zig/src/families/qwen4/metal_gpu.zig b/zig/src/families/qwen4/metal_gpu.zig
-index d41d6d4ab1..05fc6c39b2 100644
+index d41d6d4ab..05fc6c39b 100644
 --- a/zig/src/families/qwen4/metal_gpu.zig
 +++ b/zig/src/families/qwen4/metal_gpu.zig
 @@ -12,7 +12,9 @@ pub fn Gpu(comptime M: type) type {
@@ -864,7 +864,7 @@ index d41d6d4ab1..05fc6c39b2 100644
          pub fn ple(g: *Self, _: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {
 diff --git a/zig/src/families/qwen4/metal_hc32_prefill.zig b/zig/src/families/qwen4/metal_hc32_prefill.zig
 new file mode 100644
-index 0000000000..971c3598a5
+index 000000000..971c3598a
 --- /dev/null
 +++ b/zig/src/families/qwen4/metal_hc32_prefill.zig
 @@ -0,0 +1,62 @@
@@ -932,7 +932,7 @@ index 0000000000..971c3598a5
 +}
 diff --git a/zig/src/families/qwen4/metal_prefill.zig b/zig/src/families/qwen4/metal_prefill.zig
 new file mode 100644
-index 0000000000..b372157b8c
+index 000000000..b372157b8
 --- /dev/null
 +++ b/zig/src/families/qwen4/metal_prefill.zig
 @@ -0,0 +1,223 @@
@@ -1160,7 +1160,7 @@ index 0000000000..b372157b8c
 +    };
 +}
 diff --git a/zig/src/families/qwen4/native_admission.zig b/zig/src/families/qwen4/native_admission.zig
-index b824148a55..bb5fee45f2 100644
+index b824148a5..bb5fee45f 100644
 --- a/zig/src/families/qwen4/native_admission.zig
 +++ b/zig/src/families/qwen4/native_admission.zig
 @@ -21,10 +21,18 @@ pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geome
@@ -1223,7 +1223,7 @@ index b824148a55..bb5fee45f2 100644
  };
  
 diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
-index 0d679837db..71884bbfe8 100644
+index 0d679837d..71884bbfe 100644
 --- a/zig/src/families/qwen4/native_host.zig
 +++ b/zig/src/families/qwen4/native_host.zig
 @@ -152,7 +152,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
