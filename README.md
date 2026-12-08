@@ -77,10 +77,12 @@ DFlash2 drafter plus `--mtp-drafts 4`; `--mtp-drafts 3` alone without the unlice
 | Decode — 1 stream, plain, code / chat | 127.7 / 127.4 tok/s (RC5: 127.8 / 128.4; RC4 code: 119.5) |
 | Decode — 1 stream, `--mtp-drafts 3` (no drafter), code / chat | 214.4 / 175.1 tok/s (RC5: 212.2 / 174.8; RC4 code: 216.4) |
 | Decode — 1 stream, auto (default), code / chat | **277.5 / 176.4 tok/s** (RC5: 287.4 / 169.5; RC4: 304.5 / 173.8) |
-| Decode — total over 8 / 16 streams, plain / auto | 540.3 / 779.8 plain, 532.8 / 760.6 auto (RC5 plain: 539.1 / 768.7) |
+| Decode — total over 8 / 16 streams, plain / auto | code: 540.3 / 779.8 plain, 532.8 / 760.6 auto; chat: 516.2 / 771.8 plain, 444.8 / 674.5 auto (RC5 plain code: 539.1 / 768.7)¹ |
 | Quality — KL / top-1 vs HF BF16 (internal set) | **0.02435 / 95.57%** (RC5: 0.02406 / 95.72%; RC4: 0.02275 / 95.68%) |
 | Correctness — drafted == plain, images, cancel, cache reuse | PASS |
 | OpenCode soak | post-release (RC4: **705/705** over 66.6 minutes) |
+
+¹ Measured on RC6 `737dfdfbe9` (patches 0001-0020, load 1.7); the auto fix in the release tip was A/B-checked as neutral at C=8/16.
 
 ### Quick Start (`mac/`)
 

@@ -137,6 +137,6 @@ memory_peak_gib = 29.83         # 32K profile soak peak (measured on RC4)
 memory_booked_gib = 31.00       # peak + 1.5 GiB, rounded up to 0.25 GiB (RC4); 400K: [serve.long_context]
 prefill_tok_s = "10,833 / 10,750 at 8K / 32K (RC5: 8,620 / 8,300; RC4: 4,518 / 4,327)"
 decode_x1_tok_s = "code: 127.7 plain / 214.4 MTP-3 / 277.5 auto; chat: 127.4 / 175.1 / 176.4; multi-prompt medians (RC5 code: 127.8 / 212.2 / 287.4)"
-decode_c8_c16_tok_s = "plain 540.3 / 779.8, auto 532.8 / 760.6, total over distinct prompts"
+decode_c8_c16_tok_s = "code: plain 540.3 / 779.8, auto 532.8 / 760.6; chat: plain 516.2 / 771.8, auto 444.8 / 674.5; total over distinct prompts. Measured on RC6 737dfdfbe9 (patches 0001-0020, load 1.7); the auto fix in the release tip was A/B-checked as neutral at C=8/16."
 disk_gb = 64                      # checkpoint and drafter; the engine checkout and build need a few GB more; 400K adds spill_gb
 note = "only the M5 Ultra has been measured; numbers from one chip do not predict another or a smaller memory size"

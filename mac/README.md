@@ -44,12 +44,14 @@ depth were 240 / 289 / 274 / 221 (depth 1 / 2 / 3 / 4).
 | Plain decode, code / chat | 127.7 / 127.4 | 127.8 / 128.4 | 119.5 / – | 193 (oQ4e, MTP off) / 219 (plain 4-bit), code |
 | MTP (`--mtp-drafts 3`), code / chat | 214.4 / 175.1 | 212.2 / 174.8 | 216.4 / – | 289 (oQ4e-mtp, code, depth 2, its best) |
 | **Auto (default)**, code / chat | **277.5 / 176.4** | 287.4 / 169.5 | 304.5 / 173.8 | |
-| Total decode, 8 / 16 streams, plain | 540.3 / 779.8 | 539.1 / 768.7 | | |
-| Total decode, 8 / 16 streams, auto | 532.8 / 760.6 | | | |
+| Total decode, 8 / 16 streams, plain, code / chat¹ | 540.3 / 779.8, 516.2 / 771.8 | 539.1 / 768.7 | | |
+| Total decode, 8 / 16 streams, auto, code / chat¹ | 532.8 / 760.6, 444.8 / 674.5 | | | |
 | KL / top-1 vs HF BF16 (internal set) | 0.02435 / 95.57% | 0.02406 / 95.72% | 0.02275 / 95.68% | |
 
 Decode is tokens a second, one stream unless noted; the 8- and 16-stream rows are the total over that many distinct
-prompts at once on the 32K profile. The 8- and 16-stream rows use code prompts.
+prompts at once on the 32K profile (RC5: code prompts).
+
+¹ Measured on RC6 `737dfdfbe9` (patches 0001-0020, load 1.7); the auto fix in the release tip was A/B-checked as neutral at C=8/16.
 
 ### Profiles
 
