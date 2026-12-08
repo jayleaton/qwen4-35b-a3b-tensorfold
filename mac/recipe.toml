@@ -39,8 +39,8 @@ serve_flag = "--drafter {drafter}"
 repo = "https://github.com/ashhart/TensorFold.git"
 base = "df7412d48269ce802e0e5a02d4b86c54d790d4c0"           # upstream main, 2026-12-04
 base_tree = "2de6040c3f44ee0bfbc51fc497ce539120f8bfb9"
-patched_tree = "24e3f09866bd9797a8f9c102877733901f72ca1c"   # git rev-parse HEAD^{tree} after the series (RC6)
-# 0021 adds only licence notices: the code is the gated RC6 tree 17f75f108740 (0001-0020), so its gates apply.
+patched_tree = "982d0ba1d964c04536adf9a04f7196d469141cfc"   # git rev-parse HEAD^{tree} after the series (RC6)
+# 0022 adds licence notices and 0023 source comments: the code is the gated RC6 tree (0001-0021).
 patches = [
   "patches/metal/0001-qwen4-metal-serve-the-routed-qwen4_moe-EXL3-checkpoi.patch",
   "patches/metal/0002-qwen4-metal-images-vision-with-M-RoPE-positions.patch",
@@ -62,13 +62,15 @@ patches = [
   "patches/metal/0018-qwen4-metal-multi-stream-decode-fused-router-top-k-d.patch",
   "patches/metal/0019-qwen4-metal-prompt-passes-on-Metal-4-tensor-units-NA.patch",
   "patches/metal/0020-qwen4-metal-RC6-prefill-WY-GDN-scan-single-dispatch-.patch",
-  "patches/metal/0021-docs-add-mote-and-oMLX-third-party-notices-for-Qwen4.patch",
+  "patches/metal/0021-qwen4-attribute-DFlash2-feedback-only-to-its-own-dra.patch",
+  "patches/metal/0022-docs-add-mote-and-oMLX-third-party-notices-for-Qwen4.patch",
+  "patches/metal/0023-qwen4-metal-oMLX-attribution-headers-on-int8_moe_glu.patch",
 ]
 steps = [
   "git clone --filter=blob:none --no-checkout https://github.com/ashhart/TensorFold.git ENGINE_DIR",
   "git -C ENGINE_DIR checkout --detach df7412d48269ce802e0e5a02d4b86c54d790d4c0",
   "git -C ENGINE_DIR am --committer-date-is-author-date patches/metal/*.patch",
-  "test \"$(git -C ENGINE_DIR rev-parse 'HEAD^{tree}')\" = 24e3f09866bd9797a8f9c102877733901f72ca1c",
+  "test \"$(git -C ENGINE_DIR rev-parse 'HEAD^{tree}')\" = 982d0ba1d964c04536adf9a04f7196d469141cfc",
 ]
 setup = "./setup.sh ENGINE_DIR"   # all of [engine] and [build]
 
@@ -114,7 +116,7 @@ memory_peak_gib = 52.61         # 400K text prompt, default cache + disk tier (m
 memory_booked_gib = 54.25       # (RC4)
 memory_booked_gib_no_ram_cache = 37.25   # --prompt-cache-gib 0 and no disk tier (2560x1440 image + 406,193 tokens)
 spill_gb = 32
-first_token_400k_s = 42.7  # fresh 400K needle prompt (RC5: 53.5, RC4: 139.3)
+first_token_400k_s = 42.25  # fresh 400K needle prompt (RC5: 53.5, RC4: 139.3)
 
 [verify]
 kl_reference = "python3 -I tools/kl.py --make-ref HF_BF16_DIR REF.safetensors"   # Qwen/Qwen4-35B-A3B, see README
@@ -133,8 +135,8 @@ soak = "post-release (RC4: 66.6 min of OpenCode on the 32K profile with auto, 70
 measured_on = "Apple M5 Ultra, 96 GiB unified memory"
 memory_peak_gib = 29.83         # 32K profile soak peak (measured on RC4)
 memory_booked_gib = 31.00       # peak + 1.5 GiB, rounded up to 0.25 GiB (RC4); 400K: [serve.long_context]
-prefill_tok_s = "10,825 / 10,751 at 8K / 32K (RC5: 8,620 / 8,300; RC4: 4,518 / 4,327)"
-decode_x1_tok_s = "code: 127.2 plain / 207.5 MTP-3 / TBD-RC6-AUTO auto; chat: 125.1 / 172.6 / 169.2; multi-prompt medians (RC5 code: 127.8 / 212.2 / 287.4)"
+prefill_tok_s = "10,833 / 10,750 at 8K / 32K (RC5: 8,620 / 8,300; RC4: 4,518 / 4,327)"
+decode_x1_tok_s = "code: 127.7 plain / 214.4 MTP-3 / 277.5 auto; chat: 127.4 / 175.1 / 176.4; multi-prompt medians (RC5 code: 127.8 / 212.2 / 287.4)"
 decode_c8_c16_tok_s = "plain 540.3 / 779.8, auto 532.8 / 760.6, total over distinct prompts"
 disk_gb = 64                      # checkpoint and drafter; the engine checkout and build need a few GB more; 400K adds spill_gb
 note = "only the M5 Ultra has been measured; numbers from one chip do not predict another or a smaller memory size"

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 12:00:00 +0700
-Subject: [PATCH 11/21] qwen4 metal: multi-row decode and verify kernels, MTP
+Subject: [PATCH 11/23] qwen4 metal: multi-row decode and verify kernels, MTP
  head on the tensor units
 
 Verify windows of 2..16 rows fit their MoE tiles to the row count (mm4/mm8),

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 12:00:00 +0700
-Subject: [PATCH 15/21] qwen4: DFlash2 single-command-buffer decode, auto path
+Subject: [PATCH 15/23] qwen4: DFlash2 single-command-buffer decode, auto path
  pricing, 16-row verify
 
 The DFlash2 drafter's tensor-unit adapters sum lanes inline, its KV, QKV and

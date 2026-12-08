@@ -64,26 +64,26 @@
       "hardware": "apple-m5-ultra-96gb",
       "hardware_count": 1,
       "backend": "metal",
-      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0021 (RC6)",
+      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0023 (RC6)",
       "drafting": "auto",
       "context_capacity": 32768,
       "slots": 1,
       "rate_scope": "per-stream",
       "decode": {
-        "1": "TBD-RC6-AUTO"
+        "1": 277.5
       },
       "prefill": {
-        "8k": 10825,
-        "32k": 10751,
-        "128k": 10174
+        "8k": 10833,
+        "32k": 10750,
+        "128k": 9837
       },
-      "notes": "mac/README.md Engine bench, default serve (auto: --drafter + --mtp-drafts 4), code prompt, multi-prompt median. Same table: auto chat 169.2, MTP-3 code 207.5, plain code 127.2; 128k prefill is the fresh 128K needle prompt (130,839 tokens) over its first-token time."
+      "notes": "mac/README.md Engine bench, default serve (auto: --drafter + --mtp-drafts 4), code prompt, multi-prompt median. Same table: auto chat 176.4, MTP-3 code 214.4, plain code 127.7; 128k prefill is the fresh 128K needle prompt (130,839 tokens) over its first-token time."
     },
     {
       "hardware": "apple-m5-ultra-96gb",
       "hardware_count": 1,
       "backend": "metal",
-      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0021 (RC6)",
+      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0023 (RC6)",
       "drafting": "auto",
       "rate_scope": "aggregate",
       "decode": {
@@ -96,7 +96,7 @@
       "hardware": "apple-m5-ultra-96gb",
       "hardware_count": 1,
       "backend": "metal",
-      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0021 (RC6)",
+      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0023 (RC6)",
       "drafting": "none",
       "rate_scope": "aggregate",
       "decode": {

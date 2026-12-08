@@ -4,7 +4,7 @@ TensorFold serving [jayleaton/Qwen4-35B-A3B-EXL3](https://huggingface.co/jayleat
 4.08 bits per weight) on one Apple Silicon Mac through Metal: auto speculative decoding by default (the DFlash2 drafter
 and the checkpoint's own MTP head, a per-round choice between them), vision, the prompt cache with an optional NVMe
 tier, a 400K-token profile, and presence and frequency penalties. The engine is public upstream TensorFold at a pinned
-commit plus the twenty patches in `patches/metal`. Its OpenAI-compatible server runs standalone; it is also how the
+commit plus the twenty-three patches in `patches/metal`. Its OpenAI-compatible server runs standalone; it is also how the
 model is served inside [LocalRouter](https://github.com/jayleaton/localrouter).
 
 This is the Mac folder of the Qwen4-35B-A3B TensorFold recipes (one folder per hardware).
@@ -16,7 +16,7 @@ an agent to follow without the scripts.
 | | |
 | --- | --- |
 | Model | Qwen4-35B-A3B, EXL3 4.08 bpw, `jayleaton/Qwen4-35B-A3B-EXL3` @ `b1234ee8328f` (Apache-2.0) |
-| Engine | [TensorFold](https://github.com/ashhart/TensorFold) `df7412d482` (upstream main, 2026-12-04) + `patches/metal` 0001-0021 (RC6) |
+| Engine | [TensorFold](https://github.com/ashhart/TensorFold) `df7412d482` (upstream main, 2026-12-04) + `patches/metal` 0001-0023 (RC6) |
 | Default serve | auto: `--drafter DFLASH2_DIR --mtp-drafts 4` (32K profile below) |
 | Drafter | `RadixArk/Qwen4-35B-A3B-Dflash2` @ `cb9d9b218715`, used by the default serve. **Unlicensed: its repository declares no licence** ([Licences](#licences)) |
 | Without the drafter | `--mtp-drafts 3` alone: the checkpoint's own MTP head (Apache-2.0, no extra download) |
@@ -25,10 +25,10 @@ an agent to follow without the scripts.
 | Gates | KL against HF BF16 0.02435 / 95.57% top-1 (internal set); correctness (drafted == plain, images, cancel, cache reuse) PASS; 128K and 400K needles PASS |
 | Soak | OpenCode soak: post-release (RC4: 66.6 minutes on the 32K profile, 705/705 requests answered, 0 restarts) |
 
-Every RC6 number below comes from the engine at exactly this patched tree (`24e3f09866bd`). Patch 0021 adds only
-licence notices, so its code is the same as the gated tree (`17f75f108740`, patches 0001-0020) and the gate results
-apply unchanged. Numbers are gated by the release run and measured on the server directly; decode rows are
-multi-prompt medians. RC5 was an internal candidate that did not ship; its numbers and RC4's are kept for comparison.
+Every RC6 number below comes from the engine at exactly this patched tree (`982d0ba1d964`), gated with patches
+0001-0021; 0022 adds licence notices and 0023 adds source comments, so the gated code is unchanged.
+Numbers are gated by the release run and measured on the server directly; decode rows are multi-prompt medians.
+RC5 was an internal candidate that did not ship; its numbers and RC4's are kept for comparison.
 
 ### Engine bench
 
@@ -39,11 +39,11 @@ depth were 240 / 289 / 274 / 221 (depth 1 / 2 / 3 / 4).
 
 | Cell | RC6 | RC5 | RC4 | oMLX 0.8.5, reported by libre-software.net (not measured by us; different quant) |
 | --- | ---: | ---: | ---: | ---: |
-| Prefill 8K / 32K, tok/s | **10,825 / 10,751** | 8,620 / 8,300 | 4,518 / 4,327 | 7.6-11.3K |
-| First token, fresh 128K / 400K prompt (400K profile experimental) | 12.9 / 42.7 s | 16.5 / 53.5 s | 33.2 / 139.3 s | |
-| Plain decode, code / chat | 127.2 / 125.1 | 127.8 / 128.4 | 119.5 / – | 193 (oQ4e, MTP off) / 219 (plain 4-bit), code |
-| MTP (`--mtp-drafts 3`), code / chat | 207.5 / 172.6 | 212.2 / 174.8 | 216.4 / – | 289 (oQ4e-mtp, code, depth 2, its best) |
-| **Auto (default)**, code / chat | **TBD-RC6-AUTO / 169.2** | 287.4 / 169.5 | 304.5 / 173.8 | |
+| Prefill 8K / 32K, tok/s | **10,833 / 10,750** | 8,620 / 8,300 | 4,518 / 4,327 | 7.6-11.3K |
+| First token, fresh 128K / 400K prompt (400K profile experimental) | 13.3 / 42.25 s | 16.5 / 53.5 s | 33.2 / 139.3 s | |
+| Plain decode, code / chat | 127.7 / 127.4 | 127.8 / 128.4 | 119.5 / – | 193 (oQ4e, MTP off) / 219 (plain 4-bit), code |
+| MTP (`--mtp-drafts 3`), code / chat | 214.4 / 175.1 | 212.2 / 174.8 | 216.4 / – | 289 (oQ4e-mtp, code, depth 2, its best) |
+| **Auto (default)**, code / chat | **277.5 / 176.4** | 287.4 / 169.5 | 304.5 / 173.8 | |
 | Total decode, 8 / 16 streams, plain | 540.3 / 779.8 | 539.1 / 768.7 | | |
 | Total decode, 8 / 16 streams, auto | 532.8 / 760.6 | | | |
 | KL / top-1 vs HF BF16 (internal set) | 0.02435 / 95.57% | 0.02406 / 95.72% | 0.02275 / 95.68% | |
@@ -156,7 +156,7 @@ Serve, 400K profile (experimental; book 54.25 GiB):
 ```
 
 Without the drafter, replace `--drafter ~/models/Qwen4-35B-A3B-Dflash2 --mtp-drafts 4` with `--mtp-drafts 3` in either
-command (207.5 tok/s on code instead of TBD-RC6-AUTO). Drafted replies equal plain ones token for token; drop the drafting
+command (214.4 tok/s on code instead of 277.5). Drafted replies equal plain ones token for token; drop the drafting
 flags (or pass `--mtp-drafts 0`) for plain decode.
 
 The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`). Check a running server
@@ -237,8 +237,8 @@ same text. The `--make-ref` side needs the Python packages above, while scoring 
 
 ## The patch series
 
-Each patch applies with `git am` in order. 0001-0010 are RC3's series, 0011-0017 take it to RC4, and 0018-0020 take
-it to RC6; 0021 adds the RC6 kernels' third-party notices (docs only).
+Each patch applies with `git am` in order. 0001-0010 are RC3's series, 0011-0017 take it to RC4, and 0018-0021 take
+it to RC6; 0022-0023 add the RC6 kernels' third-party notices and source headers (no code change).
 
 | Patch | What |
 | --- | --- |
@@ -262,7 +262,9 @@ it to RC6; 0021 adds the RC6 kernels' third-party notices (docs only).
 | 0018 | Multi-stream decode (batched GDN, stage-batched QSA, experts grouped from two rows), router top-k fused into gate+up, cold n-gram prefetch, tree compaction deferred into the next forward, MTP head skips unused MLP rows (bit-exact) |
 | 0019 | Prompt passes on the Metal 4 tensor units: fp16 dense scratch, int8 dense and MoE, fp16 router, HC32, QSA attention tile, index selection and chunked GDN (new summation order; each behind a `TF_QWEN4_*` switch, on by default) |
 | 0020 | RC6 prefill: WY chunk-parallel GDN scan, single-dispatch MoE tiles, two-row QSA tiles, one-pass index rescoring, overlapped prompt chunks with a GPU-broadcast embedding (bit-exact to 0019) |
-| 0021 | Third-party notices for the RC6 kernels: `THIRD_PARTY_NOTICES.md` entries for mote and oMLX, and `LICENSES/mote-MIT.txt` (docs only; no code change) |
+| 0021 | Auto drafting: DFlash2 calibrates only on rounds it drafted (MTP rounds no longer skew its tree feedback) |
+| 0022 | Third-party notices for the RC6 kernels: `THIRD_PARTY_NOTICES.md` entries for mote and oMLX, and `LICENSES/mote-MIT.txt` (docs only; no code change) |
+| 0023 | oMLX Apache-2.0 attribution headers on `int8_moe_glue.metal` and `exl3_units_fused.metal` (comments only) |
 
 ## Credits
 
@@ -314,7 +316,8 @@ it to RC6; 0021 adds the RC6 kernels' third-party notices (docs only).
   third-party notices they add (patch 0007 adds `LICENSES/rad-MIT.txt` and a `THIRD_PARTY_NOTICES.md` entry). Patches
   0011-0018 reimplement the credited techniques and copy no third-party code. Patches 0019-0020 port kernels from mote
   (MIT, Copyright (c) 2026 David Dalcu) and oMLX (Apache-2.0, the oMLX contributors); each ported kernel file keeps
-  its copyright and licence notice in its header. Patch 0021 lists them in `THIRD_PARTY_NOTICES.md` and adds
+  its copyright and licence notice in its header. Patch 0023 adds the oMLX header to the two adapted kernels that lacked one; patch 0022 lists them in
+  `THIRD_PARTY_NOTICES.md` and adds
   `LICENSES/mote-MIT.txt`; the Apache-2.0 text is upstream's `LICENSES/Apache-2.0.txt`.
 - **Checkpoint:** Apache-2.0, as stated by its repository (`LICENSE`, pinned in `pins.json`).
 - **Drafter:** `RadixArk/Qwen4-35B-A3B-Dflash2` is **unlicensed**: its repository declares no licence at the pinned

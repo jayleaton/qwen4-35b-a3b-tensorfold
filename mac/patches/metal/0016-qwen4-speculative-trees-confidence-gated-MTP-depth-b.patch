@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 12:00:00 +0700
-Subject: [PATCH 16/21] qwen4: speculative trees, confidence-gated MTP depth,
+Subject: [PATCH 16/23] qwen4: speculative trees, confidence-gated MTP depth,
  bit-exact tree verify
 
 MTP steps compute the greedy pick's softmax probability in the same command

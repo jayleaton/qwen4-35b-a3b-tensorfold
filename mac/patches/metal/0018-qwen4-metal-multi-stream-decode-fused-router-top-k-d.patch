@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 12:00:00 +0700
-Subject: [PATCH 18/21] qwen4 metal: multi-stream decode, fused router top-k,
+Subject: [PATCH 18/23] qwen4 metal: multi-stream decode, fused router top-k,
  deferred tree compaction
 
 Decode across 2..16 streams batches the GDN step into one launch, runs the
