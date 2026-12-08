@@ -73,7 +73,7 @@ DFlash2 drafter plus `--mtp-drafts 4`; `--mtp-drafts 3` alone without the unlice
 | Metric | Result |
 | --- | ---: |
 | Prefill — 8K / 32K-token prompt | **10,833 / 10,750 tok/s** (RC5: 8,620 / 8,300; RC4: 4,518 / 4,327) |
-| First token — fresh 128K / 400K prompt (400K profile experimental) | 13.3 / 42.25 s (RC5: 16.5 / 53.5 s; RC4: 33.2 / 139.3 s) |
+| First token — fresh 128K / 400K prompt (400K profile experimental) | 13.3 / 42.25 s (RC5: 16.5 / 53.5 s; RC4: 34.3 / 139.3 s) |
 | Decode — 1 stream, plain, code / chat | 127.7 / 127.4 tok/s (RC5: 127.8 / 128.4; RC4 code: 119.5) |
 | Decode — 1 stream, `--mtp-drafts 3` (no drafter), code / chat | 214.4 / 175.1 tok/s (RC5: 212.2 / 174.8; RC4 code: 216.4) |
 | Decode — 1 stream, auto (default), code / chat | **277.5 / 176.4 tok/s** (RC5: 287.4 / 169.5; RC4: 304.5 / 173.8) |
@@ -82,7 +82,7 @@ DFlash2 drafter plus `--mtp-drafts 4`; `--mtp-drafts 3` alone without the unlice
 | Correctness — drafted == plain, images, cancel, cache reuse | PASS |
 | OpenCode soak | post-release (RC4: **705/705** over 66.6 minutes) |
 
-¹ Measured on RC6 `737dfdfbe9` (patches 0001-0020, load 1.7); the auto fix in the release tip was A/B-checked as neutral at C=8/16.
+¹ Measured on RC6 `737dfdfbe9` (patches 0001-0020, load 1.7); auto A/B-checked as neutral at C=8/16; plain is unaffected by patch 0021.
 
 ### Quick Start (`mac/`)
 

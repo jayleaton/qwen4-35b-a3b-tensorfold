@@ -25,8 +25,8 @@ an agent to follow without the scripts.
 | Gates | KL against HF BF16 0.02435 / 95.57% top-1 (internal set); correctness (drafted == plain, images, cancel, cache reuse) PASS; 128K and 400K needles PASS |
 | Soak | OpenCode soak: post-release (RC4: 66.6 minutes on the 32K profile, 705/705 requests answered, 0 restarts) |
 
-Every RC6 number below comes from the engine at exactly this patched tree (`982d0ba1d964`), gated with patches
-0001-0021; 0022 adds licence notices and 0023 adds source comments, so the gated code is unchanged.
+Every RC6 number below, except the 8/16-stream rows (see ¹), comes from the engine at exactly this patched tree
+(`982d0ba1d964`), gated with patches 0001-0021; 0022 adds licence notices and 0023 adds source comments, so the gated code is unchanged.
 Numbers are gated by the release run and measured on the server directly; decode rows are multi-prompt medians.
 RC5 was an internal candidate that did not ship; its numbers and RC4's are kept for comparison.
 
@@ -40,7 +40,7 @@ depth were 240 / 289 / 274 / 221 (depth 1 / 2 / 3 / 4).
 | Cell | RC6 | RC5 | RC4 | oMLX 0.8.5, reported by libre-software.net (not measured by us; different quant) |
 | --- | ---: | ---: | ---: | ---: |
 | Prefill 8K / 32K, tok/s | **10,833 / 10,750** | 8,620 / 8,300 | 4,518 / 4,327 | 7.6-11.3K |
-| First token, fresh 128K / 400K prompt (400K profile experimental) | 13.3 / 42.25 s | 16.5 / 53.5 s | 33.2 / 139.3 s | |
+| First token, fresh 128K / 400K prompt (400K profile experimental) | 13.3 / 42.25 s | 16.5 / 53.5 s | 34.3 / 139.3 s | |
 | Plain decode, code / chat | 127.7 / 127.4 | 127.8 / 128.4 | 119.5 / – | 193 (oQ4e, MTP off) / 219 (plain 4-bit), code |
 | MTP (`--mtp-drafts 3`), code / chat | 214.4 / 175.1 | 212.2 / 174.8 | 216.4 / – | 289 (oQ4e-mtp, code, depth 2, its best) |
 | **Auto (default)**, code / chat | **277.5 / 176.4** | 287.4 / 169.5 | 304.5 / 173.8 | |
@@ -51,7 +51,7 @@ depth were 240 / 289 / 274 / 221 (depth 1 / 2 / 3 / 4).
 Decode is tokens a second, one stream unless noted; the 8- and 16-stream rows are the total over that many distinct
 prompts at once on the 32K profile (RC5: code prompts).
 
-¹ Measured on RC6 `737dfdfbe9` (patches 0001-0020, load 1.7); the auto fix in the release tip was A/B-checked as neutral at C=8/16.
+¹ Measured on RC6 `737dfdfbe9` (patches 0001-0020, load 1.7); auto A/B-checked as neutral at C=8/16; plain is unaffected by patch 0021.
 
 ### Profiles
 
@@ -63,18 +63,20 @@ prompts at once on the 32K profile (RC5: code prompts).
 Both take the same drafting flags (`--drafter DFLASH2_DIR --mtp-drafts 4`, or `--mtp-drafts 3` alone). Bookings are
 the measured peak plus 1.5 GiB, rounded up to 0.25 GiB.
 
-**The 400K profile**, measured on RC4 with the drafter, MTP 4 and vision loaded (RC6's first token is in the engine bench):
+**The 400K profile**, measured with the drafter, MTP 4 and vision loaded, on RC4 unless noted (RC6's first token is in
+the engine bench):
 
 - Drop `--prompt-cache-gib`: at `--context 409600` the default budget is 11.4 GiB, one whole-context state and a quarter,
   the least that lets a 400K conversation be written to disk and read back. 4 GiB keeps no 400K state at all.
-- Peak 52.61 GiB on a 407,694-token text prompt with the default cache and the disk tier (the follow-up turn stages its
-  9.3 GB read-back beside the cache), so 54.25 GiB booked. Without a RAM cache (`--prompt-cache-gib 0`, no disk tier)
-  the peak is 35.58 GiB with a 2560×1440 image, 37.25 GiB booked, and a returning conversation prefills again.
+- Peak 52.66 GiB on RC4 for a 400K conversation restored from disk with the default cache and the disk tier (the
+  follow-up turn stages its 9.3 GB read-back beside the cache), so 54.25 GiB booked. Without a RAM cache
+  (`--prompt-cache-gib 0`, no disk tier) a pre-RC4 build peaked at 35.58 GiB with a 2560×1440 image, 37.25 GiB booked,
+  and a returning conversation prefills again.
 - `SPILL_DIR` goes on internal NVMe. One 400K conversation takes 9.3 GB on disk (each follow-up turn adds about 70 MB);
   `--spill-gib 32` holds about three, and the store evicts the oldest past the cap. Writes happen after the reply
   (12.9 s for 400K); reads take 2.4-2.6 s.
 - `--checkpoint-slots` is not needed at 400K: one state is 9.3 GB, so the byte budget already spills it to disk.
-- A fresh 400K prompt takes about 2.3 minutes to first token. A returning 400K conversation comes back from NVMe in
+- A fresh 400K prompt takes about 42 s to first token on RC6 (2.3 min on RC4). A returning 400K conversation comes back from NVMe in
   seconds; an identical resend resumes from RAM (408,986 of 408,991 tokens cached, 0.6 s).
 - Image states stay in RAM only: an image conversation evicted from RAM prefills again.
 - Re-checked on RC4 with exactly the flags above: a 400K conversation restored from disk gave its first token in

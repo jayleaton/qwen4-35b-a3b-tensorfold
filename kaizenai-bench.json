@@ -74,36 +74,35 @@
       },
       "prefill": {
         "8k": 10833,
-        "32k": 10750,
-        "128k": 9837
+        "32k": 10750
       },
-      "notes": "mac/README.md Engine bench, default serve (auto: --drafter + --mtp-drafts 4), code prompt, multi-prompt median. Same table: auto chat 176.4, MTP-3 code 214.4, plain code 127.7; 128k prefill is the fresh 128K needle prompt (130,839 tokens) over its first-token time."
+      "notes": "mac/README.md Engine bench, default serve (auto: --drafter + --mtp-drafts 4), code prompt, multi-prompt median. Same table: auto chat 176.4, MTP-3 code 214.4, plain code 127.7."
     },
     {
       "hardware": "apple-m5-ultra-96gb",
       "hardware_count": 1,
       "backend": "metal",
-      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0023 (RC6)",
+      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0020 (RC6 737dfdfbe9)",
       "drafting": "auto",
       "rate_scope": "aggregate",
       "decode": {
         "8": 532.8,
         "16": 760.6
       },
-      "notes": "mac/README.md Engine bench: total decode over 8 / 16 distinct prompts at once, 32K profile, auto, code prompts. Measured on RC6 737dfdfbe9 (patches 0001-0020); the auto fix in the release tip was A/B-checked as neutral at C=8/16."
+      "notes": "mac/README.md Engine bench: total decode over 8 / 16 distinct prompts at once, 32K profile, auto, code prompts. Measured on RC6 737dfdfbe9 (patches 0001-0020); auto A/B-checked as neutral at C=8/16; plain is unaffected by patch 0021."
     },
     {
       "hardware": "apple-m5-ultra-96gb",
       "hardware_count": 1,
       "backend": "metal",
-      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0023 (RC6)",
+      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0020 (RC6 737dfdfbe9)",
       "drafting": "none",
       "rate_scope": "aggregate",
       "decode": {
         "8": 540.3,
         "16": 779.8
       },
-      "notes": "mac/README.md Engine bench: total decode over 8 / 16 distinct prompts at once, 32K profile, plain, code prompts. Measured on RC6 737dfdfbe9 (patches 0001-0020); the auto fix in the release tip was A/B-checked as neutral at C=8/16."
+      "notes": "mac/README.md Engine bench: total decode over 8 / 16 distinct prompts at once, 32K profile, plain, code prompts. Measured on RC6 737dfdfbe9 (patches 0001-0020); auto A/B-checked as neutral at C=8/16; plain is unaffected by patch 0021."
     }
   ],
   "repo": "jayleaton/qwen4-35b-a3b-tensorfold"

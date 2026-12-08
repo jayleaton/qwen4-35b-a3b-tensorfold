@@ -112,9 +112,9 @@ plain = "drop the drafting flags (or pass --mtp-drafts 0)"
 command = """{binary} serve {model} --name qwen4-35b-a3b --host 127.0.0.1 --port 8080 \
 --context 409600 --parallel 1 --vision --prompt-cache-disk {spill_dir} --spill-gib 32 \
 --drafter {drafter} --mtp-drafts 4 --no-update-check"""
-memory_peak_gib = 52.61         # 400K text prompt, default cache + disk tier (measured on RC4)
+memory_peak_gib = 52.66         # 400K conversation restored from disk, default cache + disk tier (RC4)
 memory_booked_gib = 54.25       # (RC4)
-memory_booked_gib_no_ram_cache = 37.25   # --prompt-cache-gib 0 and no disk tier (2560x1440 image + 406,193 tokens)
+memory_booked_gib_no_ram_cache = 37.25   # --prompt-cache-gib 0 and no disk tier (2560x1440 image + 406,193 tokens; pre-RC4 build, peak 35.58)
 spill_gb = 32
 first_token_400k_s = 42.25  # fresh 400K needle prompt (RC5: 53.5, RC4: 139.3)
 
@@ -127,16 +127,17 @@ kl_public = "not re-measured on RC6; RC3: KL 0.05332, top-1 90.55% on the public
 correctness = "PASS: drafted == plain for --mtp-drafts 3 and auto; images; cancel; cache reuse"
 cached_equals_uncached = "a multi-turn chat with --prompt-cache-gib 4 equals the same chat with 0"
 long_context = "a number needle at 50% depth answered at 128K and 400K; identical 32K and 400K resends resume from the cache"
-disk_round_trip = "a conversation evicted to --prompt-cache-disk and read back resumes with replies == uncached (16K: first token 0.23 s, 3.53 s with no cache; 400K profile: 4.84 s)"
+disk_round_trip = "a conversation evicted to --prompt-cache-disk and read back resumes with replies == uncached (RC4 timings: 16K: first token 0.23 s, 3.53 s with no cache; 400K profile: 4.84 s)"
 smoke = "python3 -I tools/smoke.py http://127.0.0.1:8080 qwen4-35b-a3b: a text, a PNG and a JPEG request all pass"
 soak = "post-release (RC4: 66.6 min of OpenCode on the 32K profile with auto, 705/705 HTTP 200, 0 leaked tags, 0 restarts, peak 29.83 GiB)"
 
 [hardware]
 measured_on = "Apple M5 Ultra, 96 GiB unified memory"
-memory_peak_gib = 29.83         # 32K profile soak peak (measured on RC4)
-memory_booked_gib = 31.00       # peak + 1.5 GiB, rounded up to 0.25 GiB (RC4); 400K: [serve.long_context]
+memory_peak_gib = 29.48         # 32K profile peak the booking is based on (RC4)
+memory_peak_soak_max_gib = 29.83   # lifetime max over the RC4 OpenCode soak
+memory_booked_gib = 31.00       # memory_peak_gib + 1.5 GiB, rounded up to 0.25 GiB (RC4); 400K: [serve.long_context]
 prefill_tok_s = "10,833 / 10,750 at 8K / 32K (RC5: 8,620 / 8,300; RC4: 4,518 / 4,327)"
 decode_x1_tok_s = "code: 127.7 plain / 214.4 MTP-3 / 277.5 auto; chat: 127.4 / 175.1 / 176.4; multi-prompt medians (RC5 code: 127.8 / 212.2 / 287.4)"
-decode_c8_c16_tok_s = "code: plain 540.3 / 779.8, auto 532.8 / 760.6; chat: plain 516.2 / 771.8, auto 444.8 / 674.5; total over distinct prompts. Measured on RC6 737dfdfbe9 (patches 0001-0020, load 1.7); the auto fix in the release tip was A/B-checked as neutral at C=8/16."
+decode_c8_c16_tok_s = "code: plain 540.3 / 779.8, auto 532.8 / 760.6; chat: plain 516.2 / 771.8, auto 444.8 / 674.5; total over distinct prompts. Measured on RC6 737dfdfbe9 (patches 0001-0020, load 1.7); auto A/B-checked as neutral at C=8/16; plain is unaffected by patch 0021."
 disk_gb = 64                      # checkpoint and drafter; the engine checkout and build need a few GB more; 400K adds spill_gb
 note = "only the M5 Ultra has been measured; numbers from one chip do not predict another or a smaller memory size"
