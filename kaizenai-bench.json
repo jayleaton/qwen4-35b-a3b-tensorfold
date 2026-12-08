@@ -64,6 +64,39 @@
       "notes": "r9700/README.md Speed, rc3m, stock: total wall-clock decode over 1/2/4/8/16 distinct prompts at once (16K context) and 32 (4K context), plain (--no-drafts), greedy; 1-16 are the first of two runs (the second agreed within 4.5%), 32 is one run. Same batch: 16 streams same prompt 1,008 tok/s, 32 same prompt (4K) 1,057 tok/s; T=1 top-k 20 distinct 137/202/320/477/628 tok/s."
     },
     {
+      "hardware": "r9700",
+      "hardware_count": 1,
+      "backend": "hip",
+      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0018 (rc3m)",
+      "drafting": "dflash2",
+      "rate_scope": "aggregate",
+      "decode": {
+        "2": 339.9,
+        "4": 334.7,
+        "8": 498.8,
+        "16": 631.1,
+        "32": 764.5
+      },
+      "notes": "rc3m, stock (0 mV, 300 W), same batch as the plain rows: total wall-clock decode over 2/4/8/16 distinct prompts at once (16K context, --parallel 16) and 32 (4K context, --parallel 32), default DFlash2 drafter, greedy, 256 tokens; 2-16 are the first of two runs (second: 366.9/337.2/501.5/625.7), 32 is one run. Every reply equals the same prompt served alone. T=1 top-k 20 distinct (first run): 292.0/337.3/483.2/635.3, 32: 676.8. One-stream C1 is the per-stream DFlash2 row (404.4, code)."
+    },
+    {
+      "hardware": "r9700",
+      "hardware_count": 1,
+      "backend": "hip",
+      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0018 (rc3m)",
+      "drafting": "mtp",
+      "rate_scope": "aggregate",
+      "decode": {
+        "1": 217.8,
+        "2": 321.9,
+        "4": 431.9,
+        "8": 502.7,
+        "16": 631.9,
+        "32": 765.1
+      },
+      "notes": "rc3m, stock (0 mV, 300 W), same batch: total wall-clock decode over 1/2/4/8/16 distinct prompts at once (16K context, --parallel 16) and 32 (4K context, --parallel 32), --mtp-drafts 3, greedy, 256 tokens, one run each. Every reply equals the same prompt served alone. One-stream engine bench (code, median of 3): 227.6 tok/s."
+    },
+    {
       "hardware": "apple-m5-ultra-96gb",
       "hardware_count": 1,
       "backend": "metal",
