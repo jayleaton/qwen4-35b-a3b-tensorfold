@@ -31,34 +31,37 @@
       "hardware": "r9700",
       "hardware_count": 1,
       "backend": "hip",
-      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0012 (rc3h)",
+      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0018 (rc3m)",
       "drafting": "dflash2",
+      "acceptance_length": 5.54,
       "context_capacity": 131072,
       "slots": 1,
       "rate_scope": "per-stream",
       "decode": {
-        "1": 335.7
+        "1": 404.4
       },
       "prefill": {
-        "8k": 11100,
-        "32k": 10380
+        "8k": 12968,
+        "32k": 12711
       },
-      "notes": "r9700/README.md Speed, default serve (DFlash2), engine bench, greedy, code prompt. Same table: edit 520.9; --mtp-drafts 3 code/edit 220.7/399.1; plain 143.8 tok/s; long arm (kv=nvme) 400K prompt prefill 5,433 tok/s, decode 189.8 tok/s."
+      "notes": "r9700/README.md Speed, rc3m, stock (0 mV, 300 W), HIP 7.17, EXL3 4.36 bpw v3, default serve (DFlash2), engine bench, greedy, code prompt: median of 3 runs (402.5-405.1). Medians: edit 614.5, chat 205.0, json 251.7, long 243.8; --mtp-drafts 3 code/edit 227.6/459.5; plain 146.2 tok/s. One run: long arm (kv=nvme) 400K prompt prefill 6,396 tok/s, decode 253.6 tok/s. KL 0.019075 / top-1 96.20% vs HF BF16; 0 GPU faults."
     },
     {
       "hardware": "r9700",
       "hardware_count": 1,
       "backend": "hip",
-      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0012 (rc3h)",
-      "drafting": "dflash2",
+      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0018 (rc3m)",
+      "drafting": "none",
       "rate_scope": "aggregate",
       "decode": {
-        "1": 201.2,
-        "4": 315.9,
-        "8": 445.4,
-        "16": 536.0
+        "1": 140.0,
+        "2": 202.0,
+        "4": 331.0,
+        "8": 495.0,
+        "16": 623.0,
+        "32": 763.0
       },
-      "notes": "r9700/README.md Speed: total decode over 1/4/8/16 distinct prompts at once; with more than one request in flight decode runs plain. Same table: 16 streams same prompt 921.6, 16 distinct sent all at once (mean) 620.0 tok/s."
+      "notes": "r9700/README.md Speed, rc3m, stock: total wall-clock decode over 1/2/4/8/16 distinct prompts at once (16K context) and 32 (4K context), plain (--no-drafts), greedy; 1-16 are the first of two runs (the second agreed within 4.5%), 32 is one run. Same batch: 16 streams same prompt 1,008 tok/s, 32 same prompt (4K) 1,057 tok/s; T=1 top-k 20 distinct 137/202/320/477/628 tok/s."
     },
     {
       "hardware": "apple-m5-ultra-96gb",

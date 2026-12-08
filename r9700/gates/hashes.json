@@ -28,23 +28,23 @@
  "expected": {
   "*": {
    "fibonacci-raw": {
-    "greedy": "005860e7d2c7",
+    "greedy": "79f4e1ea32eb",
     "sampled": [
-     "8cd32155d148",
-     "66d49257e5bc",
-     "dc3d2386a578",
-     "4fd149f71c26",
-     "0efdd970f8cc"
+     "37161fb2c143",
+     "eb4d2f878002",
+     "d3f3d3f79653",
+     "35889b51ff89",
+     "a2c906bf74ed"
     ]
    },
    "gpu-chat-no-think": {
-    "greedy": "553230871840",
+    "greedy": "c8c3ee03fc55",
     "sampled": [
-     "71546e568896",
-     "b9c184028db3",
-     "a6167daff20a",
-     "8b1be395322e",
-     "4e405e5acc44"
+     "d1cfc87d66a6",
+     "fd1f78961f33",
+     "3cf17cdcea70",
+     "6fe6b12cff93",
+     "a0f59978c731"
     ]
    }
   }

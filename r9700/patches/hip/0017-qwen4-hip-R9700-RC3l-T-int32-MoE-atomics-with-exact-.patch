@@ -1,0 +1,1530 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 10:00:00 +0700
+Subject: [PATCH 17/17] qwen4 hip: R9700 RC3l-T int32 MoE atomics with exact
+ overflow replay and faster exact head screen
+
+Squashed from the R9700 integration history (first-parent, oldest first):
+
+- hip/exl3: split int32/int64 W4A8 MoE acc and sparse 4b+4b exact head_screen
+- hip/exl3+ops: sparse unzeroed MoE ovf log, u32x4 combine, and warp-bitonic topk_join
+- hip/exl3+ops: early-exit topk_join, zero-overhead screen4 xstats, and ssum acc guard
+- hip: refresh gfx1201 kernel contract records and revert tf_topk_join
+- hip/exl3: sparse per-row mask refine, parallel mark, exact_hot=16, and M=2 screen4 path
+- hip/exl3: restore 21-VGPR screen4_m1 and bound refine VGPRs via nounroll
+- contract/hip: refresh head_screen_mark and refine gfx1201 resource records
+---
+ zig/kernels/hip/exl3/exl3_w4a8_moe_acc.hpp    | 119 +++-
+ zig/kernels/hip/exl3/head_screen_exact.hpp    | 624 +++++++++---------
+ zig/src/core/contract/hip_records_exl3.zig    |  16 +-
+ .../contract/hip_records_exl3_prefill.zig     |   6 +-
+ .../families/flashnext/hip/head_screen.zig    |  22 +-
+ zig/src/hip/kernel_tests/exl3_head_screen.zig |  30 +-
+ zig/src/hip/launches/exl3_head_screen.zig     |  13 +-
+ zig/src/hip/launches/exl3_w4a8_rot.zig        |  69 +-
+ zig/src/hip/moe_exl3_route.zig                |  15 +-
+ zig/src/hip_serve/draw.zig                    |  14 +-
+ 10 files changed, 551 insertions(+), 377 deletions(-)
+
+diff --git a/zig/kernels/hip/exl3/exl3_w4a8_moe_acc.hpp b/zig/kernels/hip/exl3/exl3_w4a8_moe_acc.hpp
+index 064f1a1e9..0adaf4525 100644
+--- a/zig/kernels/hip/exl3/exl3_w4a8_moe_acc.hpp
++++ b/zig/kernels/hip/exl3/exl3_w4a8_moe_acc.hpp
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-// Deterministic fixed-point int64 atomic-accumulating MoE Down + L3-pinned slim HC combine for gfx1201.
++// Deterministic split int32-fast / int64-overflow atomic-accumulating MoE Down + L3-pinned slim HC combine for gfx1201.
+ 
+ #include "exl3/exl3_w4a8_moe_fast.hpp"
+ 
+@@ -9,7 +9,15 @@ namespace exl3 {
+ 
+ constexpr float kW8AccScale = 65536.0f;
+ constexpr float kW8AccInv = 1.0f / 65536.0f;
+-constexpr float kW8AccClamp = 1.0e17f;  // 8 * 1e17 < INT64_MAX (overflow-proof, covers |x| <= 1.5e12)
++constexpr float kW8AccClamp = 1.0e17f;      // 8 * 1e17 < INT64_MAX (overflow-proof, covers |x| <= 1.5e12)
++constexpr float kW8FastLim8 = 268435440.0f; // exact f32 < 2^28: 8 * 268435440 = 2,147,483,520 < INT32_MAX
++constexpr uint32_t kW8OvfCap = 262144u;     // unzeroed sparse int64 overflow log capacity (4 MiB)
++
++struct alignas(16) W8OvfEntry {
++    long long val;
++    uint32_t off;
++    uint32_t pad;
++};
+ 
+ struct Exl3W4A8MoeDownAccArgs {
+     const int8_t* xd_q;
+@@ -25,7 +33,10 @@ struct Exl3W4A8MoeDownAccArgs {
+     const int* members;
+     const float* wts;
+     const __half* svh_d;
+-    long long* acc;
++    int* acc;
++    W8OvfEntry* ovf_log;
++    uint8_t* ovf_row;
++    unsigned int* ovf_count;
+     int K;
+     int D;
+     int M;
+@@ -34,10 +45,14 @@ struct Exl3W4A8MoeDownAccArgs {
+     int nb0;
+     int nb_slice;
+     int item_start;
++    int slice_idx;
+ };
+ 
+ struct Exl3W4A8MoeCombineI32Args {
+-    long long* acc;
++    int* acc;
++    const W8OvfEntry* ovf_log;
++    uint8_t* ovf_row;
++    const unsigned int* ovf_count;
+     const float* wts;
+     const void* shared;
+     void* h;
+@@ -55,6 +70,7 @@ struct Exl3W4A8MoeCombineI32Args {
+     int m0;
+     int h_row_stride;
+     int h_stream_stride;
++    int slice_idx;
+ };
+ 
+ // Deterministic fixed-point int32 atomic-accumulating MoE Down into L3-pinned slab acc[nb_loc][M][128] (2 WGs/CU).
+@@ -102,6 +118,8 @@ __device__ __forceinline__ void w4a8_moe_down_acc_body(const Exl3W4A8MoeDownAccA
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) sv0[j] *= kHadScale;
+ 
++    const float fast_lim = (a.top_k <= 8) ? kW8FastLim8 : static_cast<float>((0x7fffffff / (a.top_k > 1 ? a.top_k : 1)) - 256);
++
+ #pragma clang loop unroll(full)
+     for (int i = 0; i < kW8MoeMT; ++i) {
+         if (16 * i >= cnt) break;
+@@ -129,14 +147,39 @@ __device__ __forceinline__ void w4a8_moe_down_acc_body(const Exl3W4A8MoeDownAccA
+                 float v[4] = {u4[0], u4[1], u4[2], u4[3]};
+                 fwht128(v, lane);
+                 const float ws = sm.e.wt[row];
+-                const long long off = (static_cast<long long>(nb_loc) * a.M + sm.e.tok[row]) * 128 + 4 * lane;
+-                unsigned long long* dst = reinterpret_cast<unsigned long long*>(a.acc + off);
++                const int tok = sm.e.tok[row];
++                const long long row_id = static_cast<long long>(nb_loc) * a.M + tok;
++                const long long off = row_id * 128 + 4 * lane;
++                float sc[4];
+ #pragma unroll
+-                for (int j = 0; j < 4; ++j) {
+-                    const float sc = fminf(fmaxf((v[j] * sv0[j]) * ws, -kW8AccClamp), kW8AccClamp);
+-                    const long long q = static_cast<long long>(rintf(sc));
+-                    __hip_atomic_fetch_add(dst + j, static_cast<unsigned long long>(q), __ATOMIC_RELAXED,
+-                                           __HIP_MEMORY_SCOPE_AGENT);
++                for (int j = 0; j < 4; ++j) sc[j] = (v[j] * sv0[j]) * ws;
++                const float ssum = (fabsf(sc[0]) + fabsf(sc[1])) + (fabsf(sc[2]) + fabsf(sc[3]));
++                int* dst = a.acc + off;
++                if (__builtin_expect(__ballot(!(ssum <= fast_lim)) == 0u, 1)) {
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        __hip_atomic_fetch_add(dst + j, __float2int_rn(sc[j]), __ATOMIC_RELAXED,
++                                               __HIP_MEMORY_SCOPE_AGENT);
++                    }
++                } else {
++                    bool wrote_ovf = false;
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        if (fabsf(sc[j]) <= fast_lim) {
++                            __hip_atomic_fetch_add(dst + j, __float2int_rn(sc[j]), __ATOMIC_RELAXED,
++                                                   __HIP_MEMORY_SCOPE_AGENT);
++                        } else {
++                            const float cl = fminf(fmaxf(sc[j], -kW8AccClamp), kW8AccClamp);
++                            const long long q = static_cast<long long>(rintf(cl));
++                            const uint32_t idx = __hip_atomic_fetch_add(&a.ovf_count[a.slice_idx], 1u, __ATOMIC_RELAXED,
++                                                                        __HIP_MEMORY_SCOPE_AGENT);
++                            if (idx < kW8OvfCap) a.ovf_log[idx] = {q, static_cast<uint32_t>(off + j), 0u};
++                            wrote_ovf = true;
++                        }
++                    }
++                    if (__ballot(wrote_ovf) != 0u && lane == 0) {
++                        __hip_atomic_store(&a.ovf_row[row_id], static_cast<uint8_t>(1u), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
++                    }
+                 }
+             }
+         }
+@@ -147,8 +190,8 @@ __device__ __forceinline__ void w4a8_moe_down_acc_body(const Exl3W4A8MoeDownAccA
+ #endif
+ }
+ 
+-// Slim HC combine consuming L3-hot int32 acc[nb_loc][M][128]; intermediate slices zero acc in place, final slice skips
+-// acc zeroing, and NT h/shared loads+stores preserve L3 xd_q across slices.
++// Slim HC combine consuming L3-hot int32 acc[nb_loc][M][128] + sparse int64 overflow log; intermediate slices zero
++// in place, final slice skips zeroing, and NT h/shared loads+stores preserve L3 xd_q across slices.
+ __device__ __forceinline__ void w4a8_moe_combine_hc_i32_body(const Exl3W4A8MoeCombineI32Args& a) {
+     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int nb_loc = static_cast<int>(blockIdx.x) * 4 + wave;
+@@ -157,25 +200,39 @@ __device__ __forceinline__ void w4a8_moe_combine_hc_i32_body(const Exl3W4A8MoeCo
+     const int nb = a.nb0 + nb_loc, nb_d = a.D >> 7, col = nb * 128 + 4 * lane;
+     const bool has_next_slice = (a.nb0 + a.nb_slice < nb_d);
+ 
+-    const long long aoff = (static_cast<long long>(nb_loc) * a.M + row) * 128 + 4 * lane;
+-    long long* ap = a.acc + aoff;
+-    const u32x4 lo = *reinterpret_cast<const u32x4*>(ap);
+-    const u32x4 hi = *reinterpret_cast<const u32x4*>(ap + 2);
+-    if (has_next_slice) {
+-        *reinterpret_cast<u32x4*>(ap) = u32x4{0, 0, 0, 0};
+-        *reinterpret_cast<u32x4*>(ap + 2) = u32x4{0, 0, 0, 0};
+-    }
++    const long long row_id = static_cast<long long>(nb_loc) * a.M + row;
++    const long long aoff = row_id * 128 + 4 * lane;
++    u32x4* ap = reinterpret_cast<u32x4*>(a.acc + aoff);
++    const u32x4 av = *ap;
++    if (has_next_slice) *ap = u32x4{0, 0, 0, 0};
+ 
+-    const long long a0 = static_cast<long long>((static_cast<uint64_t>(lo[1]) << 32) | lo[0]);
+-    const long long a1 = static_cast<long long>((static_cast<uint64_t>(lo[3]) << 32) | lo[2]);
+-    const long long a2 = static_cast<long long>((static_cast<uint64_t>(hi[1]) << 32) | hi[0]);
+-    const long long a3 = static_cast<long long>((static_cast<uint64_t>(hi[3]) << 32) | hi[2]);
+-    float acc[4] = {
+-        static_cast<float>(a0) * kW8AccInv,
+-        static_cast<float>(a1) * kW8AccInv,
+-        static_cast<float>(a2) * kW8AccInv,
+-        static_cast<float>(a3) * kW8AccInv,
+-    };
++    float acc[4];
++    const uint32_t n_ovf = (a.ovf_count != nullptr) ? a.ovf_count[a.slice_idx] : 0u;
++    if (__builtin_expect(n_ovf == 0u || a.ovf_row[row_id] == 0u, 1)) {
++        acc[0] = static_cast<float>(static_cast<int>(av[0])) * kW8AccInv;
++        acc[1] = static_cast<float>(static_cast<int>(av[1])) * kW8AccInv;
++        acc[2] = static_cast<float>(static_cast<int>(av[2])) * kW8AccInv;
++        acc[3] = static_cast<float>(static_cast<int>(av[3])) * kW8AccInv;
++    } else {
++        if (has_next_slice && lane == 0) a.ovf_row[row_id] = 0u;
++        long long s[4] = {
++            static_cast<long long>(static_cast<int>(av[0])),
++            static_cast<long long>(static_cast<int>(av[1])),
++            static_cast<long long>(static_cast<int>(av[2])),
++            static_cast<long long>(static_cast<int>(av[3])),
++        };
++        const uint32_t base_off = static_cast<uint32_t>(aoff);
++        const uint32_t lim = (n_ovf < kW8OvfCap) ? n_ovf : kW8OvfCap;
++        for (uint32_t i = 0; i < lim; ++i) {
++            const W8OvfEntry e = a.ovf_log[i];
++            const uint32_t d = e.off - base_off;
++            if (d < 4u) s[d] += e.val;
++        }
++        acc[0] = static_cast<float>(s[0]) * kW8AccInv;
++        acc[1] = static_cast<float>(s[1]) * kW8AccInv;
++        acc[2] = static_cast<float>(s[2]) * kW8AccInv;
++        acc[3] = static_cast<float>(s[3]) * kW8AccInv;
++    }
+     if (a.shared != nullptr) {
+         const float sw = (a.wts_stride > a.top_k) ? a.wts[static_cast<long long>(row) * a.wts_stride + a.top_k] : 1.f;
+         float sh[4];
+diff --git a/zig/kernels/hip/exl3/head_screen_exact.hpp b/zig/kernels/hip/exl3/head_screen_exact.hpp
+index 10a00680d..9cfa5e810 100644
+--- a/zig/kernels/hip/exl3/head_screen_exact.hpp
++++ b/zig/kernels/hip/exl3/head_screen_exact.hpp
+@@ -1,9 +1,9 @@
+ #pragma once
+ 
+-// Exact lossless head screen (4-bit plane 1 + 2-bit residual plane 2 + Cauchy-Schwarz L2 upper bounds):
+-// Stage 1 (4-bit) scores every column and bounds every block; top-hot blocks are rescored by mm16 to establish
+-// exact best_val[r]; Stage 2 (+2-bit) refines only blocks with bub4[r, b] >= best_val[r]; mm16_list then rescores
+-// only surviving blocks with bub6[r, b] >= best_val[r], guaranteeing provably exact full-head argmax.
++// Exact lossless head screen (4-bit plane 1 + 4-bit column-major residual plane 2 + Cauchy-Schwarz L2 upper bounds):
++// Stage 1 (4-bit) scores every column and bounds every 32-column wave; top-hot blocks are rescored by mm16 to establish
++// exact best_val[r]; Stage 2 (+4-bit) cooperatively refines only surviving columns with ub4[r, j] >= best_val[r];
++// mm16_list then rescores only surviving blocks with ub8[r, j] >= best_val[r], guaranteeing provably exact top-k.
+ 
+ namespace tf_exl3 {
+ 
+@@ -11,14 +11,12 @@ struct HeadScreenPackArgs {
+     const float* w;     // [128, N] fp32 rotated head columns for K-group g
+     u32x4* codes4;      // [K / 32, N] 4-bit symmetric uniform codes
+     __half* scales4;    // [K / 128, N] fp16 step for 4-bit codes
+-    u32x4* codes2;      // [K / 64, N] 2-bit symmetric uniform residual codes
+-    __half* scales2;    // [K / 128, N] fp16 step for 2-bit residual codes
++    u32x4* codes2;      // [N, K / 32] 4-bit symmetric uniform column-major residual codes
++    __half* scales2;    // [N, K / 128] fp16 step for 4-bit residual codes
+     float* enorm4;      // [N] fp32 accumulated err4_sq -> finalized L2 error bound after 4-bit
+-    float* enorm6;      // [N] fp32 accumulated err6_sq -> finalized L2 error bound after 4+2-bit
++    float* enorm6;      // [N] fp32 accumulated err8_sq -> finalized L2 error bound after 4+4-bit
+     float* wsq;         // [N] fp32 transient accumulated ||w_j||_2^2 across groups
+-    int g;
+-    int n_groups;
+-    int N;
++    int g, n_groups, N;
+ };
+ 
+ struct HeadScreenArgs {
+@@ -29,40 +27,34 @@ struct HeadScreenArgs {
+     void* y;               // [M, N] screened scores (y_kind)
+     float* y_f32;          // [M, N] optional exact fp32 yhat4 for Stage 2 refinement
+     float* bmax;           // [M, N / 128] each block's best screened score (for pick)
+-    float* bub;            // [M, N / 128] each block's provable BF16-safe upper bound
+-    int y_kind;
+-    int M;
+-    int K;
+-    int N;
++    float* bub;            // [M, (N / 128) * 4] each 32-col wave's provable BF16-safe upper bound
++    float* xstats;         // [M + M * (K / 32)] optional xnorm[M] + gsum32[M][K/32] for Stage 2
++    int y_kind, M, K, N;
+ };
+ 
+ struct HeadScreenMarkArgs {
+     const void* y;      // [M, N] scores after mm16_list on list0
+     const int* list0;   // [M, hot] top-hot block indices per row
+-    const float* bub4;  // [M, nb] Stage 1 upper bounds per block
++    const float* bub4;  // [M, nb * 4] Stage 1 per-wave upper bounds
+     float* best_val;    // [M] output: exact k_req[r]-th largest score over list0 per row
+-    uint8_t* need_s2;   // [nb] output: 1 if block needs Stage 2 refinement
++    uint8_t* need_s2;   // [nb] output: 4-bit wave mask of waves needing Stage 2 refinement
+     const int* k_req;   // [M] optional per-row top-k threshold count (null or <=1: greedy argmax)
+-    int y_kind;
+-    int M;
+-    int N;
+-    int hot;
++    int y_kind, M, N, hot;
+ };
+ 
+ struct HeadScreenRefineArgs {
+     const __half* xh;       // [M, K] rotated fp16 rows
+-    const u32x4* codes2;    // [K / 64, N] 2-bit residual codes
+-    const __half* scales2;  // [K / 128, N] 2-bit residual steps
+-    const float* enorm6;    // [N] L2 error bound after 4+2-bit (+ fp32 margin)
++    const u32x4* codes2;    // [N, K / 32] 4-bit column-major residual codes
++    const __half* scales2;  // [N, K / 128] 4-bit residual steps
++    const float* enorm6;    // [N] L2 error bound after 4+4-bit (+ fp32 margin)
++    const float* enorm4;    // [N] L2 error bound after 4-bit (for per-column pruning)
++    const float* xstats;    // [M + M * (K / 32)] xnorm[M] + gsum32[M][K/32] from Stage 1
+     const float* y_f32;     // [M, N] exact fp32 yhat4 from Stage 1
+-    const uint8_t* need_s2; // [nb] block mask from mark
++    const uint8_t* need_s2; // [nb] 4-bit wave mask from mark
+     const float* best_val;  // [M] exact best_val per row from mark
+-    void* y;                // [M, N] overwritten with refined yhat6 (y_kind)
++    void* y;                // [M, N] overwritten with refined yhat8 (y_kind)
+     int* surv_list;         // [nb] output: blockIdx.x if exact mm16 needed, else -1
+-    int y_kind;
+-    int M;
+-    int K;
+-    int N;
++    int y_kind, M, K, N;
+ };
+ 
+ #if TF_DEVICE_WMMA_GFX12
+@@ -95,7 +87,11 @@ __device__ __forceinline__ float screen_store_y(void* y, int y_kind, long long i
+     return __half2float(h);
+ }
+ 
+-// Pack K-group g (128 rows of K) into 4-bit Plane 1 + 2-bit residual Plane 2 and accumulate exact L2 residual norms.
++__device__ __forceinline__ float screen_q4(float v, float inv) {
++    return fminf(fmaxf(rintf(v * inv + 7.5f), 0.f), 15.f);
++}
++
++// Pack K-group g (128 rows of K) into 4-bit Plane 1 + 4-bit column-major residual Plane 2 and exact L2 norms.
+ __device__ __forceinline__ void screen_pack_body(const HeadScreenPackArgs& a) {
+     const int j = blockIdx.x * 128 + threadIdx.x;
+     if (j >= a.N) return;
+@@ -105,14 +101,12 @@ __device__ __forceinline__ void screen_pack_body(const HeadScreenPackArgs& a) {
+         const float v = a.w[(long long)i * N + j];
+         ss += v * v;
+     }
+-    // Plane 1: optimal 4-bit symmetric uniform step (16 levels, c - 7.5), refit 4x.
+     float s4 = 0.3352f * sqrtf(ss * (1.0f / 128.0f));
+     for (int it = 0; it < 4 && s4 > 0.f; ++it) {
+         const float inv = 1.0f / s4;
+         float num = 0.f, den = 0.f;
+         for (int i = 0; i < 128; ++i) {
+-            const float v = a.w[(long long)i * N + j];
+-            const float l = fminf(fmaxf(rintf(v * inv + 7.5f), 0.f), 15.f) - 7.5f;
++            const float v = a.w[(long long)i * N + j], l = screen_q4(v, inv) - 7.5f;
+             num += v * l;
+             den += l * l;
+         }
+@@ -120,35 +114,28 @@ __device__ __forceinline__ void screen_pack_body(const HeadScreenPackArgs& a) {
+         s4 = num / den;
+     }
+     const __half s4h = __float2half_rn(s4);
+-    const float s4q = __half2float(s4h);
++    const float s4q = __half2float(s4h), inv4 = s4q > 0.f ? 1.0f / s4q : 0.f;
+     a.scales4[(long long)g * N + j] = s4h;
+-    const float inv4 = s4q > 0.f ? 1.0f / s4q : 0.f;
+-
+     float err4_ss = 0.f;
+ #pragma unroll
+     for (int h = 0; h < 4; ++h) {
+         uint32_t word[4] = {0u, 0u, 0u, 0u};
+         for (int i = 0; i < 32; ++i) {
+-            const float v = a.w[(long long)(h * 32 + i) * N + j];
+-            const float cf = fminf(fmaxf(rintf(v * inv4 + 7.5f), 0.f), 15.f);
+-            const uint32_t c = static_cast<uint32_t>(cf);
++            const float v = a.w[(long long)(h * 32 + i) * N + j], cf = screen_q4(v, inv4);
+             const int r = i & 7;
+-            word[i >> 3] |= c << (4 * (r >> 1) + 16 * (r & 1));
++            word[i >> 3] |= static_cast<uint32_t>(cf) << (4 * (r >> 1) + 16 * (r & 1));
+             const float e4 = v - (cf - 7.5f) * s4q;
+             err4_ss += e4 * e4;
+         }
+         a.codes4[(long long)(4 * g + h) * N + j] = u32x4{word[0], word[1], word[2], word[3]};
+     }
+-
+-    // Plane 2: optimal 2-bit symmetric uniform step (4 levels, c - 1.5) on exact 4-bit residual, refit 4x.
+-    float s2 = 0.9957f * sqrtf(err4_ss * (1.0f / 128.0f));
++    float s2 = 0.3352f * sqrtf(err4_ss * (1.0f / 128.0f));
+     for (int it = 0; it < 4 && s2 > 0.f; ++it) {
+         const float inv = 1.0f / s2;
+         float num = 0.f, den = 0.f;
+         for (int i = 0; i < 128; ++i) {
+             const float v = a.w[(long long)i * N + j];
+-            const float r4 = v - (fminf(fmaxf(rintf(v * inv4 + 7.5f), 0.f), 15.f) - 7.5f) * s4q;
+-            const float l = fminf(fmaxf(rintf(r4 * inv + 1.5f), 0.f), 3.f) - 1.5f;
++            const float r4 = v - (screen_q4(v, inv4) - 7.5f) * s4q, l = screen_q4(r4, inv) - 7.5f;
+             num += r4 * l;
+             den += l * l;
+         }
+@@ -156,43 +143,82 @@ __device__ __forceinline__ void screen_pack_body(const HeadScreenPackArgs& a) {
+         s2 = num / den;
+     }
+     const __half s2h = __float2half_rn(s2);
+-    const float s2q = __half2float(s2h);
+-    a.scales2[(long long)g * N + j] = s2h;
+-    const float inv2 = s2q > 0.f ? 1.0f / s2q : 0.f;
+-
+-    float err6_ss = 0.f;
++    const float s2q = __half2float(s2h), inv2 = s2q > 0.f ? 1.0f / s2q : 0.f;
++    a.scales2[(long long)j * a.n_groups + g] = s2h;
++    float err8_ss = 0.f;
+ #pragma unroll
+-    for (int h = 0; h < 2; ++h) {
++    for (int h = 0; h < 4; ++h) {
+         uint32_t word[4] = {0u, 0u, 0u, 0u};
+-        for (int i = 0; i < 64; ++i) {
+-            const float v = a.w[(long long)(h * 64 + i) * N + j];
+-            const float r4 = v - (fminf(fmaxf(rintf(v * inv4 + 7.5f), 0.f), 15.f) - 7.5f) * s4q;
+-            const float cf = fminf(fmaxf(rintf(r4 * inv2 + 1.5f), 0.f), 3.f);
+-            const uint32_t c = static_cast<uint32_t>(cf);
+-            const int r = i & 15;
+-            word[i >> 4] |= c << (2 * (r >> 1) + 16 * (r & 1));
+-            const float e6 = r4 - (cf - 1.5f) * s2q;
+-            err6_ss += e6 * e6;
++        for (int i = 0; i < 32; ++i) {
++            const float v = a.w[(long long)(h * 32 + i) * N + j];
++            const float r4 = v - (screen_q4(v, inv4) - 7.5f) * s4q, cf = screen_q4(r4, inv2);
++            const int r = i & 7;
++            word[i >> 3] |= static_cast<uint32_t>(cf) << (4 * (r >> 1) + 16 * (r & 1));
++            const float e8 = r4 - (cf - 7.5f) * s2q;
++            err8_ss += e8 * e8;
+         }
+-        a.codes2[(long long)(2 * g + h) * N + j] = u32x4{word[0], word[1], word[2], word[3]};
++        a.codes2[(long long)j * (4 * a.n_groups) + 4 * g + h] = u32x4{word[0], word[1], word[2], word[3]};
+     }
+-
+     const float tot_w = (g == 0 ? 0.f : a.wsq[j]) + ss;
+     const float tot_e4 = (g == 0 ? 0.f : a.enorm4[j]) + err4_ss;
+-    const float tot_e6 = (g == 0 ? 0.f : a.enorm6[j]) + err6_ss;
++    const float tot_e8 = (g == 0 ? 0.f : a.enorm6[j]) + err8_ss;
+     a.wsq[j] = tot_w;
+     if (g + 1 == a.n_groups) {
+-        // Conservative fp32 WMMA/fdot2 rounding margin (1e-3 * ||w_j||_2, >100x actual rounding diff).
+         const float eps = 1.0e-3f * sqrtf(tot_w);
+         a.enorm4[j] = sqrtf(tot_e4) * 1.0001f + eps;
+-        a.enorm6[j] = sqrtf(tot_e6) * 1.0001f + eps;
++        a.enorm6[j] = sqrtf(tot_e8) * 1.0001f + eps;
+     } else {
+         a.enorm4[j] = tot_e4;
+-        a.enorm6[j] = tot_e6;
++        a.enorm6[j] = tot_e8;
+     }
+ }
+ 
+-// Stage 1: 4-bit screened scores + exact Cauchy-Schwarz upper bounds per block.
++__device__ __forceinline__ float screen_dot4_q32_1(const u32x4& cur, const __half* xr_base) {
++    float acc = 0.f;
++#pragma unroll
++    for (int q = 0; q < 4; ++q) {
++        const uint32_t w = cur[q];
++        const cu32p xr = (cu32p)(xr_base + q * 8);
++        const uint32_t hb[4] = {
++            ((w & 0x000F000Fu) << 6) | 0x4C004C00u,
++            ((w & 0x00F000F0u) << 2) | 0x4C004C00u,
++            ((w & 0x0F000F00u) >> 2) | 0x4C004C00u,
++            ((w & 0xF000F000u) >> 6) | 0x4C004C00u,
++        };
++#pragma unroll
++        for (int p = 0; p < 4; ++p)
++            acc = __builtin_amdgcn_fdot2(__builtin_bit_cast(h2_t, hb[p]), __builtin_bit_cast(h2_t, xr[p]), acc, false);
++    }
++    return acc;
++}
++
++template <int MR>
++__device__ __forceinline__ void screen_dot4_q32(const u32x4& cur, const __half* xh, int M, int K, int k_base,
++                                                float (&acc)[MR]) {
++#pragma unroll
++    for (int q = 0; q < 4; ++q) {
++        const int k0 = k_base + q * 8;
++        const uint32_t w = cur[q];
++        const uint32_t hb[4] = {
++            ((w & 0x000F000Fu) << 6) | 0x4C004C00u,
++            ((w & 0x00F000F0u) << 2) | 0x4C004C00u,
++            ((w & 0x0F000F00u) >> 2) | 0x4C004C00u,
++            ((w & 0xF000F000u) >> 6) | 0x4C004C00u,
++        };
++#pragma unroll
++        for (int r = 0; r < MR; ++r) {
++            if (r < M) {
++                const cu32p xr = (cu32p)(xh + (long long)r * K + k0);
++#pragma unroll
++                for (int p = 0; p < 4; ++p)
++                    acc[r] = __builtin_amdgcn_fdot2(__builtin_bit_cast(h2_t, hb[p]),
++                                                    __builtin_bit_cast(h2_t, xr[p]), acc[r], false);
++            }
++        }
++    }
++}
++
++// Stage 1: 4-bit screened scores + exact Cauchy-Schwarz upper bounds per 32-col wave + xstats for Stage 2.
+ template <int MR>
+ __device__ __forceinline__ void screen4_body(const HeadScreenArgs& a) {
+     __shared__ float gsum[MR][kScreenMaxK / 128];
+@@ -203,6 +229,7 @@ __device__ __forceinline__ void screen4_body(const HeadScreenArgs& a) {
+     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+     const int M = a.M, K = a.K, N = a.N, G = K >> 7;
+     const int j = blockIdx.x * 128 + tid;
++    const bool save_stats = (blockIdx.x == 0 && a.xstats != nullptr);
+ 
+     for (int i = tid; i < M * G; i += 128) {
+         const int r = i / G, g = i % G;
+@@ -216,11 +243,23 @@ __device__ __forceinline__ void screen4_body(const HeadScreenArgs& a) {
+         gsum[r][g] = s;
+         gnorm2[r][g] = ss;
+     }
++    if (save_stats) {
++        const int n_q = 4 * G;
++        for (int i = tid; i < M * n_q; i += 128) {
++            const int r = i / n_q, gh = i - r * n_q;
++            const _Float16* xr = reinterpret_cast<const _Float16*>(a.xh) + (long long)r * K + gh * 32;
++            float sh = 0.f;
++            for (int k = 0; k < 32; ++k) sh += static_cast<float>(xr[k]);
++            a.xstats[M + i] = sh;
++        }
++    }
+     lds_barrier();
+     if (tid < M) {
+         float tot = 0.f;
+         for (int g = 0; g < G; ++g) tot += gnorm2[tid][g];
+-        xnorm[tid] = sqrtf(tot) * 1.0001f;
++        const float xn = sqrtf(tot) * 1.0001f;
++        xnorm[tid] = xn;
++        if (save_stats) a.xstats[tid] = xn;
+     }
+     lds_barrier();
+ 
+@@ -239,28 +278,7 @@ __device__ __forceinline__ void screen4_body(const HeadScreenArgs& a) {
+             const u32x4 cur = nxt;
+             const int idx_n = 4 * g + h + 1;
+             if (idx_n < 4 * G) nxt = __builtin_nontemporal_load(gl(col + (long long)idx_n * N));
+-#pragma unroll
+-            for (int q = 0; q < 4; ++q) {
+-                const int k0 = g * 128 + h * 32 + q * 8;
+-                const uint32_t w = cur[q];
+-                const uint32_t hb[4] = {
+-                    ((w & 0x000F000Fu) << 6) | 0x4C004C00u,
+-                    ((w & 0x00F000F0u) << 2) | 0x4C004C00u,
+-                    ((w & 0x0F000F00u) >> 2) | 0x4C004C00u,
+-                    ((w & 0xF000F000u) >> 6) | 0x4C004C00u,
+-                };
+-#pragma unroll
+-                for (int r = 0; r < MR; ++r) {
+-                    if (r < M) {
+-                        const cu32p xr = (cu32p)(a.xh + (long long)r * K + k0);
+-#pragma unroll
+-                        for (int p = 0; p < 4; ++p) {
+-                            acc[r] = __builtin_amdgcn_fdot2(__builtin_bit_cast(h2_t, hb[p]),
+-                                                            __builtin_bit_cast(h2_t, xr[p]), acc[r], false);
+-                        }
+-                    }
+-                }
+-            }
++            screen_dot4_q32<MR>(cur, a.xh, M, K, g * 128 + h * 32, acc);
+         }
+ #pragma unroll
+         for (int r = 0; r < MR; ++r) out[r] += s * (acc[r] - 23.5f * (r < M ? gsum[r][g] : 0.f));
+@@ -290,18 +308,22 @@ __device__ __forceinline__ void screen4_body(const HeadScreenArgs& a) {
+     if (tid < M) {
+         const long long at = (long long)tid * (N >> 7) + blockIdx.x;
+         a.bmax[at] = fmaxf(fmaxf(wmax[tid][0], wmax[tid][1]), fmaxf(wmax[tid][2], wmax[tid][3]));
+-        a.bub[at] = fmaxf(fmaxf(wub[tid][0], wub[tid][1]), fmaxf(wub[tid][2], wub[tid][3]));
++        const long long uat = at * 4;
++        a.bub[uat + 0] = wub[tid][0];
++        a.bub[uat + 1] = wub[tid][1];
++        a.bub[uat + 2] = wub[tid][2];
++        a.bub[uat + 3] = wub[tid][3];
+     }
+ }
+ 
+-// Find each row's exact k_req[r]-th largest logit over list0 blocks (scored by mm16) and mark blocks with bub4 >= thresh.
++// Find each row's exact k_req[r]-th largest logit over list0 blocks (scored by mm16) and emit 4-bit wave mask need_s2.
+ __device__ __forceinline__ void screen_mark_body(const HeadScreenMarkArgs& a) {
+     __shared__ uint8_t done[kScreenMaxBlocks];
+-    __shared__ uint8_t row_dup[kScreenMaxHot];
++    __shared__ uint8_t row_dup[4][kScreenMaxHot];
+     __shared__ float wmax[16];
+     __shared__ float best_s[kScreenMaxRows];
+     __shared__ int sm_cnt[16][16];
+-    __shared__ uint32_t sh_step[3];
++    __shared__ uint32_t sh_step[4][3];
+     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+     const int nb = a.N >> 7, M = a.M, hot = a.hot;
+ 
+@@ -314,239 +336,245 @@ __device__ __forceinline__ void screen_mark_body(const HeadScreenMarkArgs& a) {
+     lds_barrier();
+ 
+     const int n_cols = hot * 128;
+-    for (int r = 0; r < M; ++r) {
+-        const int k_req = (a.k_req != nullptr) ? a.k_req[r] : 1;
+-        if (k_req <= 1) {
+-            float lmax = __int_as_float(0xff800000);
+-            int lnan = 0;
+-            for (int idx = tid; idx < n_cols; idx += 512) {
+-                const int blk = a.list0[r * hot + (idx >> 7)];
+-                const int col = blk * 128 + (idx & 127);
+-                const float v = screen_load_y(a.y, a.y_kind, (long long)r * a.N + col);
+-                if (!(v == v)) lnan = 1;
+-                lmax = fmaxf(lmax, v);
+-            }
+-            if (tid == 0) sh_step[2] = 0u;
+-            lds_barrier();
+-            if (__ballot(lnan != 0)) {
+-                if (lane == 0) atomicOr(&sh_step[2], 1u);
+-            }
+-#pragma unroll
+-            for (int o = 16; o > 0; o >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, o, 32));
+-            if (lane == 0) wmax[wave] = lmax;
+-            lds_barrier();
+-            if (wave == 0) {
+-                float gm = (lane < 16) ? wmax[lane] : __int_as_float(0xff800000);
+-#pragma unroll
+-                for (int o = 8; o > 0; o >>= 1) gm = fmaxf(gm, __shfl_xor(gm, o, 32));
+-                if (lane == 0) {
+-                    const float thr = (sh_step[2] != 0u) ? __int_as_float(0xff800000) : gm;
+-                    best_s[r] = thr;
+-                    a.best_val[r] = thr;
+-                }
+-            }
+-            lds_barrier();
+-            continue;
+-        }
++    const int ng = (M <= 1) ? 1 : (M == 2 && n_cols <= 4096) ? 2 : (n_cols <= 2048 ? 4 : (n_cols <= 4096 ? 2 : 1));
++    const int gw = 16 / ng, g = wave / gw, lwave = wave - g * gw, gtid = lwave * 32 + lane, gthr = gw * 32;
++    const int n_per = (n_cols + gthr - 1) / gthr, end_shift = (a.y_kind == 2) ? 16 : 0;
+ 
+-        if (tid < hot) {
+-            const int blk = a.list0[r * hot + tid];
++    for (int r0 = 0; r0 < M; r0 += ng) {
++        const int r = r0 + g;
++        const bool active = (r < M);
++        const int k_req = (active && a.k_req != nullptr) ? a.k_req[r] : 1;
++        if (active && gtid < hot) {
++            const int blk = a.list0[r * hot + gtid];
+             uint8_t dup = (blk < 0 || blk >= nb) ? 1u : 0u;
+-            for (int p = 0; p < tid && !dup; ++p) {
++            for (int p = 0; p < gtid && !dup; ++p)
+                 if (a.list0[r * hot + p] == blk) dup = 1u;
+-            }
+-            row_dup[tid] = dup;
++            row_dup[g][gtid] = dup;
+         }
+-        if (tid == 0) sh_step[2] = 0u;
++        if (gtid == 0) { sh_step[g][0] = 0u; sh_step[g][1] = 0u; sh_step[g][2] = 0u; }
+         lds_barrier();
+ 
+-        uint32_t prefix = 0u, mask = 0u;
+-        int rem = k_req;
+-        const int end_shift = (a.y_kind == 2) ? 16 : 0;
+-        for (int shift = 28; shift >= end_shift; shift -= 4) {
+-            int cnt[16];
+-#pragma unroll
+-            for (int b = 0; b < 16; ++b) cnt[b] = 0;
+-            int lnan = 0;
+-            for (int idx = tid; idx < n_cols; idx += 512) {
+-                const int bpos = idx >> 7;
+-                if (row_dup[bpos]) continue;
+-                const int blk = a.list0[r * hot + bpos];
+-                const float v = screen_load_y(a.y, a.y_kind, (long long)r * a.N + blk * 128 + (idx & 127));
+-                if (!(v == v)) {
+-                    lnan = 1;
+-                    continue;
+-                }
+-                const uint32_t kv = screen_ord(v);
+-                if ((kv & mask) == prefix) cnt[(kv >> shift) & 15u] += 1;
+-            }
+-            if (shift == 28 && __ballot(lnan != 0)) {
+-                if (lane == 0) atomicOr(&sh_step[2], 1u);
+-            }
+-#pragma unroll
+-            for (int b = 0; b < 16; ++b) {
+-                int c = cnt[b];
+-#pragma unroll
+-                for (int o = 16; o > 0; o >>= 1) c += __shfl_xor(c, o, 32);
+-                if (lane == b) sm_cnt[wave][b] = c;
+-            }
+-            lds_barrier();
+-            if (wave == 0) {
+-                int tot = 0;
+-                if (lane < 16) {
+-                    const int b = 15 - lane;
+-#pragma unroll
+-                    for (int w = 0; w < 16; ++w) tot += sm_cnt[w][b];
+-                }
+-                int inc = tot;
+-#pragma unroll
+-                for (int o = 1; o < 16; o <<= 1) {
+-                    const int p = __shfl_up(inc, o, 32);
+-                    if (lane >= o) inc += p;
+-                }
+-                const int exc = inc - tot;
+-                const unsigned int ge = __ballot(lane < 16 && inc >= rem);
+-                if (ge == 0u) {
+-                    if (lane == 0) {
+-                        sh_step[0] = 0u;
+-                        sh_step[1] = 1u;
+-                        sh_step[2] = 1u;
+-                    }
+-                } else {
+-                    const int pick = __ffs(ge) - 1;
+-                    if (lane == pick) {
+-                        sh_step[0] = static_cast<uint32_t>(15 - pick);
+-                        sh_step[1] = static_cast<uint32_t>(rem - exc);
++        uint32_t kv[16];
++        uint16_t vmask = 0u;
++        float lmax = __int_as_float(0xff800000);
++        int lnan = 0;
++        if (active) {
++            if (k_req <= 1) {
++                for (int idx = gtid; idx < n_cols; idx += gthr) {
++                    const int blk = a.list0[r * hot + (idx >> 7)];
++                    if (blk >= 0 && blk < nb) {
++                        const float v = screen_load_y(a.y, a.y_kind, (long long)r * a.N + blk * 128 + (idx & 127));
++                        if (!(v == v)) lnan = 1;
++                        lmax = fmaxf(lmax, v);
+                     }
+                 }
+-            }
+-            lds_barrier();
+-            if (sh_step[2] != 0u) break;
+-            prefix |= sh_step[0] << shift;
+-            mask |= 15u << shift;
+-            rem = static_cast<int>(sh_step[1]);
+-        }
+-        if (tid == 0) {
+-            float thr;
+-            if (sh_step[2] != 0u) {
+-                thr = __int_as_float(0xff800000);
+             } else {
++                for (int j = 0; j < n_per; ++j) {
++                    const int idx = gtid + j * gthr;
++                    if (idx < n_cols && !row_dup[g][idx >> 7]) {
++                        const int blk = a.list0[r * hot + (idx >> 7)];
++                        const float v = screen_load_y(a.y, a.y_kind, (long long)r * a.N + blk * 128 + (idx & 127));
++                        if (!(v == v)) lnan = 1;
++                        else { kv[j] = screen_ord(v); vmask |= static_cast<uint16_t>(1u << j); }
++                    }
++                }
++            }
++            if (__ballot(lnan != 0) && lane == 0) atomicOr(&sh_step[g][2], 1u);
++            if (k_req <= 1) {
++#pragma unroll
++                for (int o = 16; o > 0; o >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, o, 32));
++                if (lane == 0) wmax[wave] = lmax;
++            }
++        }
++        lds_barrier();
++
++        bool any_radix = false;
++        for (int gg = 0; gg < ng && r0 + gg < M; ++gg)
++            if (((a.k_req != nullptr) ? a.k_req[r0 + gg] : 1) > 1) any_radix = true;
++        if (active && k_req <= 1 && lwave == 0) {
++            float gm = (lane < gw) ? wmax[g * gw + lane] : __int_as_float(0xff800000);
++#pragma unroll
++            for (int o = 8; o > 0; o >>= 1) gm = fmaxf(gm, __shfl_xor(gm, o, 32));
++            if (lane == 0) {
++                const float thr = (sh_step[g][2] != 0u) ? __int_as_float(0xff800000) : gm;
++                best_s[r] = thr;
++                a.best_val[r] = thr;
++            }
++        }
++        if (any_radix) {
++            uint32_t prefix = 0u, mask = 0u;
++            int rem = k_req;
++            const bool do_r = (active && k_req > 1);
++            for (int shift = 28; shift >= end_shift; shift -= 4) {
++                if (lane < 16) sm_cnt[wave][lane] = 0;
++                lds_barrier();
++                if (do_r && sh_step[g][2] == 0u) {
++                    for (int j = 0; j < n_per; ++j)
++                        if (((vmask >> j) & 1u) != 0u && (kv[j] & mask) == prefix)
++                            atomicAdd(&sm_cnt[wave][(kv[j] >> shift) & 15u], 1);
++                }
++                lds_barrier();
++                if (do_r && sh_step[g][2] == 0u && lwave == 0) {
++                    int tot = 0;
++                    if (lane < 16) for (int w = 0; w < gw; ++w) tot += sm_cnt[g * gw + w][15 - lane];
++                    int inc = tot;
++#pragma unroll
++                    for (int o = 1; o < 16; o <<= 1) {
++                        const int p = __shfl_up(inc, o, 32);
++                        if (lane >= o) inc += p;
++                    }
++                    const unsigned int ge = __ballot(lane < 16 && inc >= rem);
++                    if (ge == 0u) {
++                        if (lane == 0) sh_step[g][2] = 1u;
++                    } else if (lane == __ffs(ge) - 1) {
++                        sh_step[g][0] = static_cast<uint32_t>(15 - lane);
++                        sh_step[g][1] = static_cast<uint32_t>(rem - (inc - tot));
++                    }
++                }
++                lds_barrier();
++                if (do_r && sh_step[g][2] == 0u) {
++                    prefix |= sh_step[g][0] << shift;
++                    mask |= 15u << shift;
++                    rem = static_cast<int>(sh_step[g][1]);
++                }
++            }
++            if (do_r && gtid == 0) {
+                 if (end_shift == 16 && (prefix & 0x80000000u) == 0u) prefix |= 0xffffu;
+-                thr = screen_unord(prefix);
++                const float thr = (sh_step[g][2] != 0u) ? __int_as_float(0xff800000) : screen_unord(prefix);
++                best_s[r] = thr;
++                a.best_val[r] = thr;
+             }
+-            best_s[r] = thr;
+-            a.best_val[r] = thr;
+         }
+         lds_barrier();
+     }
+ 
+     for (int b = tid; b < nb; b += 512) {
+-        uint8_t need = 0u;
++        uint8_t mask4 = 0u;
+         if (!done[b]) {
+-            for (int r = 0; r < M; ++r) {
+-                if (!(a.bub4[(long long)r * nb + b] < best_s[r])) need = 1u;
+-            }
+-        }
+-        a.need_s2[b] = need;
+-    }
+-}
+-
+-// Stage 2: refine only blocks with need_s2[b] == 1 using Plane 2 (+2-bit residual), outputting surv_list[b] = b or -1.
+-template <int MR>
+-__device__ __forceinline__ void screen_refine_body(const HeadScreenRefineArgs& a) {
+-    const int tid = threadIdx.x;
+-    if (!a.need_s2[blockIdx.x]) {
+-        if (tid == 0) a.surv_list[blockIdx.x] = -1;
+-        return;
+-    }
+-    __shared__ float gsum[MR][kScreenMaxK / 128];
+-    __shared__ float gnorm2[MR][kScreenMaxK / 128];
+-    __shared__ float xnorm[MR];
+-    __shared__ float wub[MR][4];
+-    const int lane = tid & 31, wave = tid >> 5;
+-    const int M = a.M, K = a.K, N = a.N, G = K >> 7;
+-    const int j = blockIdx.x * 128 + tid;
+-
+-    for (int i = tid; i < M * G; i += 128) {
+-        const int r = i / G, g = i % G;
+-        const _Float16* xr = reinterpret_cast<const _Float16*>(a.xh) + (long long)r * K + g * 128;
+-        float s = 0.f, ss = 0.f;
+-        for (int k = 0; k < 128; ++k) {
+-            const float xv = static_cast<float>(xr[k]);
+-            s += xv;
+-            ss += xv * xv;
+-        }
+-        gsum[r][g] = s;
+-        gnorm2[r][g] = ss;
+-    }
+-    lds_barrier();
+-    if (tid < M) {
+-        float tot = 0.f;
+-        for (int g = 0; g < G; ++g) tot += gnorm2[tid][g];
+-        xnorm[tid] = sqrtf(tot) * 1.0001f;
+-    }
+-    lds_barrier();
+-
+-    float delta[MR];
+ #pragma unroll
+-    for (int r = 0; r < MR; ++r) delta[r] = 0.f;
+-    const u32x4* col = a.codes2 + j;
+-    u32x4 nxt = __builtin_nontemporal_load(gl(col));
+-    for (int g = 0; g < G; ++g) {
+-        const float s = __half2float(a.scales2[(long long)g * N + j]);
+-        float acc[MR];
+-#pragma unroll
+-        for (int r = 0; r < MR; ++r) acc[r] = 0.f;
+-#pragma unroll
+-        for (int h = 0; h < 2; ++h) {
+-            const u32x4 cur = nxt;
+-            const int idx_n = 2 * g + h + 1;
+-            if (idx_n < 2 * G) nxt = __builtin_nontemporal_load(gl(col + (long long)idx_n * N));
+-#pragma unroll
+-            for (int q = 0; q < 4; ++q) {
+-                const int k0 = g * 128 + h * 64 + q * 16;
+-                uint32_t hb[8];
+-#pragma unroll
+-                for (int p = 0; p < 8; ++p) hb[p] = (((cur[q] >> (2 * p)) & 0x00030003u) << 8) | 0x44004400u;
+-#pragma unroll
+-                for (int r = 0; r < MR; ++r) {
+-                    if (r < M) {
+-                        const cu32p xr = (cu32p)(a.xh + (long long)r * K + k0);
+-#pragma unroll
+-                        for (int p = 0; p < 8; ++p) {
+-                            acc[r] = __builtin_amdgcn_fdot2(__builtin_bit_cast(h2_t, hb[p]),
+-                                                            __builtin_bit_cast(h2_t, xr[p]), acc[r], false);
+-                        }
++            for (int w = 0; w < 4; ++w) {
++                for (int r = 0; r < M; ++r) {
++                    if (!(a.bub4[((long long)r * nb + b) * 4 + w] < best_s[r])) {
++                        mask4 |= static_cast<uint8_t>(1u << w);
++                        break;
+                     }
+                 }
+             }
+         }
+-#pragma unroll
+-        for (int r = 0; r < MR; ++r) delta[r] += s * (acc[r] - 5.5f * (r < M ? gsum[r][g] : 0.f));
++        a.need_s2[b] = mask4;
+     }
++}
+ 
+-    const float e6 = a.enorm6[j];
++// Stage 2: cooperative-wave sparse column refinement using column-major 4-bit residual Plane 2.
++template <int MR>
++__device__ __forceinline__ void screen_refine_body(const HeadScreenRefineArgs& a) {
++    const int tid = threadIdx.x;
++    const uint8_t wmask = a.need_s2[blockIdx.x];
++    if (wmask == 0u) {
++        if (tid == 0) a.surv_list[blockIdx.x] = -1;
++        return;
++    }
++    __shared__ float gsum32[MR][kScreenMaxK / 32];
++    __shared__ float xnorm[MR];
++    __shared__ float best[MR];
++    __shared__ uint8_t surv_cols[128];
++    __shared__ uint8_t surv_rmask[128];
++    __shared__ int wcnt[4];
++    __shared__ int woff[4];
++    __shared__ uint32_t sh_need;
++    const int lane = tid & 31, wave = tid >> 5;
++    const int M = a.M, K = a.K, N = a.N, G = K >> 7, n_q = K >> 5;
++
++    if (tid < M) {
++        xnorm[tid] = a.xstats[tid];
++        best[tid] = a.best_val[tid];
++    }
++    for (int i = tid; i < M * n_q; i += 128) {
++        const int r = i / n_q, gh = i - r * n_q;
++        gsum32[r][gh] = a.xstats[M + i];
++    }
++    if (tid == 0) sh_need = 0u;
++    lds_barrier();
++
++    uint8_t rmask = 0u;
++    if (((wmask >> wave) & 1u) != 0u) {
++        const int j = blockIdx.x * 128 + tid;
++        const float e4 = a.enorm4[j];
+ #pragma unroll
+-    for (int r = 0; r < MR; ++r) {
+-        if (r < M) {
+-            const long long at = (long long)r * N + j;
+-            const float v6 = a.y_f32[at] + delta[r];
+-            (void)screen_store_y(a.y, a.y_kind, at, v6);
+-            float u = screen_ub_safe(v6, xnorm[r], e6);
++        for (int r = 0; r < MR; ++r) {
++            if (r < M) {
++                const float v4 = a.y_f32[(long long)r * N + j];
++                if (!(screen_ub_safe(v4, xnorm[r], e4) < best[r])) rmask |= static_cast<uint8_t>(1u << r);
++            }
++        }
++    }
++    const uint32_t bm = __ballot(rmask != 0u);
++    if (lane == 0) wcnt[wave] = __popc(bm);
++    lds_barrier();
++    if (tid == 0) {
++        int acc = 0;
+ #pragma unroll
+-            for (int o = 16; o > 0; o >>= 1) u = fmaxf(u, __shfl_xor(u, o, 32));
+-            if (lane == 0) wub[r][wave] = u;
++        for (int w = 0; w < 4; ++w) {
++            woff[w] = acc;
++            acc += wcnt[w];
+         }
+     }
+     lds_barrier();
+-    if (tid == 0) {
+-        bool need = false;
+-        for (int r = 0; r < M; ++r) {
+-            const float bub6 = fmaxf(fmaxf(wub[r][0], wub[r][1]), fmaxf(wub[r][2], wub[r][3]));
+-            if (!(bub6 < a.best_val[r])) need = true;
+-        }
+-        a.surv_list[blockIdx.x] = need ? static_cast<int>(blockIdx.x) : -1;
++    const int n_surv = woff[3] + wcnt[3];
++    if (n_surv == 0) {
++        if (tid == 0) a.surv_list[blockIdx.x] = -1;
++        return;
+     }
++    if (rmask != 0u) {
++        const int pos = woff[wave] + __popc(bm & ((1u << lane) - 1u));
++        surv_cols[pos] = static_cast<uint8_t>(tid);
++        surv_rmask[pos] = rmask;
++    }
++    lds_barrier();
++
++    uint32_t wave_need = 0u;
++    for (int si = wave; si < n_surv; si += 4) {
++        const int j = blockIdx.x * 128 + static_cast<int>(surv_cols[si]);
++        const u32x4* cptr = a.codes2 + (long long)j * n_q;
++        const __half* sptr = a.scales2 + (long long)j * G;
++        const float e6 = a.enorm6[j];
++        uint32_t rm = static_cast<uint32_t>(surv_rmask[si]);
++        u32x4 c[2] = {{}, {}};
++        float sc[2] = {0.f, 0.f};
++        if (n_q <= 64) {
++            if (lane < n_q) { c[0] = __builtin_nontemporal_load(gl(cptr + lane)); sc[0] = __half2float(sptr[lane >> 2]); }
++            if (lane + 32 < n_q) { c[1] = __builtin_nontemporal_load(gl(cptr + lane + 32)); sc[1] = __half2float(sptr[(lane + 32) >> 2]); }
++        }
++        while (rm != 0u) {
++            const int r = __ffs(rm) - 1;
++            rm &= rm - 1u;
++            const __half* xr = a.xh + (long long)r * K;
++            float d = 0.f;
++            if (n_q <= 64) {
++#pragma clang loop unroll(disable)
++                for (int st = 0; st < 2; ++st) {
++                    const int gh = lane + st * 32;
++                    if (gh < n_q) d += sc[st] * (screen_dot4_q32_1(c[st], xr + gh * 32) - 23.5f * gsum32[r][gh]);
++                }
++            } else {
++                for (int gh = lane; gh < n_q; gh += 32) {
++                    const u32x4 cur = __builtin_nontemporal_load(gl(cptr + gh));
++                    d += __half2float(sptr[gh >> 2]) * (screen_dot4_q32_1(cur, xr + gh * 32) - 23.5f * gsum32[r][gh]);
++                }
++            }
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) d += __shfl_xor(d, o, 32);
++            if (lane == 0) {
++                const long long at = (long long)r * N + j;
++                const float v8 = a.y_f32[at] + d;
++                (void)screen_store_y(a.y, a.y_kind, at, v8);
++                if (!(screen_ub_safe(v8, xnorm[r], e6) < best[r])) wave_need = 1u;
++            }
++        }
++    }
++    if (lane == 0 && wave_need != 0u) atomicOr(&sh_need, 1u);
++    lds_barrier();
++    if (tid == 0) a.surv_list[blockIdx.x] = (sh_need != 0u) ? static_cast<int>(blockIdx.x) : -1;
+ }
+ 
+ #endif
+diff --git a/zig/src/core/contract/hip_records_exl3.zig b/zig/src/core/contract/hip_records_exl3.zig
+index 7eeece47a..3a4ebfc00 100644
+--- a/zig/src/core/contract/hip_records_exl3.zig
++++ b/zig/src/core/contract/hip_records_exl3.zig
+@@ -180,15 +180,15 @@ pub const records = [_]Record{
+     gfx12("tf_exl3_mm16_rot_gdn_k16_w4_f16", 256, .{ 64, 103, 20740 }),
+     gfx12("tf_exl3_mm16_list_k12_w4", 256, .{ 83, 49, 20740 }),
+     gfx12("tf_exl3_mm16_list_k16_w4", 256, .{ 83, 49, 20740 }),
+-    gfx12("tf_exl3_head_screen_pack", 128, .{ 31, 40, 0 }),
+-    gfx12("tf_exl3_head_screen_m1", 128, .{ 21, 42, 292 }),
+-    gfx12("tf_exl3_head_screen_m4", 128, .{ 29, 86, 1168 }),
+-    gfx12("tf_exl3_head_screen_m8", 128, .{ 37, 106, 2336 }),
++    gfx12("tf_exl3_head_screen_pack", 128, .{ 38, 40, 0 }),
++    gfx12("tf_exl3_head_screen_m1", 128, .{ 21, 54, 292 }),
++    gfx12("tf_exl3_head_screen_m4", 128, .{ 29, 58, 1168 }),
++    gfx12("tf_exl3_head_screen_m8", 128, .{ 37, 78, 2336 }),
+     gfx12("tf_exl3_head_screen_pick", 512, .{ 33, 85, 1696 }),
+-    gfx12("tf_exl3_head_screen_mark", 512, .{ 47, 81, 3244 }),
+-    gfx12("tf_exl3_head_screen_refine_m1", 128, .{ 42, 46, 276 }),
+-    gfx12("tf_exl3_head_screen_refine_m4", 128, .{ 42, 70, 1104 }),
+-    gfx12("tf_exl3_head_screen_refine_m8", 128, .{ 43, 90, 2208 }),
++    gfx12("tf_exl3_head_screen_mark", 512, .{ 44, 64, 3472 }),
++    gfx12("tf_exl3_head_screen_refine_m1", 128, .{ 73, 46, 812 }),
++    gfx12("tf_exl3_head_screen_refine_m4", 128, .{ 73, 46, 2372 }),
++    gfx12("tf_exl3_head_screen_refine_m8", 128, .{ 73, 46, 4452 }),
+     gfx12("tf_exl3_head_screen_2b_pack", 128, .{ 18, 26, 0 }),
+     gfx12("tf_exl3_head_screen_2b_m1", 128, .{ 29, 34, 144 }),
+     gfx12("tf_exl3_head_screen_2b_m4", 128, .{ 44, 62, 576 }),
+diff --git a/zig/src/core/contract/hip_records_exl3_prefill.zig b/zig/src/core/contract/hip_records_exl3_prefill.zig
+index fe26fe7cc..21bb30462 100644
+--- a/zig/src/core/contract/hip_records_exl3_prefill.zig
++++ b/zig/src/core/contract/hip_records_exl3_prefill.zig
+@@ -106,7 +106,7 @@ pub const records = [_]Record{
+     recGfx12("exl3_w4a8", "tf_exl3_w4a8_moe_gateup_k16", 512, .{ 200, 55, 49152 }),
+     recGfx12("exl3_w4a8", "tf_exl3_w4a8_moe_gateup_split_k16", 256, .{ 192, 48, 24576 }),
+     recGfx12("exl3_w4a8", "tf_exl3_w4a8_moe_down_k16", 256, .{ 192, 40, 24576 }),
+-    recGfx12("exl3_w4a8", "tf_exl3_w4a8_moe_down_acc_k8", 256, .{ 190, 48, 20992 }),
+-    recGfx12("exl3_w4a8", "tf_exl3_w4a8_moe_down_acc_k10", 256, .{ 190, 54, 22528 }),
+-    rec("exl3_w4a8", "tf_exl3_w4a8_moe_combine_hc_i32", 128, 0, .{ .{ 61, 30, 0 }, .{ 63, 34, 0 }, .{ 63, 34, 0 }, .{ 63, 34, 0 } }),
++    recGfx12("exl3_w4a8", "tf_exl3_w4a8_moe_down_acc_k8", 256, .{ 189, 54, 20992 }),
++    recGfx12("exl3_w4a8", "tf_exl3_w4a8_moe_down_acc_k10", 256, .{ 189, 60, 22528 }),
++    rec("exl3_w4a8", "tf_exl3_w4a8_moe_combine_hc_i32", 128, 0, .{ .{ 61, 34, 0 }, .{ 63, 34, 0 }, .{ 63, 34, 0 }, .{ 63, 38, 0 } }),
+ };
+diff --git a/zig/src/families/flashnext/hip/head_screen.zig b/zig/src/families/flashnext/hip/head_screen.zig
+index 184787793..f2dc925ac 100644
+--- a/zig/src/families/flashnext/hip/head_screen.zig
++++ b/zig/src/families/flashnext/hip/head_screen.zig
+@@ -8,8 +8,9 @@ const sl = exl3.mm16.screen;
+ const Ops = hip.ops.Ops;
+ const Tensor = hip.ops.Tensor;
+ 
+-/// Initial top blocks rescored by mm16 to tighten `best_val[r]` before Stage 2 pruning.
++/// Initial top blocks rescored by mm16 to tighten `best_val[r]` before Stage 2 pruning (drafter keeps 32).
+ pub const hot: usize = 32;
++pub const exact_hot: usize = 16;
+ 
+ /// Optional fast 2-bit plane attached only when a drafter opens (drafter tokens are verified by exact target).
+ pub const Draft2b = struct { codes: u64, scales: u64 };
+@@ -24,6 +25,7 @@ pub const Screen = struct {
+     enorm6: u64,
+     bmax: u64,
+     bub4: u64,
++    xstats: u64,
+     list: u64,
+     best_val: u64,
+     need_s2: u64,
+@@ -32,7 +34,7 @@ pub const Screen = struct {
+     draft2b: ?Draft2b = null,
+ };
+ 
+-/// Build the exact 4b+2b screen of the trellis `head` (null where unsupported); its buffers join `buffers`.
++/// Build the exact 4b+4b screen of the trellis `head` (null where unsupported); its buffers join `buffers`.
+ pub fn build(gpa: std.mem.Allocator, d: *const hip.Runtime, l: *const hip.Launcher, stream: hip.Stream, head: model.Projection, buffers: *std.ArrayList(hip.DeviceBuffer)) !?Screen {
+     const h = head.exl3 orelse return null;
+     const k: usize = head.k;
+@@ -42,16 +44,17 @@ pub fn build(gpa: std.mem.Allocator, d: *const hip.Runtime, l: *const hip.Launch
+     const nb = n / 128;
+     var sc: Screen = undefined;
+     inline for (
+-        .{ "codes4", "scales4", "codes2", "scales2", "enorm4", "enorm6", "bmax", "bub4", "list", "best_val", "need_s2", "surv_list", "k_req" },
++        .{ "codes4", "scales4", "codes2", "scales2", "enorm4", "enorm6", "bmax", "bub4", "xstats", "list", "best_val", "need_s2", "surv_list", "k_req" },
+         .{
+             sl.code4Bytes(k, n),
+             sl.scaleBytes(k, n),
+-            sl.code2Bytes(k, n),
++            sl.code4Bytes(k, n),
+             sl.scaleBytes(k, n),
+             sl.enormBytes(n),
+             sl.enormBytes(n),
+             sl.most_rows * nb * 4,
+-            sl.most_rows * nb * 4,
++            sl.bub4Bytes(sl.most_rows, n),
++            sl.xstatsBytes(sl.most_rows, k),
+             sl.most_rows * hot * 4,
+             sl.most_rows * 4,
+             nb,
+@@ -195,14 +198,15 @@ fn screenedWithK(o: Ops, m: *const model.Model, mixed: Tensor, rows: usize, d: ?
+         .y_f32 = y_f32,
+         .bmax = sc.bmax,
+         .bub = sc.bub4,
++        .xstats = sc.xstats,
+         .y_kind = 2,
+         .m = @intCast(rows),
+         .k = @intCast(k),
+         .n = @intCast(n),
+     }, o.stream);
+-    try sl.pick(o.l, sc.bmax, sc.list, rows, nb, hot, o.stream);
++    try sl.pick(o.l, sc.bmax, sc.list, rows, nb, exact_hot, o.stream);
+     const one: exl3.mm16.Member = .{ .suh = h.suh, .t = exl3.stored(h.trellis, h.halves, n), .svh = h.svh, .y = y.ptr, .n = n };
+-    try sl.project(o.l, xh, one, 2, rows, k, sc.list, rows * hot, o.stream);
++    try sl.project(o.l, xh, one, 2, rows, k, sc.list, rows * exact_hot, o.stream);
+     try sl.mark(o.l, .{
+         .y = y.ptr,
+         .list0 = sc.list,
+@@ -213,13 +217,15 @@ fn screenedWithK(o: Ops, m: *const model.Model, mixed: Tensor, rows: usize, d: ?
+         .y_kind = 2,
+         .m = @intCast(rows),
+         .n = @intCast(n),
+-        .hot = @intCast(hot),
++        .hot = @intCast(exact_hot),
+     }, o.stream);
+     try sl.refine(o.l, .{
+         .xh = xh,
+         .codes2 = sc.codes2,
+         .scales2 = sc.scales2,
+         .enorm6 = sc.enorm6,
++        .enorm4 = sc.enorm4,
++        .xstats = sc.xstats,
+         .y_f32 = y_f32,
+         .need_s2 = sc.need_s2,
+         .best_val = sc.best_val,
+diff --git a/zig/src/hip/kernel_tests/exl3_head_screen.zig b/zig/src/hip/kernel_tests/exl3_head_screen.zig
+index 77152fb3a..6e2807d96 100644
+--- a/zig/src/hip/kernel_tests/exl3_head_screen.zig
++++ b/zig/src/hip/kernel_tests/exl3_head_screen.zig
+@@ -52,7 +52,7 @@ test "head screen: exact 4b+2b cascade matches full mm16 argmax bit-for-bit acro
+     defer dcodes4.free();
+     var dscales4 = try t.alloc(sl.scaleBytes(k, n));
+     defer dscales4.free();
+-    var dcodes2 = try t.alloc(sl.code2Bytes(k, n));
++    var dcodes2 = try t.alloc(sl.code4Bytes(k, n));
+     defer dcodes2.free();
+     var dscales2 = try t.alloc(sl.scaleBytes(k, n));
+     defer dscales2.free();
+@@ -89,8 +89,10 @@ test "head screen: exact 4b+2b cascade matches full mm16 argmax bit-for-bit acro
+             defer dyf.free();
+             var dbmax = try t.alloc(rows * nb * 4);
+             defer dbmax.free();
+-            var dbub4 = try t.alloc(rows * nb * 4);
++            var dbub4 = try t.alloc(sl.bub4Bytes(rows, n));
+             defer dbub4.free();
++            var dxstats = try t.alloc(sl.xstatsBytes(rows, k));
++            defer dxstats.free();
+             var dlist = try t.alloc(rows * hot * 4);
+             defer dlist.free();
+             var dbest = try t.alloc(rows * 4);
+@@ -113,6 +115,7 @@ test "head screen: exact 4b+2b cascade matches full mm16 argmax bit-for-bit acro
+                 .y_f32 = at(dyf),
+                 .bmax = at(dbmax),
+                 .bub = at(dbub4),
++                .xstats = at(dxstats),
+                 .y_kind = 2,
+                 .m = @intCast(rows),
+                 .k = @intCast(k),
+@@ -128,7 +131,7 @@ test "head screen: exact 4b+2b cascade matches full mm16 argmax bit-for-bit acro
+                 defer d1.free();
+                 var dm1 = try t.alloc(nb * 4);
+                 defer dm1.free();
+-                var du1 = try t.alloc(nb * 4);
++                var du1 = try t.alloc(sl.bub4Bytes(1, n));
+                 defer du1.free();
+                 for (0..rows) |r| {
+                     const xr = at(dxh) + r * k * 2;
+@@ -141,6 +144,7 @@ test "head screen: exact 4b+2b cascade matches full mm16 argmax bit-for-bit acro
+                         .y_f32 = 0,
+                         .bmax = at(dm1),
+                         .bub = at(du1),
++                        .xstats = 0,
+                         .y_kind = 2,
+                         .m = 1,
+                         .k = @intCast(k),
+@@ -172,6 +176,8 @@ test "head screen: exact 4b+2b cascade matches full mm16 argmax bit-for-bit acro
+                 .codes2 = at(dcodes2),
+                 .scales2 = at(dscales2),
+                 .enorm6 = at(denorm6),
++                .enorm4 = at(denorm4),
++                .xstats = at(dxstats),
+                 .y_f32 = at(dyf),
+                 .need_s2 = at(dneed),
+                 .best_val = at(dbest),
+@@ -201,9 +207,11 @@ test "head screen: exact 4b+2b cascade matches full mm16 argmax bit-for-bit acro
+             };
+             for (0..rows) |r| {
+                 for (0..nb) |b| {
+-                    var bmax_exact: f32 = -std.math.inf(f32);
+-                    for (0..128) |c| bmax_exact = @max(bmax_exact, bf(ref[r * n + b * 128 + c]));
+-                    try std.testing.expect(bub4[r * nb + b] >= bmax_exact);
++                    for (0..4) |w| {
++                        var wmax_exact: f32 = -std.math.inf(f32);
++                        for (0..32) |c| wmax_exact = @max(wmax_exact, bf(ref[r * n + b * 128 + w * 32 + c]));
++                        try std.testing.expect(bub4[(r * nb + b) * 4 + w] >= wmax_exact);
++                    }
+                 }
+                 var best_ref: usize = 0;
+                 var best_got: usize = 0;
+@@ -340,7 +348,7 @@ test "head screen: exact top-k threshold (k_req > 1) matches full mm16 top-k set
+     defer dcodes4.free();
+     var dscales4 = try t.alloc(sl.scaleBytes(k, n));
+     defer dscales4.free();
+-    var dcodes2 = try t.alloc(sl.code2Bytes(k, n));
++    var dcodes2 = try t.alloc(sl.code4Bytes(k, n));
+     defer dcodes2.free();
+     var dscales2 = try t.alloc(sl.scaleBytes(k, n));
+     defer dscales2.free();
+@@ -376,8 +384,10 @@ test "head screen: exact top-k threshold (k_req > 1) matches full mm16 top-k set
+     defer dyf.free();
+     var dbmax = try t.alloc(rows * nb * 4);
+     defer dbmax.free();
+-    var dbub4 = try t.alloc(rows * nb * 4);
++    var dbub4 = try t.alloc(sl.bub4Bytes(rows, n));
+     defer dbub4.free();
++    var dxstats = try t.alloc(sl.xstatsBytes(rows, k));
++    defer dxstats.free();
+     var dlist = try t.alloc(rows * hot * 4);
+     defer dlist.free();
+     var dbest = try t.alloc(rows * 4);
+@@ -393,13 +403,13 @@ test "head screen: exact top-k threshold (k_req > 1) matches full mm16 top-k set
+     var full = head;
+     full.y = at(dref);
+     try exl3.mm16.project(&t.on, at(dxh), 1, false, &.{full}, 2, rows, k, 1, 0, t.on.exl3.flags, t.stream.handle);
+-    try sl.screen(&t.on, .{ .xh = at(dxh), .codes = at(dcodes4), .scales = at(dscales4), .enorm = at(denorm4), .y = at(dy), .y_f32 = at(dyf), .bmax = at(dbmax), .bub = at(dbub4), .y_kind = 2, .m = rows, .k = k, .n = n }, t.stream.handle);
++    try sl.screen(&t.on, .{ .xh = at(dxh), .codes = at(dcodes4), .scales = at(dscales4), .enorm = at(denorm4), .y = at(dy), .y_f32 = at(dyf), .bmax = at(dbmax), .bub = at(dbub4), .xstats = at(dxstats), .y_kind = 2, .m = rows, .k = k, .n = n }, t.stream.handle);
+     try sl.pick(&t.on, at(dbmax), at(dlist), rows, nb, hot, t.stream.handle);
+     var listed = head;
+     listed.y = at(dy);
+     try sl.project(&t.on, at(dxh), listed, 2, rows, k, at(dlist), rows * hot, t.stream.handle);
+     try sl.mark(&t.on, .{ .y = at(dy), .list0 = at(dlist), .bub4 = at(dbub4), .best_val = at(dbest), .need_s2 = at(dneed), .k_req = at(dkreq), .y_kind = 2, .m = rows, .n = n, .hot = hot }, t.stream.handle);
+-    try sl.refine(&t.on, .{ .xh = at(dxh), .codes2 = at(dcodes2), .scales2 = at(dscales2), .enorm6 = at(denorm6), .y_f32 = at(dyf), .need_s2 = at(dneed), .best_val = at(dbest), .y = at(dy), .surv_list = at(dsurv), .y_kind = 2, .m = rows, .k = k, .n = n }, t.stream.handle);
++    try sl.refine(&t.on, .{ .xh = at(dxh), .codes2 = at(dcodes2), .scales2 = at(dscales2), .enorm6 = at(denorm6), .enorm4 = at(denorm4), .xstats = at(dxstats), .y_f32 = at(dyf), .need_s2 = at(dneed), .best_val = at(dbest), .y = at(dy), .surv_list = at(dsurv), .y_kind = 2, .m = rows, .k = k, .n = n }, t.stream.handle);
+     try sl.project(&t.on, at(dxh), listed, 2, rows, k, at(dsurv), nb, t.stream.handle);
+     try t.stream.synchronize();
+ 
+diff --git a/zig/src/hip/launches/exl3_head_screen.zig b/zig/src/hip/launches/exl3_head_screen.zig
+index 346020a80..e86b4ace0 100644
+--- a/zig/src/hip/launches/exl3_head_screen.zig
++++ b/zig/src/hip/launches/exl3_head_screen.zig
+@@ -43,6 +43,7 @@ pub const ScreenArgs = extern struct {
+     y_f32: u64,
+     bmax: u64,
+     bub: u64,
++    xstats: u64 = 0,
+     y_kind: c_int,
+     m: c_int,
+     k: c_int,
+@@ -69,6 +70,8 @@ pub const RefineArgs = extern struct {
+     codes2: u64,
+     scales2: u64,
+     enorm6: u64,
++    enorm4: u64,
++    xstats: u64,
+     y_f32: u64,
+     need_s2: u64,
+     best_val: u64,
+@@ -145,6 +148,12 @@ pub fn scaleBytes(k: usize, n: usize) usize {
+ pub fn enormBytes(n: usize) usize {
+     return n * 4;
+ }
++pub fn bub4Bytes(rows: usize, n: usize) usize {
++    return rows * (n / 128) * 4 * 4;
++}
++pub fn xstatsBytes(rows: usize, k: usize) usize {
++    return rows * (1 + k / 32) * 4;
++}
+ 
+ /// Whether a [k, n] head takes a screen.
+ pub fn fits(k: usize, n: usize) bool {
+@@ -305,9 +314,9 @@ pub fn project(l: *const Launcher, xh: u64, member: mm16.Member, y_kind: c_int,
+ 
+ test "exl3 head screen: argument structs match the kernel layouts and Qwen4's head fits" {
+     try std.testing.expectEqual(@as(usize, 8 * 8 + 4 * 4), @sizeOf(PackArgs));
+-    try std.testing.expectEqual(@as(usize, 8 * 8 + 4 * 4), @sizeOf(ScreenArgs));
++    try std.testing.expectEqual(@as(usize, 9 * 8 + 4 * 4), @sizeOf(ScreenArgs));
+     try std.testing.expectEqual(@as(usize, 6 * 8 + 4 * 4), @sizeOf(MarkArgs));
+-    try std.testing.expectEqual(@as(usize, 9 * 8 + 4 * 4), @sizeOf(RefineArgs));
++    try std.testing.expectEqual(@as(usize, 11 * 8 + 4 * 4), @sizeOf(RefineArgs));
+     try std.testing.expectEqual(@as(usize, 5 * 8 + 4 * 4), @sizeOf(Screen2bArgs));
+     try std.testing.expect(fits(2048, 248320) and takes(8, 2048, 248320) and !takes(8, 1152, 1024) and takes(4, 1152, 1024));
+     try std.testing.expect(!fits(2048, 248320 + 64) and !fits(8192, 1024) and !fits(2048, 128 * 2049));
+diff --git a/zig/src/hip/launches/exl3_w4a8_rot.zig b/zig/src/hip/launches/exl3_w4a8_rot.zig
+index e387c59ba..27d0d7a01 100644
+--- a/zig/src/hip/launches/exl3_w4a8_rot.zig
++++ b/zig/src/hip/launches/exl3_w4a8_rot.zig
+@@ -260,6 +260,9 @@ pub const MoeDownAccArgs = extern struct {
+     wts: u64,
+     svh_d: u64,
+     acc: u64,
++    ovf_log: u64,
++    ovf_row: u64,
++    ovf_count: u64,
+     k: c_int,
+     d: c_int,
+     m: c_int,
+@@ -268,10 +271,14 @@ pub const MoeDownAccArgs = extern struct {
+     nb0: c_int,
+     nb_slice: c_int,
+     item_start: c_int,
++    slice_idx: c_int = 0,
+ };
+ 
+ pub const MoeCombineI32Args = extern struct {
+     acc: u64,
++    ovf_log: u64,
++    ovf_row: u64,
++    ovf_count: u64,
+     wts: u64,
+     shared: u64,
+     h: u64,
+@@ -289,12 +296,52 @@ pub const MoeCombineI32Args = extern struct {
+     m0: c_int,
+     h_row_stride: c_int = 0,
+     h_stream_stride: c_int = 0,
++    slice_idx: c_int = 0,
+ };
+ 
++pub const moe_ovf_cap: usize = 262144;
++
+ pub fn moeAccNbSlice(rows: usize, d: usize) usize {
+     const nb_tot = d / 128;
+-    if (rows <= 1024) return nb_tot;
+-    return @min(nb_tot, if (rows <= 2048) @as(usize, 8) else 2);
++    if (rows <= 2048) return nb_tot;
++    if (rows <= 4096) return @min(nb_tot, 8);
++    if (rows <= 8192) return @min(nb_tot, 4);
++    return @min(nb_tot, 2);
++}
++
++pub const MoeAccSlab = struct {
++    acc_off: usize,
++    row_off: usize,
++    count_off: usize,
++    zero_bytes: usize,
++    log_off: usize,
++    total_bytes: usize,
++    nb_slice: usize,
++    n_slices: usize,
++};
++
++pub fn moeAccSlabLayout(rows: usize, d: usize) MoeAccSlab {
++    const nb_tot = d / 128;
++    const nb_slice = moeAccNbSlice(rows, d);
++    const n_slices = cdiv(nb_tot, nb_slice);
++    const acc_bytes = rows * nb_slice * 128 * @sizeOf(i32);
++    const row_off = std.mem.alignForward(usize, acc_bytes, 256);
++    const row_bytes = rows * nb_slice;
++    const count_off = std.mem.alignForward(usize, row_off + row_bytes, 256);
++    const count_bytes = n_slices * @sizeOf(u32);
++    const zero_bytes = count_off + count_bytes;
++    const log_off = std.mem.alignForward(usize, zero_bytes, 256);
++    const log_bytes = moe_ovf_cap * 16;
++    return .{
++        .acc_off = 0,
++        .row_off = row_off,
++        .count_off = count_off,
++        .zero_bytes = zero_bytes,
++        .log_off = log_off,
++        .total_bytes = log_off + log_bytes,
++        .nb_slice = nb_slice,
++        .n_slices = n_slices,
++    };
+ }
+ 
+ pub fn moeDownAcc(l: *const Launcher, halves: u32, args: MoeDownAccArgs, item_slice: usize, s: S) Error!void {
+@@ -320,7 +367,7 @@ pub fn moeCombineHcI32(l: *const Launcher, args: MoeCombineI32Args, row_count: u
+     try l.go(l.exl3_w4a8.acc.moe_combine_hc_i32, dim(cdiv(@as(usize, @intCast(args.nb_slice)), 4), row_count, 1), dim(128, 1, 1), 0, s, &a);
+ }
+ 
+-/// L3-pinned nb-sliced int32 atomic moe_down interleaved with slim combine_hc (zeroes acc once, reuses across slices).
++/// L3-pinned nb-sliced split int32/int64 atomic moe_down interleaved with slim combine_hc (zeroes acc+meta only).
+ pub fn moeDownCombineI32SubMs(
+     l: *const Launcher,
+     halves: u32,
+@@ -333,13 +380,17 @@ pub fn moeDownCombineI32SubMs(
+     const rows: usize = @intCast(down.m);
+     const d: usize = @intCast(down.d);
+     const nb_tot = d / 128;
+-    const nb_slice = moeAccNbSlice(rows, d);
+-    const acc_bytes = rows * nb_slice * 128 * @sizeOf(i64);
+-    if (s != util.counting and acc_bytes != 0)
+-        try runtime.check(l.r.api.hipMemsetAsync(@ptrFromInt(down.acc), 0, acc_bytes, s));
++    const slab = moeAccSlabLayout(rows, d);
++    const nb_slice = slab.nb_slice;
++    if (s != util.counting and slab.zero_bytes != 0)
++        try runtime.check(l.r.api.hipMemsetAsync(@ptrFromInt(down.acc), 0, slab.zero_bytes, s));
+     var launches: usize = 0;
+     var nb0: usize = 0;
+-    while (nb0 < nb_tot) : (nb0 += nb_slice) {
++    var slice_idx: usize = 0;
++    while (nb0 < nb_tot) : ({
++        nb0 += nb_slice;
++        slice_idx += 1;
++    }) {
+         const cur = @min(nb_slice, nb_tot - nb0);
+         const islice = w4a8.subMsItemSlice(max_items, pairs, cur * 128, @intCast(down.k), halves, 1, 4, w4a8.sub_ms_target);
+         var start: usize = @intCast(down.item_start);
+@@ -349,6 +400,7 @@ pub fn moeDownCombineI32SubMs(
+             da.nb0 = @intCast(nb0);
+             da.nb_slice = @intCast(cur);
+             da.item_start = @intCast(start);
++            da.slice_idx = @intCast(slice_idx);
+             try moeDownAcc(l, halves, da, @min(islice, stop - start), s);
+             launches += 1;
+         }
+@@ -365,6 +417,7 @@ pub fn moeDownCombineI32SubMs(
+             ca.nb0 = @intCast(nb0);
+             ca.nb_slice = @intCast(cur);
+             ca.m0 = @intCast(r);
++            ca.slice_idx = @intCast(slice_idx);
+             try moeCombineHcI32(l, ca, @min(rslice, rows - r), s);
+             launches += 1;
+         }
+diff --git a/zig/src/hip/moe_exl3_route.zig b/zig/src/hip/moe_exl3_route.zig
+index 3359d837f..a113cd0ef 100644
+--- a/zig/src/hip/moe_exl3_route.zig
++++ b/zig/src/hip/moe_exl3_route.zig
+@@ -73,8 +73,13 @@ pub fn downCombineAccHc(
+     ctx: AccHcCtx,
+ ) ops.Error!void {
+     const rows = pairs / slots;
+-    const nb_slice = w4a8_rot.moeAccNbSlice(rows, d);
+-    const acc = try o.arena.of(i64, rows * nb_slice * 128);
++    const slab = w4a8_rot.moeAccSlabLayout(rows, d);
++    const nb_slice = slab.nb_slice;
++    const base = try o.arena.take(slab.total_bytes);
++    const acc = base + slab.acc_off;
++    const ovf_log = base + slab.log_off;
++    const ovf_row = base + slab.row_off;
++    const ovf_count = base + slab.count_off;
+     const dn_st = exl3_launch.stored(0, halves, d);
+     const dn_se = exl3_launch.expertWords(halves, w, d);
+     _ = try w4a8_rot.moeDownCombineI32SubMs(o.l, halves, .{
+@@ -92,6 +97,9 @@ pub fn downCombineAccHc(
+         .wts = ctx.wts,
+         .svh_d = svh,
+         .acc = acc,
++        .ovf_log = ovf_log,
++        .ovf_row = ovf_row,
++        .ovf_count = ovf_count,
+         .k = @intCast(w),
+         .d = @intCast(d),
+         .m = @intCast(rows),
+@@ -102,6 +110,9 @@ pub fn downCombineAccHc(
+         .item_start = 0,
+     }, .{
+         .acc = acc,
++        .ovf_log = ovf_log,
++        .ovf_row = ovf_row,
++        .ovf_count = ovf_count,
+         .wts = ctx.wts,
+         .shared = ctx.shared,
+         .h = ctx.hc.h,
+diff --git a/zig/src/hip_serve/draw.zig b/zig/src/hip_serve/draw.zig
+index f7e31c2a0..4e86a5e7c 100644
+--- a/zig/src/hip_serve/draw.zig
++++ b/zig/src/hip_serve/draw.zig
+@@ -102,23 +102,23 @@ pub const Drawer = struct {
+         w.host.free();
+     }
+ 
+-    /// Row r's offsets into the scratch of `stride` candidates a row, as byte counts: ks, argmax, ids, values.
+-    fn layout(w: *const Drawer, stride: usize) struct { arg: usize, ids: usize, vals: usize, total: usize } {
++    /// Row r's offsets into the scratch of `stride` candidates over `n_rows` active rows: ks, argmax, ids, values.
++    fn layout(w: *const Drawer, n_rows: usize, stride: usize) struct { arg: usize, ids: usize, vals: usize, total: usize } {
+         const arg = w.rows * 4;
+         const ids = arg + w.rows * 4;
+-        const vals = ids + w.rows * stride * 4;
+-        return .{ .arg = arg, .ids = ids, .vals = vals, .total = vals + w.rows * stride * 2 };
++        const vals = ids + n_rows * stride * 4;
++        return .{ .arg = arg, .ids = ids, .vals = vals, .total = vals + n_rows * stride * 2 };
+     }
+ 
+     /// Where the argmax of a logits block's first rows goes on the device (a graph can hold the launch).
+     pub fn argmaxAt(w: *const Drawer) u64 {
+-        return w.dev.base() + w.layout(0).arg;
++        return w.dev.base() + w.layout(0, 0).arg;
+     }
+ 
+     /// Queue the pinned DtoH copy of `rows` argmax ids (capturable inside a HIP graph after `argmaxRows`).
+     pub fn downloadArgmax(w: *const Drawer, rows: usize, s: hip.abi.Stream) !void {
+         if (rows > w.rows) return error.WindowTooWide;
+-        const at = w.layout(0);
++        const at = w.layout(0, 0);
+         try hip.raw.download(w.dev, at.arg, w.host.bytes[at.arg..][0 .. rows * 4], s);
+     }
+ 
+@@ -149,7 +149,7 @@ pub const Drawer = struct {
+                 stride = @max(stride, n);
+             }
+         }
+-        const at = w.layout(stride);
++        const at = w.layout(rows, stride);
+         const base = w.dev.base();
+         if (any_greedy and !argmaxed) try o.argmaxRows(logits, rows, w.vocab, base + at.arg);
+         if (stride > 0) {
+-- 
+2.56.0
+
