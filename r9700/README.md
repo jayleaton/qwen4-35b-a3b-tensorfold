@@ -2,9 +2,9 @@
 
 TensorFold serving [jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3)
 (EXL3, 4.36 bits per weight) on one AMD Radeon AI PRO R9700 (32 GB, RDNA 4, gfx1201) through HIP. The default serve
-drafts with the DFlash2 drafter: **335.7 tok/s on code and 520.9 tok/s on edits, one stream, every reply
-token-identical to plain decode**. The engine is public upstream TensorFold at a pinned commit plus the twelve patches
-in `patches/hip`. Its OpenAI-compatible server runs standalone.
+drafts with the DFlash2 drafter: **404.4 tok/s on code and 614.5 tok/s on edits, one stream (median of 3 runs), every
+reply token-identical to plain decode**. The engine is public upstream TensorFold at a pinned commit plus the eighteen
+patches in `patches/hip` (release rc3m). Its OpenAI-compatible server runs standalone.
 
 This is the R9700 folder of the Qwen4-35B-A3B TensorFold recipes (one folder per hardware).
 [`recipe.toml`](recipe.toml) holds the whole recipe in one file (pins, build, serve, gates, hardware) for the
@@ -15,49 +15,74 @@ This is the R9700 folder of the Qwen4-35B-A3B TensorFold recipes (one folder per
 | | |
 | --- | --- |
 | Model | Qwen4-35B-A3B, EXL3 4.36 bpw (v3), `jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3` @ `48f2070541a1` (Apache-2.0) |
-| Engine | [TensorFold](https://github.com/ashhart/TensorFold) `c05d9ff3b8` (upstream main, 2026-12-04) + `patches/hip` 0001-0012 |
+| Engine | [TensorFold](https://github.com/ashhart/TensorFold) `c05d9ff3b8` (upstream main, 2026-12-04) + `patches/hip` 0001-0018 (rc3m) |
 | Default serve | DFlash2 drafter, `--policy exl3_int8=on,hc_i8=on,head_screen=on --context 131072 --parallel 1 --prompt-cache-gib 4 --vision` |
 | Drafter | `RadixArk/Qwen4-35B-A3B-Dflash2` @ `cb9d9b218715` (0.79 GB). **Unlicensed: its repository declares no licence** ([Licences](#licences)) |
-| No-download option | `--mtp-drafts 3`: the checkpoint's own MTP head, no drafter (220.7 code / 399.1 edit tok/s) |
+| No-download option | `--mtp-drafts 3`: the checkpoint's own MTP head, no drafter (227.6 code / 459.5 edit tok/s, median of 3) |
 | Long window | `long` arm: 409,600 tokens, attention caches past the card's window on an SSD (`kv=nvme`) |
 | Measured on | one Radeon AI PRO R9700, stock clocks, 0 mV offset, 300 W board power, 32 GB of host RAM, ROCm with HIP 7.17, Linux x86_64 |
-| Gates | KL 0.0206 / top-1 95.91% against HF BF16; drafted == plain; x1 == x16; run-to-run identical; `kv=nvme` == `kv=host`; 0 GPU faults |
+| Gates | KL 0.0191 / top-1 96.20% against HF BF16; drafted == plain; x1 == x16; run-to-run and chunk identical; 0 GPU faults |
 
 ## Speed
 
-Engine bench against the server directly, one R9700, greedy, the default serve unless the row says otherwise.
+Engine bench against the server directly, one R9700 at stock settings (0 mV offset, 300 W), greedy, the default serve
+unless the row says otherwise. rc3h is the previous release (patches 0001-0012), rc3m is this one (0001-0018), both on
+the same card. The DFlash2, MTP and plain one-stream rows give rc3m's median of three runs of the spec bench, with the
+range (min-max) in brackets: DFlash2's accepted drafts vary a few percent from run to run on this prompt set, so one
+run is not a fair headline. Every other row, and the rc3h column except its `long` row, is one run of a bench batch
+that measured rc3h and rc3m side by side.
 
-| Cell | v3 (this recipe) |
-| --- | ---: |
-| Decode, code, one stream, DFlash2 (default) | **335.7 tok/s** |
-| Decode, edit, one stream, DFlash2 (default) | **520.9 tok/s** |
-| Decode, code / edit, one stream, `--mtp-drafts 3` | 220.7 / 399.1 tok/s |
-| Decode, one stream, plain (no drafts) | 143.8 tok/s |
-| Decode, 16 streams at once, total (same prompt) | 921.6 tok/s |
-| Decode, 1 / 4 / 8 / 16 distinct prompts at once, total | 201.2 / 315.9 / 445.4 / 536.0 tok/s |
-| Decode, 16 distinct prompts sent all at once, total (mean) | 620.0 tok/s |
-| Prefill, 8K / 32K-token prompt | 11.10K / 10.38K tok/s |
-| `long` arm, 400K-token prompt (`kv=nvme`) | prefill 5,433 tok/s (74 s to the first token), decode 189.8 tok/s |
+| Cell | rc3h | rc3m (this recipe) |
+| --- | ---: | ---: |
+| Decode, code, one stream, DFlash2 (default) | 338.0 tok/s | **404.4 tok/s** (402.5-405.1) |
+| Decode, edit, one stream, DFlash2 (default) | 523.6 tok/s | **614.5 tok/s** (612.2-615.2) |
+| Decode, chat / json / long, one stream, DFlash2 | 187.8 / 228.2 / 206.5 | **205.0 / 251.7 / 243.8** tok/s (202.4-205.2 / 249.2-251.7 / 240.0-246.1) |
+| Decode, code / edit, one stream, `--mtp-drafts 3` | 221.9 / 400.9 | **227.6 / 459.5** tok/s (226.0-227.8 / 457.0-460.3) |
+| Decode, chat / json / long, one stream, `--mtp-drafts 3` | 199.6 / 218.4 / 190.0 | **200.4 / 217.8 / 212.9** tok/s (198.5-200.9 / 215.3-217.8 / 211.7-214.6) |
+| Decode, one stream, plain (no drafts), code | 144.2 tok/s | **146.2 tok/s** (144.6-146.3) |
+| Decode, 16 streams at once, total, plain (same prompt) | 874 tok/s | **1,008 tok/s** |
+| Decode, 1 / 2 / 4 / 8 / 16 distinct prompts at once, total, plain, greedy | 139 / 205 / 333 / 460 / 550 | 140 / 202 / 331 / **495** / **623** tok/s |
+| Decode, 1 / 2 / 4 / 8 / 16 distinct prompts at once, total, plain, T=1 top-k 20 | 136 / 199 / 324 / 466 / 562 | 137 / 202 / 320 / **477** / **628** tok/s |
+| Prefill, 8K / 32K-token prompt | 11.10K / 10.40K tok/s | **12.97K / 12.71K tok/s** |
+| `long` arm, 400K-token prompt (`kv=nvme`) | prefill 5,433 tok/s (74 s), decode 189.8 | prefill **6,396** tok/s (63 s), decode **253.6** tok/s |
 
-The 400K row ran with 16.7 GiB of host memory in use (resident set) and wrote 8.3 GiB to the `kv_dir` disk.
+Concurrency rows are wall-clock totals (first request sent to last token) at a 16K context, each run twice: the table
+gives the first run, and the second agreed within 4.5% (rc3m distinct greedy at two prompts: 202 and 207). rc3h's
+`long` row comes from its own release batch; rc3m's ran in the side-by-side batch. At 8 and 16 distinct prompts some
+of rc3h's replies differ from the same prompt served alone (its head screen was approximate there); rc3m's never do.
+
+The 400K row ran with 19.5 GiB of host memory in use at peak (resident set) and wrote 7.6 GiB to the `kv_dir` disk.
+
+Thirty-two streams at a 4K context, plain: 1,057 tok/s total on one prompt and 763 tok/s on 32 distinct prompts
+(rc3m, same batch).
+
+Undervolt and clock results, if any, come later and are labelled separately: every number in this folder is stock.
 
 ## Gates
 
-Every number above comes from a build of this series that passed these, on the v3 checkpoint:
+Every rc3m number above comes from a build of this series (engine tree `5317739a287b`) that passed these, on the v3
+checkpoint:
 
 - **KL against BF16:** teacher-forced over 8 x 2,048 rows against Hugging Face transformers' BF16 logits (full
-  vocabulary): KL 0.02055 mean, top-1 95.91%.
-- **Drafted == plain:** greedy replies with DFlash2 and with MTP drafts equal `--no-drafts` token for token, alone,
-  16 at once, and on rejection-heavy prompts.
-- **Batch invariance:** each of 16 prompts served alone equals the same prompt served among 16.
-- **Run to run, chunking:** two runs, and 8192- against 1024-row prompt chunks, give identical logits.
-- **`kv=nvme` == `kv=host`:** greedy replies with the caches on the SSD equal the caches in host memory, at 262K and
-  400K-token prompts.
-- **GPU faults:** none in the kernel log over the whole run.
-- **Kit gates** (`recipe gate default`): token hashes 12/12, conformance (drafted, repeat, concurrent, refusals, cancel),
-  nondeterminism, MMLU 157/200, grounded 17/17 with 0 fabricated, tools 8/8. `cache_parity` fails: see Known limits.
-- **Soak** (`recipe soak default`, 22 minutes, 4 workers): 851 requests, 0 failed, probe hashes constant. The kit marks
-  it unstable for the same cache-parity probe.
+  vocabulary): KL 0.01907 mean, top-1 96.20% (rc3h: 0.02055, 95.91%).
+- **Drafted == plain:** greedy replies with DFlash2 and with MTP drafts equal `--no-drafts` token for token, alone
+  (6/6), 16 at once (16/16), and on rejection-heavy prompts (3/3), and the spec bench's fifteen cells are identical
+  across two runs, in each of four spec bench runs.
+- **Batch invariance:** each of 16 prompts served alone equals the same prompt served among 16 (0/16 differ), plain and
+  drafted; prompt 498 gives the same reply alone and among 16, plain and drafted (drafted twice).
+- **Run to run, chunking:** two runs, and 8192- against 1024-row prompt chunks, give identical logits (0/1024 rows).
+- **Concurrency sweeps:** every reply at 1 to 32 streams, greedy and T=1, equals the same prompt served alone.
+- **Build limits:** the kernel resource checks fail on the same set as rc3h's build, with no new register spills.
+- **GPU faults:** none in the kernel log over any of rc3m's bench runs.
+
+- **Sampling screen:** T=1 decode with the head screen on equals the full head (screen off) at 1, 2, 4 and 8 streams
+  (15/15 replies identical).
+- **Recipe kit gates** (`recipe gate default`, kit `f26827fba`): conformance, hashes 12/12, nondeterminism (16/16),
+  canary 3/3, MMLU 154/200 (0.770, bar 0.7), grounded 17/17 with 0/13 fabricated, tools 8/8. `cache_parity` needs a
+  second server started with `--prompt-cache-gib 0` (`--fresh-url`) and fails without one, as on rc3h; `long_context`
+  is skipped without `--long-context`. A 19-minute soak served 877 requests with 0 failures and constant probe hashes.
+- **Token hashes:** rc3m's replies differ from the v3/rc3h table, so `gates/hashes.json` holds rc3m's recorded hashes
+  (same prompts and seeds).
 
 ## Features
 
@@ -74,12 +99,13 @@ Every number above comes from a build of this series that passed these, on the v
 
 - **Raw completions are not prompt-cached:** a repeated `/v1/completions` prompt is never kept, so it never resumes
   (`cached_tokens` stays 0); chat requests are kept and resume. The kit's `cache_parity` gate and soak probe fail on this.
-- **One stream drafts:** with more than one request in flight, decode runs plain (the 16-stream row).
-- **Long prompts:** a 400K-token prompt takes 74 s to its first token. At `--parallel 2`, a decode stream beside a
+- **Drafting under load:** several requests in flight draft together in one batch, but from about four streams up the
+  server prices drafting against plain decode and mostly runs plain (the concurrency rows are plain).
+- **Long prompts:** a 400K-token prompt takes 63 s to its first token. At `--parallel 2`, a decode stream beside a
   400K prefill ran at about 59.5 tok/s (measured before patch 0012).
 - **Host memory:** the n-gram table is memory-mapped (41 GB, more than the 32 GB test host's RAM); only the rows a
   prompt touches are read, so prompts slow down on a cold page cache while those rows come from disk.
-- **`kv_dir` disk:** the `long` arm writes its attention caches to `kv/` (8.3 GiB for a 400K prompt). Put it on an SSD
+- **`kv_dir` disk:** the `long` arm writes its attention caches to `kv/` (7.6 GiB for a 400K prompt). Put it on an SSD
   or NVMe drive, never on tmpfs, which would hold the caches in RAM instead.
 - **One card:** the drafter runs on one rank; `--tp` above 1 refuses `--drafter`.
 - **Other cards:** measured only on the R9700 (gfx1201). The kernels target RDNA 4; other GPUs are untested.
@@ -141,7 +167,7 @@ The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v
 
 ## The patch series
 
-Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at tree `52ecaef426c5`, which
+Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at tree `5317739a287b`, which
 `setup.sh` checks. Each patch is squashed from the R9700 integration history and lists its commits.
 
 | Patch | What |
@@ -158,6 +184,12 @@ Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at 
 | 0010 | One-stream hybrid of prompt copies and DFlash2 drafts |
 | 0011 | `kv=nvme` prefill staged into flat K/V, prompt fill sharing decode rounds, host-cache sizing |
 | 0012 | Distinct-prompt concurrency: multi-stream QSA decode and PLE conv batched into a few launches a layer |
+| 0013 | rc3i: WMMA prefill GEMMs, fused decode launches, fewer GEMV bytes, batched multi-stream drafting, sparse-attention prefill |
+| 0014 | rc3j: exact batch-invariant head screen, fixed-point MoE combine, packed hyper-connection weights, planar prefill HC |
+| 0015 | rc3k: startup VRAM trim (timing pool, prompt arena) and the fast head screen kept for the drafter's head only |
+| 0016 | rc3l: exact MoE down-projection sums (no clamping) and an exact top-k screen for sampled decode |
+| 0017 | rc3l-T: int32 MoE atomics with an exact overflow replay, and a faster exact head screen |
+| 0018 | rc3m: wide W4A8 dense prefill GEMMs, an exact FP16 GEMM for the QSA input projection, prefill hyper-connections planar end to end, and Q norm + RoPE fused into sparse attention |
 
 ## Credits
 

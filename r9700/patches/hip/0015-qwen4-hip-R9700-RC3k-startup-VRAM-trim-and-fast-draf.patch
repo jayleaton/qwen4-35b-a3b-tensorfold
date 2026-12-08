@@ -1,0 +1,826 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 03:00:00 +0700
+Subject: [PATCH 15/17] qwen4 hip: R9700 RC3k startup VRAM trim and fast
+ drafter head screen
+
+Squashed from the R9700 integration history (first-parent, oldest first):
+
+- hip/flashnext: trim startup timing pool slots and bound prompt arena peak
+- hip/exl3: restore fast 2-bit head_screen for drafter head only
+---
+ zig/kernels/hip/exl3/head_screen.hpp          |   1 +
+ zig/kernels/hip/exl3/head_screen_draft2b.hpp  | 179 ++++++++++++++++++
+ zig/src/core/contract/hip_records_exl3.zig    |   4 +
+ zig/src/families/flashnext/hip/cache.zig      |  43 ++++-
+ zig/src/families/flashnext/hip/engine.zig     |   3 +-
+ zig/src/families/flashnext/hip/forward.zig    |  13 +-
+ zig/src/families/flashnext/hip/head.zig       |  26 +++
+ .../families/flashnext/hip/head_screen.zig    |  57 +++++-
+ zig/src/families/flashnext/hip/lanes.zig      |   3 +-
+ .../families/flashnext/hip/native_draft.zig   |   3 +-
+ .../families/flashnext/hip/prompts_many.zig   |   3 +-
+ zig/src/families/flashnext/hip/timed.zig      |  14 +-
+ zig/src/hip/graph_cache.zig                   |  37 ++++
+ zig/src/hip/kernel_tests/exl3_head_screen.zig |  81 ++++++++
+ zig/src/hip/launches/exl3_head_screen.zig     |  59 ++++++
+ 15 files changed, 500 insertions(+), 26 deletions(-)
+ create mode 100644 zig/kernels/hip/exl3/head_screen_draft2b.hpp
+
+diff --git a/zig/kernels/hip/exl3/head_screen.hpp b/zig/kernels/hip/exl3/head_screen.hpp
+index 30bf42a32..c90c69dbd 100644
+--- a/zig/kernels/hip/exl3/head_screen.hpp
++++ b/zig/kernels/hip/exl3/head_screen.hpp
+@@ -24,6 +24,7 @@ typedef const __attribute__((address_space(4))) uint32_t* cu32p;
+ }  // namespace tf_exl3
+ 
+ #include "exl3/head_screen_exact.hpp"
++#include "exl3/head_screen_draft2b.hpp"
+ 
+ namespace tf_exl3 {
+ 
+diff --git a/zig/kernels/hip/exl3/head_screen_draft2b.hpp b/zig/kernels/hip/exl3/head_screen_draft2b.hpp
+new file mode 100644
+index 000000000..dd95eef6b
+--- /dev/null
++++ b/zig/kernels/hip/exl3/head_screen_draft2b.hpp
+@@ -0,0 +1,179 @@
++#pragma once
++
++// Fast 2-bit head screen for the drafter head only (lossy top-hot rescore; target greedy head stays exact).
++
++namespace tf_exl3 {
++
++struct HeadScreen2bArgs {
++    const __half* xh;      // [M, K] rotated fp16 rows (rot_in's bits)
++    const u32x4* codes;    // [K / 64, N] 64 2-bit codes a column
++    const __half* scales;  // [K / 128, N] a column's step for 128 rows of K
++    void* y;               // [M, N] screened scores
++    float* bmax;           // [M, N / 128] each block's best screened score
++    int y_kind;
++    int M;
++    int K;
++    int N;
++};
++
++#if TF_DEVICE_WMMA_GFX12
++
++// A column's 128 weights of K group g (w [128, N], fp32) to symmetric 2-bit codes: level (c - 1.5) * step.
++__device__ __forceinline__ void screen_2b_pack_body(const float* w, u32x4* codes, __half* scales, int g, int N) {
++    const int j = blockIdx.x * 128 + threadIdx.x;
++    if (j >= N) return;
++    float ss = 0.f;
++    for (int i = 0; i < 128; ++i) {
++        const float v = w[(long long)i * N + j];
++        ss += v * v;
++    }
++    float s = 0.9957f * sqrtf(ss * (1.0f / 128.0f));
++    for (int it = 0; it < 4 && s > 0.f; ++it) {
++        const float inv = 1.0f / s;
++        float num = 0.f, den = 0.f;
++        for (int i = 0; i < 128; ++i) {
++            const float v = w[(long long)i * N + j];
++            const float l = fminf(fmaxf(rintf(v * inv + 1.5f), 0.f), 3.f) - 1.5f;
++            num += v * l;
++            den += l * l;
++        }
++        if (!(num > 0.f) || !(den > 0.f)) break;
++        s = num / den;
++    }
++    const __half sh = __float2half_rn(s);
++    const float sq = __half2float(sh);
++    scales[(long long)g * N + j] = sh;
++    const float inv = sq > 0.f ? 1.0f / sq : 0.f;
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        uint32_t word[4] = {0u, 0u, 0u, 0u};
++        for (int i = 0; i < 64; ++i) {
++            const float v = w[(long long)(h * 64 + i) * N + j];
++            const uint32_t c = static_cast<uint32_t>(fminf(fmaxf(rintf(v * inv + 1.5f), 0.f), 3.f));
++            const int r = i & 15;
++            word[i >> 4] |= c << (2 * (r >> 1) + 16 * (r & 1));
++        }
++        codes[(long long)(2 * g + h) * N + j] = u32x4{word[0], word[1], word[2], word[3]};
++    }
++}
++
++// Fast 2-bit screened scores of rows [0, M) for this workgroup's 128 columns and each row's block max.
++template <int MR, int PF>
++__device__ __forceinline__ void screen_2b_body(const HeadScreen2bArgs& a) {
++    __shared__ float gsum[MR][kScreenMaxK / 128];
++    __shared__ float wmax[MR][4];
++    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
++    const int M = a.M, K = a.K, N = a.N, G = K >> 7;
++    const int j = blockIdx.x * 128 + tid;
++    for (int i = tid; i < M * G; i += 128) {
++        const int r = i / G, g = i % G;
++        const _Float16* xr = reinterpret_cast<const _Float16*>(a.xh) + (long long)r * K + g * 128;
++        float s = 0.f;
++        for (int k = 0; k < 128; ++k) s += static_cast<float>(xr[k]);
++        gsum[r][g] = s;
++    }
++    lds_barrier();
++
++    float out[MR];
++#pragma unroll
++    for (int r = 0; r < MR; ++r) out[r] = 0.f;
++    const u32x4* col = a.codes + j;
++    u32x4 ring[PF][2];
++#pragma unroll
++    for (int p = 0; p < PF; ++p) {
++        const int g = p < G ? p : G - 1;
++        ring[p][0] = __builtin_nontemporal_load(gl(col + (long long)(2 * g) * N));
++        ring[p][1] = __builtin_nontemporal_load(gl(col + (long long)(2 * g + 1) * N));
++    }
++    for (int g0 = 0; g0 < G; g0 += PF) {
++#pragma unroll
++        for (int pp = 0; pp < PF; ++pp) {
++            const int g = g0 + pp;
++            const u32x4 cur[2] = {ring[pp][0], ring[pp][1]};
++            const int gn = (g + PF < G) ? g + PF : G - 1;
++            ring[pp][0] = __builtin_nontemporal_load(gl(col + (long long)(2 * gn) * N));
++            ring[pp][1] = __builtin_nontemporal_load(gl(col + (long long)(2 * gn + 1) * N));
++            const float s = __half2float(a.scales[(long long)g * N + j]);
++            float acc[MR];
++#pragma unroll
++            for (int r = 0; r < MR; ++r) acc[r] = 0.f;
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++#pragma unroll
++                for (int q = 0; q < 4; ++q) {
++                    const int k0 = g * 128 + h * 64 + q * 16;
++                    uint32_t hb[8];
++#pragma unroll
++                    for (int p = 0; p < 8; ++p) hb[p] = ((cur[h][q] >> (2 * p)) & 0x00030003u) | 0x64006400u;
++#pragma unroll
++                    for (int r = 0; r < MR; ++r) {
++                        if (r < M) {
++                            const cu32p xr = (cu32p)(a.xh + (long long)r * K + k0);
++#pragma unroll
++                            for (int p = 0; p < 8; ++p) {
++                                acc[r] = __builtin_amdgcn_fdot2(__builtin_bit_cast(h2_t, hb[p]),
++                                                                __builtin_bit_cast(h2_t, xr[p]), acc[r], false);
++                            }
++                        }
++                    }
++                }
++            }
++#pragma unroll
++            for (int r = 0; r < MR; ++r) out[r] += s * (acc[r] - 1025.5f * (r < M ? gsum[r][g] : 0.f));
++        }
++    }
++
++#pragma unroll
++    for (int r = 0; r < MR; ++r) {
++        if (r < M) {
++            const float v = out[r];
++            const long long at = (long long)r * N + j;
++            if (a.y_kind == 2) {
++                static_cast<uint16_t*>(a.y)[at] = float_to_bf16(v);
++            } else if (a.y_kind == 0) {
++                static_cast<float*>(a.y)[at] = v;
++            } else {
++                static_cast<__half*>(a.y)[at] = __float2half_rn(v);
++            }
++            float m = a.y_kind == 2 ? __uint_as_float(static_cast<uint32_t>(float_to_bf16(v)) << 16) : v;
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
++            if (lane == 0) wmax[r][wave] = m;
++        }
++    }
++    lds_barrier();
++    if (tid < M) {
++        const float m = fmaxf(fmaxf(wmax[tid][0], wmax[tid][1]), fmaxf(wmax[tid][2], wmax[tid][3]));
++        a.bmax[(long long)tid * (N >> 7) + blockIdx.x] = m;
++    }
++}
++
++#endif
++
++}  // namespace tf_exl3
++
++extern "C" __global__ void __launch_bounds__(128)
++    tf_exl3_head_screen_2b_pack(const float* __restrict__ w, tf_exl3::u32x4* __restrict__ codes,
++                                __half* __restrict__ scales, int g, int n) {
++#if TF_DEVICE_WMMA_GFX12
++    tf_exl3::screen_2b_pack_body(w, codes, scales, g, n);
++#else
++    (void)w, (void)codes, (void)scales, (void)g, (void)n;
++    __builtin_trap();
++#endif
++}
++#if TF_DEVICE_WMMA_GFX12
++#define TF_EXL3_SCREEN2B_BODY(MR_, PF_) tf_exl3::screen_2b_body<MR_, PF_>(a);
++#else
++#define TF_EXL3_SCREEN2B_BODY(MR_, PF_) (void)a, __builtin_trap();
++#endif
++extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_2b_m1(const tf_exl3::HeadScreen2bArgs a) {
++    TF_EXL3_SCREEN2B_BODY(1, 1)
++}
++extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_2b_m4(const tf_exl3::HeadScreen2bArgs a) {
++    TF_EXL3_SCREEN2B_BODY(4, 1)
++}
++extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_2b_m8(const tf_exl3::HeadScreen2bArgs a) {
++    TF_EXL3_SCREEN2B_BODY(8, 2)
++}
++#undef TF_EXL3_SCREEN2B_BODY
+diff --git a/zig/src/core/contract/hip_records_exl3.zig b/zig/src/core/contract/hip_records_exl3.zig
+index b3e725037..7ab8bf257 100644
+--- a/zig/src/core/contract/hip_records_exl3.zig
++++ b/zig/src/core/contract/hip_records_exl3.zig
+@@ -189,6 +189,10 @@ pub const records = [_]Record{
+     gfx12("tf_exl3_head_screen_refine_m1", 128, .{ 42, 46, 276 }),
+     gfx12("tf_exl3_head_screen_refine_m4", 128, .{ 42, 70, 1104 }),
+     gfx12("tf_exl3_head_screen_refine_m8", 128, .{ 43, 90, 2208 }),
++    gfx12("tf_exl3_head_screen_2b_pack", 128, .{ 18, 26, 0 }),
++    gfx12("tf_exl3_head_screen_2b_m1", 128, .{ 29, 34, 144 }),
++    gfx12("tf_exl3_head_screen_2b_m4", 128, .{ 44, 62, 576 }),
++    gfx12("tf_exl3_head_screen_2b_m8", 128, .{ 81, 102, 1152 }),
+     gfx12("tf_exl3_router16_f32_h", 512, .{ 105, 65, 16400 }),
+     gfx12("tf_exl3_router16_f32_b", 512, .{ 105, 65, 16400 }),
+     gfx12("tf_exl3_router16_f16_h", 512, .{ 107, 65, 16400 }),
+diff --git a/zig/src/families/flashnext/hip/cache.zig b/zig/src/families/flashnext/hip/cache.zig
+index abdb52b6f..29f1a0b30 100644
+--- a/zig/src/families/flashnext/hip/cache.zig
++++ b/zig/src/families/flashnext/hip/cache.zig
+@@ -327,10 +327,10 @@ pub const Pool = struct {
+     slots: std.ArrayList(?Caches) = .empty,
+     /// Each slot's buffers as made (zeros: none yet), leased or not: caches made elsewhere never take a slot's graphs.
+     made: std.ArrayList([3]u64) = .empty,
+-    /// Each slot's tap ring bytes (0: none) on `driver`, set before any slot is made, and the rings made.
++    /// Each slot's tap ring bytes (0: none) on `driver`, set before any slot is made, and the slot-indexed rings.
+     tap_bytes: usize = 0,
+     driver: ?*const hip.Runtime = null,
+-    rings: std.ArrayList(hip.DeviceBuffer) = .empty,
++    rings: std.ArrayList(?hip.DeviceBuffer) = .empty,
+ 
+     /// Slot `slot`'s caches, fresh (`maker.caches(cap)` makes them the first time); a failed reset keeps them there.
+     pub fn lease(
+@@ -355,6 +355,7 @@ pub const Pool = struct {
+     pub fn make(p: *Pool, gpa: std.mem.Allocator, slot: u32, cap: usize, maker: anytype) !void {
+         while (p.slots.items.len <= slot) try p.slots.append(gpa, null);
+         while (p.made.items.len <= slot) try p.made.append(gpa, .{ 0, 0, 0 });
++        while (p.rings.items.len <= slot) try p.rings.append(gpa, null);
+         const held = &p.slots.items[slot];
+         if (held.* != null) return;
+         var c = try maker.caches(cap);
+@@ -362,12 +363,15 @@ pub const Pool = struct {
+         c.id = slot;
+         // the slot's tap ring first: a failed one leaves the slot unmade, never made without its ring
+         if (p.driver) |d| if (p.tap_bytes > 0) {
+-            try p.rings.ensureUnusedCapacity(gpa, 1);
+-            var r = try hip.DeviceBuffer.alloc(d, p.tap_bytes);
+-            errdefer r.free();
+-            try r.fill8(0);
+-            c.tap = r.base();
+-            p.rings.appendAssumeCapacity(r);
++            if (p.rings.items[slot]) |r| {
++                c.tap = r.base();
++            } else {
++                var r = try hip.DeviceBuffer.alloc(d, p.tap_bytes);
++                errdefer r.free();
++                try r.fill8(0);
++                c.tap = r.base();
++                p.rings.items[slot] = r;
++            }
+         };
+         held.* = c;
+         p.made.items[slot] = buffersOf(&held.*.?);
+@@ -378,6 +382,27 @@ pub const Pool = struct {
+         p.slots.items[c.id] = c;
+     }
+ 
++    /// Frees unleased slots `>= keep` and their tap rings so startup timing leaves only slot 0 resident.
++    pub fn trim(p: *Pool, gpa: std.mem.Allocator, keep: usize) void {
++        if (p.slots.items.len <= keep) return;
++        for (p.slots.items[keep..], p.made.items[keep..]) |*c, *m| {
++            if (c.*) |*x| {
++                x.deinit(gpa);
++                c.* = null;
++            }
++            m.* = .{ 0, 0, 0 };
++        }
++        if (p.rings.items.len > keep) {
++            for (p.rings.items[keep..]) |*r| if (r.*) |*buf| {
++                buf.free();
++                r.* = null;
++            };
++            p.rings.shrinkRetainingCapacity(keep);
++        }
++        p.slots.shrinkRetainingCapacity(keep);
++        p.made.shrinkRetainingCapacity(keep);
++    }
++
+     /// Whether `c` holds the buffers its slot was made with, the ones a graph keyed by that slot names.
+     pub fn holds(p: *const Pool, c: *const Caches) bool {
+         if (c.id >= p.made.items.len) return false;
+@@ -392,7 +417,7 @@ pub const Pool = struct {
+         for (p.slots.items) |*c| if (c.*) |*x| x.deinit(gpa);
+         p.slots.deinit(gpa);
+         p.made.deinit(gpa);
+-        for (p.rings.items) |*r| r.free();
++        for (p.rings.items) |*r| if (r.*) |*buf| buf.free();
+         p.rings.deinit(gpa);
+     }
+ };
+diff --git a/zig/src/families/flashnext/hip/engine.zig b/zig/src/families/flashnext/hip/engine.zig
+index a5996a58e..6a5a7d46e 100644
+--- a/zig/src/families/flashnext/hip/engine.zig
++++ b/zig/src/families/flashnext/hip/engine.zig
+@@ -381,8 +381,7 @@ pub const Engine = struct {
+             defer hc.deinit(e.gpa);
+             var ones = try hip.DeviceBuffer.alloc(&e.driver, rows * e.cfg.hc_count * e.act.size());
+             defer ones.free();
+-            const hsegs = [_]forward.Seg{.{ .c = &hc, .tokens = tokens, .pos = pos }};
+-            _ = try head_mod.run(o, true, &e.weights.model, &e.host, &hsegs, try out.packedStreams(o, e.weights.model.dims, 0, rows), ones);
++            try head_mod.runPrompt(o, &e.weights.model, &e.host, &hc, tokens, pos, null, out, 0, ones);
+         }
+         _ = try e.logits(o, out.mixed, verify_rows);
+         // the peak, not what is left at the end: each layer hands its scratch back when it is done
+diff --git a/zig/src/families/flashnext/hip/forward.zig b/zig/src/families/flashnext/hip/forward.zig
+index 9c0c5c1bd..db30d104e 100644
+--- a/zig/src/families/flashnext/hip/forward.zig
++++ b/zig/src/families/flashnext/hip/forward.zig
+@@ -408,12 +408,7 @@ pub fn runWithPrefetch(
+             off += g.tokens.len;
+         }
+     }
+-    var cins: [max_segs]u64 = undefined;
+     if (segs.len > max_segs) return error.TooManyStreams;
+-    for (segs, cins[0..segs.len]) |g, *cin| cin.* = if (window)
+-        g.c.cin.base()
+-    else
+-        try o.arena.take((g.c.layout.tail_rows + g.tokens.len) * d.wide() * m.act.size());
+     // a window's words go up inside the round: a graph holds the copy, so every replay sends this round's own
+     if (window) {
+         const gdn_mod = @import("gdn_replay.zig");
+@@ -476,7 +471,8 @@ pub fn runWithPrefetch(
+                 ple_in.scales = view.scales;
+                 ple_in.biases = view.biases;
+                 const kv = try pleKv(o, m, host, ple_in, segs[0..1], 0, g.tokens.len);
+-                try ple(o, m, host, g.c, hf.h_cur, kv, .{ .tokens = g.tokens, .pos = g.pos, .window = false, .marks = g.marks }, cins[0], 0, hl);
++                const cin = try o.arena.take((g.c.layout.tail_rows + g.tokens.len) * d.wide() * m.act.size());
++                try ple(o, m, host, g.c, hf.h_cur, kv, .{ .tokens = g.tokens, .pos = g.pos, .window = false, .marks = g.marks }, cin, 0, hl);
+                 try host.ple_pipe.?.markConsumed(view.slot, cs);
+                 if (next_chunk) |nx| try host.ple_pipe.?.prefetch(nx.stream_id, nx.pos, nx.history, nx.tokens);
+             } else {
+@@ -489,7 +485,10 @@ pub fn runWithPrefetch(
+                 } else {
+                     var off: usize = 0;
+                     const rstride = hl.rowStride(d.streams, d.hidden);
+-                    for (segs, cins[0..segs.len], 0..) |g, cin, si| {
++                    for (segs, 0..) |g, si| {
++                        const seg_mark = o.arena.mark();
++                        defer o.arena.release(seg_mark);
++                        const cin = if (window) g.c.cin.base() else try o.arena.take((g.c.layout.tail_rows + g.tokens.len) * d.wide() * m.act.size());
+                         try ple(
+                             o,
+                             m,
+diff --git a/zig/src/families/flashnext/hip/head.zig b/zig/src/families/flashnext/hip/head.zig
+index 91536dc09..022cebf1e 100644
+--- a/zig/src/families/flashnext/hip/head.zig
++++ b/zig/src/families/flashnext/hip/head.zig
+@@ -11,6 +11,32 @@ const Tensor = hip.ops.Tensor;
+ const take = forward.take;
+ 
+ pub const Out = forward.Out;
++/// Prompt-chunk slice size for MTP head prefill (multiple of 64/128 to keep head + planar unpack scratch bounded).
++pub const prompt_chunk: usize = 1024;
++
++/// Populates the MTP head's KV/index caches over `tokens` from `pos` in bounded arena slices.
++pub fn runPrompt(
++    o: Ops,
++    m: *const model.Model,
++    host: *forward.Host,
++    hc: *cache.Caches,
++    tokens: []const u32,
++    pos: usize,
++    media: ?@import("vision.zig").MediaView,
++    out: forward.Out,
++    off: usize,
++    ones: hip.DeviceBuffer,
++) !void {
++    var r0: usize = 0;
++    while (r0 < tokens.len) : (r0 += prompt_chunk) {
++        const n = @min(prompt_chunk, tokens.len - r0);
++        const mark = o.arena.mark();
++        defer o.arena.release(mark);
++        const seg = [_]forward.Seg{.{ .c = hc, .tokens = tokens[r0..][0..n], .pos = pos + r0, .media = media }};
++        const streams = try out.packedStreams(o, m.dims, off + r0, n);
++        _ = try run(o, true, m, host, &seg, streams, ones);
++    }
++}
+ 
+ /// The head's caches: one sparse layer at the whole model's heads.
+ pub fn caches(
+diff --git a/zig/src/families/flashnext/hip/head_screen.zig b/zig/src/families/flashnext/hip/head_screen.zig
+index 4d1071dab..fa348c03c 100644
+--- a/zig/src/families/flashnext/hip/head_screen.zig
++++ b/zig/src/families/flashnext/hip/head_screen.zig
+@@ -11,7 +11,10 @@ const Tensor = hip.ops.Tensor;
+ /// Initial top blocks rescored by mm16 to tighten `best_val[r]` before Stage 2 pruning.
+ pub const hot: usize = 32;
+ 
+-/// Persistent 4b+2b planes, exact L2 residual norms, and fixed per-round scratch for the exact screen.
++/// Optional fast 2-bit plane attached only when a drafter opens (drafter tokens are verified by exact target).
++pub const Draft2b = struct { codes: u64, scales: u64 };
++
++/// Persistent 4b+2b planes, exact L2 residual norms, fixed per-round scratch, and optional drafter 2-bit plane.
+ pub const Screen = struct {
+     codes4: u64,
+     scales4: u64,
+@@ -25,6 +28,7 @@ pub const Screen = struct {
+     best_val: u64,
+     need_s2: u64,
+     surv_list: u64,
++    draft2b: ?Draft2b = null,
+ };
+ 
+ /// Build the exact 4b+2b screen of the trellis `head` (null where unsupported); its buffers join `buffers`.
+@@ -81,9 +85,40 @@ pub fn build(gpa: std.mem.Allocator, d: *const hip.Runtime, l: *const hip.Launch
+     };
+     try sl.build(l, x.base(), w.base(), wsq.base(), one, planes, k, stream.handle);
+     try stream.synchronize();
++    sc.draft2b = null;
+     return sc;
+ }
+ 
++/// Build the fast 2-bit drafter-only plane on an existing screen (no-op if screen absent or already built).
++pub fn attachDraft2b(gpa: std.mem.Allocator, d: *const hip.Runtime, l: *const hip.Launcher, stream: hip.Stream, m: *model.Model, buffers: *std.ArrayList(hip.DeviceBuffer)) !void {
++    const sc = &(m.head_screen orelse return);
++    if (sc.draft2b != null) return;
++    const h = m.head.exl3 orelse return;
++    const k: usize = m.head.k;
++    const n: usize = m.head.n;
++    var codes = try hip.DeviceBuffer.alloc(d, sl.code2Bytes(k, n));
++    errdefer codes.free();
++    try codes.fill8(0);
++    var scales = try hip.DeviceBuffer.alloc(d, sl.scaleBytes(k, n));
++    errdefer scales.free();
++    try scales.fill8(0);
++    const eye = try gpa.alloc(u16, k * k);
++    defer gpa.free(eye);
++    @memset(eye, 0);
++    for (0..k) |i| eye[i * k + i] = 0x3c00;
++    var x = try hip.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(eye));
++    defer x.free();
++    var w = try hip.DeviceBuffer.alloc(d, 128 * n * 4);
++    defer w.free();
++    const one: exl3.mm16.Member = .{ .suh = h.suh, .t = exl3.stored(h.trellis, h.halves, n), .svh = h.svh, .y = 0, .n = n };
++    try sl.build2b(l, x.base(), w.base(), one, codes.base(), scales.base(), k, stream.handle);
++    try stream.synchronize();
++    try buffers.append(gpa, codes);
++    errdefer _ = buffers.pop();
++    try buffers.append(gpa, scales);
++    sc.draft2b = .{ .codes = codes.base(), .scales = scales.base() };
++}
++
+ /// Whether `screened` ran for a non-prefill decode round of `rows` rows on `m`.
+ pub fn takes(m: *const model.Model, rows: usize) bool {
+     if (m.head_screen == null or m.tp != null or m.act != .bf16) return false;
+@@ -178,3 +213,23 @@ pub fn screened(o: Ops, m: *const model.Model, mixed: Tensor, rows: usize) !?Ten
+     try sl.project(o.l, xh, one, 2, rows, k, sc.surv_list, nb, o.stream);
+     return y;
+ }
++
++/// Fast 2-bit top-hot screen for drafter logits only (never used for target draws; falls back to `screened`).
++pub fn screenedDraft(o: Ops, m: *const model.Model, mixed: Tensor, rows: usize) !?Tensor {
++    const sc = m.head_screen orelse return null;
++    const d2 = sc.draft2b orelse return screened(o, m, mixed, rows);
++    if (m.tp != null or !sl.takes(rows, m.head.k, m.head.n) or mixed.kind != .bf16 or !o.fused() or o.prefill) return null;
++    const h = m.head.exl3 orelse return null;
++    const k: usize = m.head.k;
++    const n: usize = m.head.n;
++    const y: Tensor = .{ .ptr = try o.arena.take(rows * n * 2), .kind = .bf16 };
++    const mark_at = o.arena.mark();
++    defer o.arena.release(mark_at);
++    const xh = try o.arena.take(rows * k * 2);
++    try exl3.rotIn(o.l, mixed.ptr, @backingInt(mixed.kind), h.suh, xh, rows, k, o.stream);
++    try sl.screen2b(o.l, .{ .xh = xh, .codes = d2.codes, .scales = d2.scales, .y = y.ptr, .bmax = sc.bmax, .y_kind = 2, .m = @intCast(rows), .k = @intCast(k), .n = @intCast(n) }, o.stream);
++    try sl.pick(o.l, sc.bmax, sc.list, rows, n / 128, hot, o.stream);
++    const one: exl3.mm16.Member = .{ .suh = h.suh, .t = exl3.stored(h.trellis, h.halves, n), .svh = h.svh, .y = y.ptr, .n = n };
++    try sl.project(o.l, xh, one, 2, rows, k, sc.list, rows * hot, o.stream);
++    return y;
++}
+diff --git a/zig/src/families/flashnext/hip/lanes.zig b/zig/src/families/flashnext/hip/lanes.zig
+index ce0d3c1f2..2c0ccf7bb 100644
+--- a/zig/src/families/flashnext/hip/lanes.zig
++++ b/zig/src/families/flashnext/hip/lanes.zig
+@@ -399,8 +399,7 @@ pub const Fx = struct {
+                 // the head's keys for every prompt row with a next token (the last waits for the first draw)
+                 const n = if (last) rows - 1 else rows;
+                 if (n > 0) {
+-                    const seg = [_]forward.Seg{.{ .c = hc, .tokens = prompt[at + 1 ..][0..n], .pos = at, .media = media }};
+-                    _ = try head_mod.run(e.ops(&e.arena), true, m, &e.host, &seg, try out.packedStreams(e.ops(&e.arena), m.dims, 0, n), f.ones);
++                    try head_mod.runPrompt(e.ops(&e.arena), m, &e.host, hc, prompt[at + 1 ..][0..n], at, media, out, 0, f.ones);
+                 }
+             }
+         }
+diff --git a/zig/src/families/flashnext/hip/native_draft.zig b/zig/src/families/flashnext/hip/native_draft.zig
+index 5b1303aeb..3bc3144a5 100644
+--- a/zig/src/families/flashnext/hip/native_draft.zig
++++ b/zig/src/families/flashnext/hip/native_draft.zig
+@@ -31,6 +31,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, e: *Engine, dir: []const u8, str
+     e.pool.tap_bytes = m.taps.ringBytes(m.dims.hidden);
+     e.pool.driver = &e.driver;
+     errdefer e.pool.tap_bytes = 0;
++    try @import("head_screen.zig").attachDraft2b(gpa, &e.driver, &e.lib, e.stream, m, &e.weights.buffers);
+     const d = try Draft.init(gpa, io, target(e), dir, @min(@max(streams, 1), qwen.draft.max_streams));
+     std.log.info("flashnext: DFlash2 holds {d:.2} ms at 1 draft, {d:.2} at {d} (tap ring {d:.1} MiB shared + {d:.2} MiB/slot)", .{
+         d.hold_ms[0],
+@@ -94,7 +95,7 @@ fn target(e: *Engine) qwen.draft.Target {
+ 
+ fn screenedHead(ctx: *anyopaque, o: hip.ops.Ops, x: hip.ops.Tensor, rows: usize) anyerror!?hip.ops.Tensor {
+     const e: *Engine = @ptrCast(@alignCast(ctx));
+-    return @import("head_screen.zig").screened(o, &e.weights.model, x, rows);
++    return @import("head_screen.zig").screenedDraft(o, &e.weights.model, x, rows);
+ }
+ 
+ fn ops(ctx: *anyopaque, arena: *hip.Arena) hip.ops.Ops {
+diff --git a/zig/src/families/flashnext/hip/prompts_many.zig b/zig/src/families/flashnext/hip/prompts_many.zig
+index 061021df1..922a3b4e8 100644
+--- a/zig/src/families/flashnext/hip/prompts_many.zig
++++ b/zig/src/families/flashnext/hip/prompts_many.zig
+@@ -88,8 +88,7 @@ fn pass(f: *Fx, ss: []const *lanes.Stream, ls: []const *Lane) !void {
+                 l.head_stale = true;
+             } else if (n > 1) {
+                 // the head's keys for every prompt row with a next token (the last waits for the first draw)
+-                const seg = [_]forward.Seg{.{ .c = hc, .tokens = s.prompt()[1..], .pos = 0 }};
+-                _ = try head_mod.run(e.ops(&e.arena), true, m, &e.host, &seg, try out.packedStreams(o, m.dims, off, n - 1), f.ones);
++                try head_mod.runPrompt(e.ops(&e.arena), m, &e.host, hc, s.prompt()[1..], 0, null, out, off, f.ones);
+             }
+         }
+         if (m.taps.n == 0 and !l.head_stale) try out.copyRow(m.dims, l.streams, off + n - 1, e.stream.handle);
+diff --git a/zig/src/families/flashnext/hip/timed.zig b/zig/src/families/flashnext/hip/timed.zig
+index c403d5a04..e8b0db0f4 100644
+--- a/zig/src/families/flashnext/hip/timed.zig
++++ b/zig/src/families/flashnext/hip/timed.zig
+@@ -78,14 +78,24 @@ pub fn measure(f: *lanes_mod.Fx) !Costs {
+     return out;
+ }
+ 
+-/// Times multi-stream verify rows across distinct-token slots up to `sharedRows`.
++fn isMultiSlot(key: @import("engine.zig").Key) bool {
++    return key.count > 1;
++}
++
++/// Times multi-stream verify rows across distinct-token slots up to `sharedRows`, freeing extra slots on exit.
+ fn measureShared(f: *lanes_mod.Fx, slot0: *cache.Caches, out: *Costs) !void {
+     const e = f.e;
+     const max_rows = facts_mod.sharedRows(cache.max_window, f.streams, e.cfg.format == .exl3);
+     const n_slots: usize = @min(f.streams, max_shared_slots);
+     var extra: [max_shared_slots - 1]cache.Caches = undefined;
+     var leased: usize = 0;
+-    defer for (extra[0..leased]) |c| e.unlease(c);
++    defer {
++        for (extra[0..leased]) |c| e.unlease(c);
++        e.stream.synchronize() catch {};
++        if (e.anchor) |st| for (1..leased + 1) |s| st.resetSlot(@intCast(s));
++        e.graphs.dropWhere(isMultiSlot);
++        e.pool.trim(e.gpa, 1);
++    }
+     var slot_toks: [max_shared_slots][prompt_len]u32 = undefined;
+     for (0..n_slots) |s| {
+         for (&slot_toks[s], 0..) |*t, i| t.* = @intCast((1000 + 137 * s + 7 * i) % e.cfg.vocab);
+diff --git a/zig/src/hip/graph_cache.zig b/zig/src/hip/graph_cache.zig
+index 4bc7d586e..276397c33 100644
+--- a/zig/src/hip/graph_cache.zig
++++ b/zig/src/hip/graph_cache.zig
+@@ -74,6 +74,18 @@ pub fn CacheOf(comptime Key: type, comptime Out: type, comptime Exec: type) type
+             if (g.captured > 0) g.captured -= 1;
+         }
+ 
++        /// Removes every entry whose key satisfies `pred`, freeing its executable graph if captured.
++        pub fn dropWhere(g: *Self, comptime pred: fn (Key) bool) void {
++            var i: usize = 0;
++            while (i < g.entries.items.len) {
++                if (pred(g.entries.items[i].key)) {
++                    if (g.entries.items[i].exec) |*x| x.deinit();
++                    if (g.entries.items[i].state == .ready and g.captured > 0) g.captured -= 1;
++                    _ = g.entries.swapRemove(i);
++                } else i += 1;
++            }
++        }
++
+         /// `body(ctx)` recorded on `stream`: its outputs and the graph (nothing ran), or null when the capture failed.
+         pub fn record(stream: Stream, ctx: anytype, comptime body: fn (@TypeOf(ctx)) anyerror!Out) !?struct { out: Out, graph: hip_graph.Graph } {
+             hip_graph.beginCapture(stream, .thread_local) catch return null;
+@@ -130,3 +142,28 @@ test "a held replay is the shape's until the cache drops it" {
+     try std.testing.expectEqual(State.failed, (try c.find(7)).state);
+     c.deinit();
+ }
++
++test "dropWhere removes matching entries, frees their replays, and keeps others" {
++    const Fake = struct {
++        drops: *usize,
++        fn deinit(f: *@This()) void {
++            f.drops.* += 1;
++        }
++    };
++    const isMulti = struct {
++        fn f(k: u32) bool {
++            return k > 1;
++        }
++    }.f;
++    var drops: usize = 0;
++    var c = CacheOf(u32, u8, Fake).init(std.testing.allocator);
++    defer c.deinit();
++    c.hold(try c.find(1), .{ .drops = &drops }, 10);
++    c.hold(try c.find(2), .{ .drops = &drops }, 20);
++    _ = try c.find(3);
++    c.dropWhere(isMulti);
++    try std.testing.expectEqual(@as(usize, 1), drops);
++    try std.testing.expectEqual(@as(u64, 1), c.captured);
++    try std.testing.expectEqual(@as(usize, 1), c.entries.items.len);
++    try std.testing.expectEqual(@as(u32, 1), c.entries.items[0].key);
++}
+diff --git a/zig/src/hip/kernel_tests/exl3_head_screen.zig b/zig/src/hip/kernel_tests/exl3_head_screen.zig
+index a6b7c16b2..a7f064b38 100644
+--- a/zig/src/hip/kernel_tests/exl3_head_screen.zig
++++ b/zig/src/hip/kernel_tests/exl3_head_screen.zig
+@@ -219,3 +219,84 @@ test "head screen: exact 4b+2b cascade matches full mm16 argmax bit-for-bit acro
+         }
+     }
+ }
++
++test "head screen 2b: fast drafter screen rescores top-hot blocks bit-exact to mm16 across M=1,3,8" {
++    const t = try Rig.open(1 << 20);
++    defer t.close();
++    if (!t.on.dense.wmma12) return error.SkipZigTest;
++    var rng: rig.Rng = .{ .state = 0x2B5C };
++    const k: usize = 512;
++    const n: usize = 128 * 32;
++    const nb = n / 128;
++    const hot: usize = 8;
++    const w16 = fmt.Width{ .halves = 16 };
++    const suh = try exl3_test.randomHalves(&rng, k);
++    defer gpa.free(suh);
++    const svh = try exl3_test.randomHalves(&rng, n);
++    defer gpa.free(svh);
++    const words = try exl3_test.randomTrellis(&rng, w16, k, n);
++    defer gpa.free(words);
++    var dsuh = try t.upload(suh);
++    defer dsuh.free();
++    var dsvh = try t.upload(svh);
++    defer dsvh.free();
++    var dtr = try t.upload(words);
++    defer dtr.free();
++    const st = exl3_test.layout(w16, k, n, false);
++    const tr: exl3.Trellis = .{ .words = at(dtr), .halves = 16, .stride_k = st[0], .stride_nb = st[1] };
++    const eye = try gpa.alloc(u16, k * k);
++    defer gpa.free(eye);
++    @memset(eye, 0);
++    for (0..k) |i| eye[i * k + i] = 0x3c00;
++    var deye = try t.upload(eye);
++    defer deye.free();
++    var dw = try t.alloc(128 * n * 4);
++    defer dw.free();
++    var dcodes = try t.alloc(sl.code2Bytes(k, n));
++    defer dcodes.free();
++    var dscales = try t.alloc(sl.scaleBytes(k, n));
++    defer dscales.free();
++    const head: exl3.mm16.Member = .{ .suh = at(dsuh), .t = tr, .svh = at(dsvh), .y = 0, .n = n };
++    try sl.build2b(&t.on, at(deye), at(dw), head, at(dcodes), at(dscales), k, t.stream.handle);
++
++    for ([_]usize{ 1, 3, 8 }) |rows| {
++        const x = try gpa.alloc(u16, rows * k);
++        defer gpa.free(x);
++        for (x) |*v| v.* = rig.bf16Bits(@floatCast(rng.normal()));
++        var dx = try t.upload(x);
++        defer dx.free();
++        var dxh = try t.alloc(rows * k * 2);
++        defer dxh.free();
++        var dref = try t.alloc(rows * n * 2);
++        defer dref.free();
++        var dy = try t.alloc(rows * n * 2);
++        defer dy.free();
++        var dbmax = try t.alloc(rows * nb * 4);
++        defer dbmax.free();
++        var dlist = try t.alloc(rows * hot * 4);
++        defer dlist.free();
++        try exl3.rotIn(&t.on, at(dx), 2, at(dsuh), at(dxh), rows, k, t.stream.handle);
++        var full = head;
++        full.y = at(dref);
++        try exl3.mm16.project(&t.on, at(dxh), 1, false, &.{full}, 2, rows, k, 1, 0, t.on.exl3.flags, t.stream.handle);
++        try sl.screen2b(&t.on, .{ .xh = at(dxh), .codes = at(dcodes), .scales = at(dscales), .y = at(dy), .bmax = at(dbmax), .y_kind = 2, .m = @intCast(rows), .k = @intCast(k), .n = @intCast(n) }, t.stream.handle);
++        try sl.pick(&t.on, at(dbmax), at(dlist), rows, nb, hot, t.stream.handle);
++        var part = head;
++        part.y = at(dy);
++        try sl.project(&t.on, at(dxh), part, 2, rows, k, at(dlist), rows * hot, t.stream.handle);
++        try t.stream.synchronize();
++
++        const ref = try rig.download(u16, dref);
++        defer gpa.free(ref);
++        const got = try rig.download(u16, dy);
++        defer gpa.free(got);
++        const list = try rig.download(i32, dlist);
++        defer gpa.free(list);
++        for (0..rows) |r| {
++            for (list[r * hot ..][0..hot]) |b| {
++                const base = r * n + @as(usize, @intCast(b)) * 128;
++                try std.testing.expectEqualSlices(u16, ref[base..][0..128], got[base..][0..128]);
++            }
++        }
++    }
++}
+diff --git a/zig/src/hip/launches/exl3_head_screen.zig b/zig/src/hip/launches/exl3_head_screen.zig
+index 49d9e7cf6..8915cc71c 100644
+--- a/zig/src/hip/launches/exl3_head_screen.zig
++++ b/zig/src/hip/launches/exl3_head_screen.zig
+@@ -79,6 +79,19 @@ pub const RefineArgs = extern struct {
+     n: c_int,
+ };
+ 
++/// Matches HeadScreen2bArgs in head_screen_draft2b.hpp (fast 2-bit drafter-only screen).
++pub const Screen2bArgs = extern struct {
++    xh: u64,
++    codes: u64,
++    scales: u64,
++    y: u64,
++    bmax: u64,
++    y_kind: c_int,
++    m: c_int,
++    k: c_int,
++    n: c_int,
++};
++
+ /// Device pointers of a built exact screen's persistent planes and error norms.
+ pub const Planes = struct {
+     codes4: u64,
+@@ -97,6 +110,9 @@ pub const Fns = struct {
+     mark: Function,
+     /// Stage 2 +2-bit refinement: [1 row, up to 4 rows, up to 8 rows]
+     refine: [3]Function,
++    pack2b: Function,
++    /// Fast 2-bit drafter-only screen: [1 row, up to 4 rows, up to 8 rows]
++    screen2b: [3]Function,
+     list: [mm16.widths.len]Function,
+ 
+     pub fn load(m: Module) Error!Fns {
+@@ -106,6 +122,8 @@ pub const Fns = struct {
+             .pick = try m.function("tf_exl3_head_screen_pick"),
+             .mark = try m.function("tf_exl3_head_screen_mark"),
+             .refine = .{ try m.function("tf_exl3_head_screen_refine_m1"), try m.function("tf_exl3_head_screen_refine_m4"), try m.function("tf_exl3_head_screen_refine_m8") },
++            .pack2b = try m.function("tf_exl3_head_screen_2b_pack"),
++            .screen2b = .{ try m.function("tf_exl3_head_screen_2b_m1"), try m.function("tf_exl3_head_screen_2b_m4"), try m.function("tf_exl3_head_screen_2b_m8") },
+             .list = undefined,
+         };
+         inline for (mm16.widths, 0..) |k2, i| f.list[i] = try m.function(std.fmt.comptimePrint("tf_exl3_mm16_list_k{d}_w4", .{k2}));
+@@ -222,6 +240,46 @@ pub fn refine(l: *const Launcher, a: RefineArgs, s: S) Error!void {
+     try l.go(f, dim(@as(usize, @intCast(a.n)) / 128, 1, 1), dim(128, 1, 1), 0, s, &args);
+ }
+ 
++/// Pack K-group `g` of w [128, n] fp32 into symmetric 2-bit drafter codes and fp16 steps.
++pub fn pack2b(l: *const Launcher, w: u64, codes: u64, scales: u64, g: usize, n: usize, s: S) Error!void {
++    if (!l.dense.wmma12) return invalid("exl3 head screen 2b arch");
++    if (n == 0 or n % 128 != 0 or n > std.math.maxInt(c_int)) return invalid("exl3 head screen 2b pack");
++    var a: Args = .{};
++    try a.add(w);
++    try a.add(codes);
++    try a.add(scales);
++    try a.add(@as(c_int, @intCast(g)));
++    try a.add(@as(c_int, @intCast(n)));
++    try l.go(l.exl3.mm16.screen.pack2b, dim(n / 128, 1, 1), dim(128, 1, 1), 0, s, &a);
++}
++
++/// Build a trellis head's fast 2-bit drafter plane from identity rows `eye` [k, k] through mm16.
++pub fn build2b(l: *const Launcher, eye: u64, w: u64, head: mm16.Member, codes: u64, scales: u64, k: usize, s: S) Error!void {
++    const n = head.n;
++    if (!fits(k, n)) return invalid("exl3 head screen 2b build");
++    for (0..k / 128) |g| {
++        for (0..128 / 16) |c| {
++            var one = head;
++            one.y = w + c * 16 * n * 4;
++            try mm16.project(l, eye + (g * 128 + c * 16) * k * 2, 1, false, &.{one}, 0, 16, k, 1, 0, l.exl3.flags, s);
++        }
++        try pack2b(l, w, codes, scales, g, n, s);
++    }
++}
++
++/// Fast 2-bit drafter screen scores y [rows, n] and block maxima bmax [rows, n / 128].
++pub fn screen2b(l: *const Launcher, a: Screen2bArgs, s: S) Error!void {
++    if (!l.dense.wmma12) return invalid("exl3 head screen 2b arch");
++    const rows: usize = @intCast(a.m);
++    if (!takes(rows, @as(usize, @intCast(a.k)), @as(usize, @intCast(a.n))) or a.y_kind < 0 or a.y_kind > 2 or a.xh % 16 != 0) {
++        return invalid("exl3 head screen 2b shape");
++    }
++    var args: Args = .{};
++    try args.add(a);
++    const f = l.exl3.mm16.screen.screen2b[if (rows == 1) 0 else if (rows <= 4) 1 else 2];
++    try l.go(f, dim(@as(usize, @intCast(a.n)) / 128, 1, 1), dim(128, 1, 1), 0, s, &args);
++}
++
+ /// mm16's unsplit product from rotated xh on the `blocks` 128-column blocks named at `list` (entries < 0 skipped).
+ pub fn project(l: *const Launcher, xh: u64, member: mm16.Member, y_kind: c_int, rows: usize, k: usize, list: u64, blocks: usize, s: S) Error!void {
+     if (!l.dense.wmma12) return invalid("exl3 mm16 list arch");
+@@ -249,6 +307,7 @@ test "exl3 head screen: argument structs match the kernel layouts and Qwen4's he
+     try std.testing.expectEqual(@as(usize, 8 * 8 + 4 * 4), @sizeOf(ScreenArgs));
+     try std.testing.expectEqual(@as(usize, 5 * 8 + 4 * 4), @sizeOf(MarkArgs));
+     try std.testing.expectEqual(@as(usize, 9 * 8 + 4 * 4), @sizeOf(RefineArgs));
++    try std.testing.expectEqual(@as(usize, 5 * 8 + 4 * 4), @sizeOf(Screen2bArgs));
+     try std.testing.expect(fits(2048, 248320) and takes(8, 2048, 248320) and !takes(8, 1152, 1024) and takes(4, 1152, 1024));
+     try std.testing.expect(!fits(2048, 248320 + 64) and !fits(8192, 1024) and !fits(2048, 128 * 2049));
+     try std.testing.expectEqual(@as(usize, 2048 / 32 * 248320 * 16), code4Bytes(2048, 248320));
+-- 
+2.56.0
+
