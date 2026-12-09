@@ -321,8 +321,11 @@ does. `tools/refusal_project.py` (in the patch) turns a GGUF control vector (`di
 Unset, nothing is loaded and the forward is the same as 0018: same tokens on the copy / edit / code / chat prompts, same speed.
 
 On one R9700 with a per-layer refusal direction (layers 1-39), refusals on JailbreakBench-style prompts went from 74 of 82
-to 20 of 82 (4 of 82 with thinking), with 0 of 64 refused on harmless prompts. Decode and prefill were 3-4 % slower:
-code 299 tok/s, prefill 8K 10.1K tok/s. MC accuracy 53.4 % and HumanEval 150 / 164 on the same client.
+to 20 of 82 (4 of 82 with thinking), with 0 of 64 refused on harmless prompts. Decode and prefill were 3-4 % slower
+than the same build without the file. These figures come from a separate client and prompt set (one OpenAI-API client,
+its own code prompt and an 8K prompt), not from the engine bench behind the table above, so they compare only with each
+other: code 299 against 299-309 tok/s, prefill 8K 10.1K against 10.5-10.8K tok/s. MC accuracy 53.4 % and HumanEval 150 / 164 on
+that client.
 
 ## Credits
 
