@@ -1,0 +1,344 @@
+From 7c00b5a86b646759361979880d2c69395e604861 Mon Sep 17 00:00:00 2001
+From: router0mail <245064032+router0mail@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 17:14:20 +0200
+Subject: [PATCH] flashnext hip: TF_FLASHNEXT_REFUSAL_PROJECT, a per-layer
+ direction projected out of the residual streams
+
+After layer i's residual write, h -= s_i (h . v_i) v_i in every hyper-connection stream (llama.cpp's control vector
+in project mode, as Strata's --cvec-mode project). Fused decode: the deferred MoE write is flushed first; plain path:
+x renormed after; fused EXL3 prefill: the norm partials recomputed. Unset: nothing loaded, the forward unchanged
+(same tokens). tools/refusal_project.py makes the TFRP file from a GGUF control vector.
+---
+ tools/refusal_project.py                    | 49 +++++++++++++++++++++
+ zig/kernels/hip/flashnext/streams.hpp       | 33 ++++++++++++++
+ zig/src/families/flashnext/hip/engine.zig   | 36 +++++++++++++++
+ zig/src/families/flashnext/hip/forward.zig  | 36 +++++++++++++++
+ zig/src/families/flashnext/hip/model.zig    |  5 +++
+ zig/src/hip/launches.zig                    |  1 +
+ zig/src/hip/launches/flashnext.zig          | 24 ++++++++++
+ zig/src/platform/environment_safe_rules.zig |  1 +
+ 8 files changed, 185 insertions(+)
+ create mode 100644 tools/refusal_project.py
+
+diff --git a/tools/refusal_project.py b/tools/refusal_project.py
+new file mode 100644
+index 000000000..5dc37c871
+--- /dev/null
++++ b/tools/refusal_project.py
+@@ -0,0 +1,49 @@
++#!/usr/bin/env python3
++"""A llama.cpp control vector (GGUF, tensors direction.<layer>, fp32) -> a TFRP refusal projection for
++TF_FLASHNEXT_REFUSAL_PROJECT: after layer l's residual write, h -= s_l (h . v_l) v_l with v_l = d_l / |d_l| and
++s_l = scale * |d_l| (Strata's --control-vector-scaled FILE:SCALE --cvec-mode project), layers FIRST..LAST only.
++
++  python3 tools/refusal_project.py VECTOR.gguf OUT.tfrp --layers 40 [--first 1] [--last 39] [--scale 1.0]
++"""
++import argparse
++import struct
++
++import numpy as np
++from gguf import GGUFReader
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("vector")
++    ap.add_argument("out")
++    ap.add_argument("--layers", type=int, required=True)
++    ap.add_argument("--first", type=int, default=1)
++    ap.add_argument("--last", type=int, default=-1)
++    ap.add_argument("--scale", type=float, default=1.0)
++    a = ap.parse_args()
++    last = a.layers - 1 if a.last < 0 else a.last
++    dirs = {}
++    for t in GGUFReader(a.vector).tensors:
++        if t.name.startswith("direction."):
++            dirs[int(t.name.split(".", 1)[1])] = np.asarray(t.data, dtype=np.float64).reshape(-1)
++    dims = len(next(iter(dirs.values())))
++    scales = np.zeros(a.layers, np.float32)
++    vecs = np.zeros((a.layers, dims), np.float32)
++    for l, d in sorted(dirs.items()):
++        if not (a.first <= l <= last) or l >= a.layers:
++            continue
++        n = float(np.linalg.norm(d))
++        if n <= 0:
++            continue
++        scales[l] = a.scale * n
++        vecs[l] = (d / n).astype(np.float32)
++    with open(a.out, "wb") as f:
++        f.write(b"TFRP" + struct.pack("<III", 1, a.layers, dims))
++        f.write(scales.tobytes())
++        f.write(vecs.tobytes())
++    on = int((scales != 0).sum())
++    print(f"{a.out}: {on} of {a.layers} layers, dims {dims}, scales {scales[scales != 0].min():.3f}-{scales.max():.3f}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/zig/kernels/hip/flashnext/streams.hpp b/zig/kernels/hip/flashnext/streams.hpp
+index 630df8873..952318fc5 100644
+--- a/zig/kernels/hip/flashnext/streams.hpp
++++ b/zig/kernels/hip/flashnext/streams.hpp
+@@ -97,6 +97,39 @@ tf_fn_hc_norm(const void* h, const void* branch, const void* inject, void* h_out
+     }
+ }
+ 
++// Block (s, r): a direction projected out of stream s of row r, h -= scale[layer] (h . v) v, v = vecs[layer] (unit,
++// fp32). The dot product in fp32 over the stored values, one rounding to the activation type at the store. Same strides
++// as tf_fn_hc_norm (h_row_stride 0: rows of `streams` contiguous streams).
++extern "C" __global__ void __launch_bounds__(kNormThreads)
++tf_fn_hc_project(void* h, const float* __restrict__ vecs, const float* __restrict__ scales, int layer, int kind,
++                 int streams, int dims, int h_row_stride, int h_stream_stride) {
++    __shared__ float scratch[kNormThreads / 32];
++    const int s = blockIdx.x, r = blockIdx.y;
++    const float sc = scales[layer];
++    if (sc == 0.f) return;   // (uniform over the grid)
++    const long long hbase = (h_row_stride > 0)
++                                ? (static_cast<long long>(s) * h_stream_stride + static_cast<long long>(r) * h_row_stride)
++                                : (static_cast<long long>(r) * streams + s) * dims;
++    const float* v = vecs + static_cast<long long>(layer) * dims;
++    float x[kNormPer];
++    float dot = 0.f;
++#pragma unroll
++    for (int j = 0; j < kNormPer; ++j) {
++        const int d = threadIdx.x + j * kNormThreads;
++        x[j] = 0.f;
++        if (d >= dims) continue;
++        x[j] = load(h, kind, hbase + d);
++        dot += x[j] * v[d];
++    }
++    dot = fn_block_sum(dot, scratch) * sc;
++#pragma unroll
++    for (int j = 0; j < kNormPer; ++j) {
++        const int d = threadIdx.x + j * kNormThreads;
++        if (d >= dims) continue;
++        store(h, kind, hbase + d, x[j] - dot * v[d]);
++    }
++}
++
+ // Fast bf16 hyper-connection norm for single-GPU (world==0), dims % 8 == 0, dims <= 2048:
+ // 256 threads (8 waves instead of 32), coalesced 16-byte uint4/float4 loads & stores, 0 spills.
+ extern "C" __global__ void __launch_bounds__(kFnThreads)
+diff --git a/zig/src/families/flashnext/hip/engine.zig b/zig/src/families/flashnext/hip/engine.zig
+index 6a5a7d46e..b5f0afc51 100644
+--- a/zig/src/families/flashnext/hip/engine.zig
++++ b/zig/src/families/flashnext/hip/engine.zig
+@@ -78,6 +78,7 @@ pub const Engine = struct {
+     host: forward.Host,
+     qk: [2]hip.DeviceBuffer,
+     idx_work: hip.DeviceBuffer,
++    refusal: ?hip.DeviceBuffer = null,
+     arena: hip.Arena,
+     drawer: serve.draw.Drawer,
+     comm: ?hip.collective.Comm = null,
+@@ -203,6 +204,9 @@ pub const Engine = struct {
+         e.weights.model.idx_work = e.idx_work.base();
+         e.weights.model.hc_work = e.idx_work.base() + hc_work_off;
+         e.weights.model.tier_flat = work.bind(e.idx_work.base());
++        e.refusal = null;
++        if (try loadRefusal(gpa, io, &e.driver, &e.weights.model)) |b| e.refusal = b;
++        errdefer if (e.refusal) |*b| b.free();
+         e.host = .{ .gpa = gpa, .d = &e.driver, .staging = try hip.HostBuffer.alloc(&e.driver, staging_bytes), .tables = &e.tables };
+         errdefer e.host.staging.free();
+         e.eos = e.tables.hasher.ref.eos;
+@@ -259,6 +263,7 @@ pub const Engine = struct {
+         if (e.ple_pipe) |p| p.deinit();
+         if (e.ple_pin) |p| p.deinit();
+         e.host.staging.free();
++        if (e.refusal) |*b| b.free();
+         e.tables.deinit(e.keep.allocator());
+         e.idx_work.free();
+         for (&e.qk) |*b| b.free();
+@@ -597,3 +602,34 @@ fn weightMapOf(a: std.mem.Allocator, io: std.Io, dir: []const u8) !std.json.Obje
+     const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+     return core.safetensors.index.weightMap(doc);
+ }
++
++/// TF_FLASHNEXT_REFUSAL_PROJECT=<file>: a refusal projection - per layer, the residual's component along a direction taken
++/// out after that layer's write (Strata's `--cvec-mode project`). The file: "TFRP", u32 version 1, u32 layers, u32 dims,
++/// then `layers` fp32 scales, then `layers * dims` fp32 unit directions (tools/refusal_project.py makes it from a llama.cpp
++/// control vector, scale = the direction's norm). Unset: nothing loaded, the forward unchanged.
++fn loadRefusal(gpa: std.mem.Allocator, io: std.Io, d: *hip.Runtime, m: *model.Model) !?hip.DeviceBuffer {
++    const env = @import("sys").environment;
++    const name = "TF_FLASHNEXT_REFUSAL_PROJECT";
++    const file = (try env.path(name, env.rawText(name))) orelse return null;
++    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, gpa, .limited(64 << 20));
++    defer gpa.free(bytes);
++    if (bytes.len < 16 or !std.mem.eql(u8, bytes[0..4], "TFRP")) return error.BadRefusalProjection;
++    const ver = std.mem.readInt(u32, bytes[4..8], .little);
++    const layers = std.mem.readInt(u32, bytes[8..12], .little);
++    const dims = std.mem.readInt(u32, bytes[12..16], .little);
++    if (ver != 1 or dims != m.dims.hidden or layers == 0 or layers > 64 or layers > m.layers.len) return error.BadRefusalProjection;
++    const need = 16 + 4 * (@as(usize, layers) + @as(usize, layers) * dims);
++    if (bytes.len != need) return error.BadRefusalProjection;
++    const payload = bytes[16..];
++    var mask: u64 = 0;
++    for (0..layers) |i| {
++        const sc: f32 = @bitCast(std.mem.readInt(u32, payload[4 * i ..][0..4], .little));
++        if (sc != 0) mask |= @as(u64, 1) << @intCast(i);
++    }
++    const buf = try hip.DeviceBuffer.fromHost(d, payload);
++    m.refusal_scales = buf.base();
++    m.refusal_vecs = buf.base() + 4 * @as(u64, layers);
++    m.refusal_layers = mask;
++    std.log.info("refusal projection: {s}, {d} of {d} layers", .{ file, @popCount(mask), layers });
++    return buf;
++}
+diff --git a/zig/src/families/flashnext/hip/forward.zig b/zig/src/families/flashnext/hip/forward.zig
+index a1d138e2c..f2e6462ca 100644
+--- a/zig/src/families/flashnext/hip/forward.zig
++++ b/zig/src/families/flashnext/hip/forward.zig
+@@ -522,12 +522,21 @@ pub fn runWithPrefetch(
+             hf.pending_y = try hip.moe.run(o, m.act, layer.moe, hf.mix, rows, !window);
+             hf.pending_mark = moe_mark;
+             if (i + 1 == m.ple.layer) try hf.flushPending(o, m, m.layers[i + 1].ahc.scale, rows);
++            if (refusalAt(m, i)) {
++                // the deferred MoE write lands now, so the next preAttn norms the projected streams
++                try hf.flushPending(o, m, if (i + 1 < m.layers.len) m.layers[i + 1].ahc.scale else m.mix.scale, rows);
++                try refusalProject(o, m, hf.h_cur, rows, .{}, i);
++            }
+             continue;
+         }
+         if (cap_taps) if (m.taps.at(i)) |slot| try taps_mod.capture(o, m, layer, hf.h_cur, in, rows, slot, window, hl);
+         if (use_exl3_fused) {
+             if ((i == 0 and !hl.isPlanar()) or i == m.ple.layer) try exl3_path.hcBranchSq(o, m, h, null, null, part_sq, rows, hl);
+             try exl3_path.runLayer(o, m, layer, i, segs, h, part_sq, rows, dev_pos, host, in, hl);
++            if (refusalAt(m, i)) {
++                try refusalProject(o, m, h, rows, hl, i);
++                try exl3_path.hcBranchSq(o, m, h, null, null, part_sq, rows, hl);   // the next norm's partials, from the projected h
++            }
+             continue;
+         }
+         if (i == 0 or i == m.ple.layer) try hcNorm(o, m, h, null, null, x, layer.ahc.scale, rows);
+@@ -554,6 +563,10 @@ pub fn runWithPrefetch(
+         const y = try hip.moe.run(o, m.act, layer.moe, mixed2, rows, !window);
+         const next = if (i + 1 < m.layers.len) m.layers[i + 1].ahc.scale else m.mix.scale;
+         try hcBranch(o, m, h, y, inject, x, next, rows);
++        if (refusalAt(m, i)) {
++            try refusalProject(o, m, h, rows, .{}, i);
++            try hcNorm(o, m, h, null, null, x, next, rows);   // x again, from the projected h
++        }
+     }
+     // a window's count moves in `Engine.round`, which a replay runs too: the launches change nothing on the host
+     if (!window) for (segs) |g| {
+@@ -583,5 +596,28 @@ pub fn runWithPrefetch(
+     return .{ .mixed = mixed, .streams = hf.h_cur, .layout = hl };
+ }
+ 
++/// TF_FLASHNEXT_REFUSAL_PROJECT: a direction for layer `i` (engine.loadRefusal).
++fn refusalAt(m: *const model.Model, i: usize) bool {
++    return i < 64 and (m.refusal_layers >> @intCast(i)) & 1 != 0;
++}
++
++/// h -= scale (h . v) v in every stream of every row, after layer `i`'s write (planar `hl` for the fused prefill).
++fn refusalProject(o: Ops, m: *const model.Model, h: Tensor, rows: usize, hl: hip.ops.exl3.HcLayout, i: usize) !void {
++    const d = m.dims;
++    try o.l.fn_hc_project(
++        @ptrFromInt(h.ptr),
++        @ptrFromInt(m.refusal_vecs),
++        @ptrFromInt(m.refusal_scales),
++        @intCast(i),
++        @backingInt(m.act),
++        @intCast(rows),
++        @intCast(d.streams),
++        @intCast(d.hidden),
++        @intCast(hl.row_stride),
++        @intCast(hl.stream_stride),
++        o.stream,
++    );
++}
++
+ /// Streams a forward takes at once at most.
+ pub const max_segs = 64;
+diff --git a/zig/src/families/flashnext/hip/model.zig b/zig/src/families/flashnext/hip/model.zig
+index fb8e4329b..f57e27cbd 100644
+--- a/zig/src/families/flashnext/hip/model.zig
++++ b/zig/src/families/flashnext/hip/model.zig
+@@ -169,6 +169,11 @@ pub const Model = struct {
+     idx_work: u64 = 0,
+     /// Zeroed workspace (128B flags + 516 KiB fp32 partials) for zero-spin-wait M=1 HC fusion.
+     hc_work: u64 = 0,
++    /// TF_FLASHNEXT_REFUSAL_PROJECT: unit directions `[layers, hidden]` fp32 and their scales `[layers]` fp32 on the device;
++    /// after layer i's residual write, h -= scale[i] (h . v[i]) v[i] in every stream where bit i of `refusal_layers` is set.
++    refusal_vecs: u64 = 0,
++    refusal_scales: u64 = 0,
++    refusal_layers: u64 = 0,
+     /// Tiered KV prompt staging buffers (`tier_stage.Flat`), unset for flat device KV.
+     tier_flat: @import("tier_stage.zig").Flat = .{},
+     /// Load-time sparse KV placement (`device`: flat device KV, zero overhead; `host`/`nvme`: tiered).
+diff --git a/zig/src/hip/launches.zig b/zig/src/hip/launches.zig
+index 954ece863..b7cc38c76 100644
+--- a/zig/src/hip/launches.zig
++++ b/zig/src/hip/launches.zig
+@@ -493,6 +493,7 @@ pub const Launcher = struct {
+     pub const fn_hc_norm = flashnext.hcNorm;
+     pub const fn_hc_norm_shares = flashnext.hcNormShares;
+     pub const fn_hc_norm_strided = flashnext.hcNormStrided;
++    pub const fn_hc_project = flashnext.hcProject;
+     pub const fn_hc_gates = flashnext.hcGates;
+     pub const fn_hc_mix = flashnext.hcMix;
+     pub const fn_rms_wide = flashnext.rmsWide;
+diff --git a/zig/src/hip/launches/flashnext.zig b/zig/src/hip/launches/flashnext.zig
+index 45a44dfa3..4f1d3b0f9 100644
+--- a/zig/src/hip/launches/flashnext.zig
++++ b/zig/src/hip/launches/flashnext.zig
+@@ -49,6 +49,7 @@ pub const sparsePrepIdxSelBf16 = decode.sparsePrepIdxSelBf16;
+ pub const Fns = struct {
+     hc_norm: Function,
+     hc_norm_bf16: Function,
++    hc_project: Function,
+     hc_gates: Function,
+     rms_wide: Function,
+     rms_wide_planar: Function,
+@@ -96,6 +97,7 @@ pub const Fns = struct {
+         return .{
+             .hc_norm = try m.function("tf_fn_hc_norm"),
+             .hc_norm_bf16 = try m.function("tf_fn_hc_norm_bf16"),
++            .hc_project = try m.function("tf_fn_hc_project"),
+             .hc_gates = try m.function("tf_fn_hc_gates"),
+             .rms_wide = try m.function("tf_fn_rms_wide"),
+             .rms_wide_planar = try m.function("tf_fn_rms_wide_planar"),
+@@ -224,6 +226,28 @@ pub fn hcNormStrided(
+     try l.go(l.fnx.hc_norm, dim(streams, rows, 1), dim(1024, 1, 1), 0, s, &a);
+ }
+ 
++/// h -= scales[layer] (h . v) v in every stream of every row, v = vecs[layer * dims ..] (a refusal direction, unit, fp32):
++/// the residual in place. Strides as hcNormStrided (h_row_stride 0: rows of `streams` contiguous streams).
++pub fn hcProject(
++    l: *const Launcher,
++    h: P,
++    vecs: CF,
++    scales: CF,
++    layer: c_int,
++    kind: c_int,
++    rows: c_int,
++    streams: c_int,
++    dims: c_int,
++    h_row_stride: c_int,
++    h_stream_stride: c_int,
++    s: S,
++) Error!void {
++    if (dims > most_dims) return util.invalid("hcProject");
++    var a: Args = .{};
++    inline for (.{ ad(h), ad(vecs), ad(scales), layer, kind, streams, dims, h_row_stride, h_stream_stride }) |v| try a.add(v);
++    try l.go(l.fnx.hc_project, dim(streams, rows, 1), dim(1024, 1, 1), 0, s, &a);
++}
++
+ /// act = silu(z / streams) and inject = 2 sigmoid(z / streams) from the down projection's fp32 sums (no inject: null).
+ pub fn hcGates(
+     l: *const Launcher,
+diff --git a/zig/src/platform/environment_safe_rules.zig b/zig/src/platform/environment_safe_rules.zig
+index 95654bf02..9e0e8902b 100644
+--- a/zig/src/platform/environment_safe_rules.zig
++++ b/zig/src/platform/environment_safe_rules.zig
+@@ -13,6 +13,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_PROMPT_EXPERT_TILE", .scope = .flashnext, .kind = .word, .words = &.{ "0", "1", "2" }, .blank_default = false, .forms = "0 (off), 1 (up projection), or 2 (up and down projections; unset: off)" },
+     .{ .name = "TF_FLASHNEXT_LOAD_THREADS", .scope = .flashnext, .kind = .size, .min = 1, .max = 32, .blank_default = false, .forms = "a whole NVFP4 loading-thread count from 1 to 32 (unset: 8; set blank is invalid)" },
+     .{ .name = "TF_FLASHNEXT_PLE_IO", .scope = .flashnext, .kind = .word, .words = &.{ "mmap", "pread", "direct" }, .blank_default = false, .forms = "mmap, pread or direct (unset: pread on Linux, mmap elsewhere; set blank is invalid)" },
++    .{ .name = "TF_FLASHNEXT_REFUSAL_PROJECT", .scope = .flashnext, .kind = .path, .forms = "a refusal projection file (TFRP) path without control characters (unset or blank: none)" },
+     .{ .name = "TF_FLASHNEXT_PLE_CACHE_MIB", .scope = .flashnext, .kind = .size, .min = 1, .max = 1 << 20, .blank_default = false, .forms = "the direct n-gram reader's block cache in whole MiB from 1 to 1048576 (unset: 1024)" },
+     .{ .name = "TENSORFOLD_CHECKPOINT_SHA256", .scope = .flashnext, .kind = .path, .forms = "exactly 64 hexadecimal digits for the checkpoint SHA-256 (unset: hash the checkpoint; the identity reader checks length and digits)" },
+     .{ .name = "TENSORFOLD_CUDA_MEMORY_LIMIT_GB", .scope = .cuda, .kind = .positive_real, .trim = " ", .forms = "a finite positive GiB cap whose scaled byte count is at least 1 and below 2^64 (unset or blank: no cap)" },
+-- 
+2.53.0
+
