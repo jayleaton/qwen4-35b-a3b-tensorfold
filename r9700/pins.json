@@ -5,7 +5,7 @@
   "rev": "c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0",
   "tree": "4ecc0da25c3154e837d17041ac33525302d44d9b",
   "series": "patches/hip",
-  "patched_tree": "5317739a287b69655332a811f9f2cca4a5f3d719",
+  "patched_tree": "ea8a80f9fcda4a78f2824596ace4247f790ba77d",
   "zig": "0.17.0",
   "arch": "gfx1201",
   "build": [
