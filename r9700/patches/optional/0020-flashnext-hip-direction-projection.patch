@@ -1,4 +1,4 @@
-From 738e92cd58971dd7b9c697b1824abbbd65c8a8a3 Mon Sep 17 00:00:00 2001
+From ec9e192730fa2441ee57b5123a740dd9cf3e4ac5 Mon Sep 17 00:00:00 2001
 From: router0mail <245064032+router0mail@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 17:14:20 +0200
 Subject: [PATCH] flashnext hip: TF_FLASHNEXT_REFUSAL_PROJECT, a per-layer
@@ -120,10 +120,10 @@ index 630df8873..952318fc5 100644
  // 256 threads (8 waves instead of 32), coalesced 16-byte uint4/float4 loads & stores, 0 spills.
  extern "C" __global__ void __launch_bounds__(kFnThreads)
 diff --git a/zig/src/families/flashnext/hip/engine.zig b/zig/src/families/flashnext/hip/engine.zig
-index 6a5a7d46e..b5f0afc51 100644
+index fc1428f26..cbcf9196d 100644
 --- a/zig/src/families/flashnext/hip/engine.zig
 +++ b/zig/src/families/flashnext/hip/engine.zig
-@@ -78,6 +78,7 @@ pub const Engine = struct {
+@@ -81,6 +81,7 @@ pub const Engine = struct {
      host: forward.Host,
      qk: [2]hip.DeviceBuffer,
      idx_work: hip.DeviceBuffer,
@@ -131,7 +131,7 @@ index 6a5a7d46e..b5f0afc51 100644
      arena: hip.Arena,
      drawer: serve.draw.Drawer,
      comm: ?hip.collective.Comm = null,
-@@ -203,6 +204,9 @@ pub const Engine = struct {
+@@ -206,6 +207,9 @@ pub const Engine = struct {
          e.weights.model.idx_work = e.idx_work.base();
          e.weights.model.hc_work = e.idx_work.base() + hc_work_off;
          e.weights.model.tier_flat = work.bind(e.idx_work.base());
@@ -141,7 +141,7 @@ index 6a5a7d46e..b5f0afc51 100644
          e.host = .{ .gpa = gpa, .d = &e.driver, .staging = try hip.HostBuffer.alloc(&e.driver, staging_bytes), .tables = &e.tables };
          errdefer e.host.staging.free();
          e.eos = e.tables.hasher.ref.eos;
-@@ -259,6 +263,7 @@ pub const Engine = struct {
+@@ -263,6 +267,7 @@ pub const Engine = struct {
          if (e.ple_pipe) |p| p.deinit();
          if (e.ple_pin) |p| p.deinit();
          e.host.staging.free();
@@ -185,10 +185,10 @@ index 6a5a7d46e..b5f0afc51 100644
 +    return buf;
 +}
 diff --git a/zig/src/families/flashnext/hip/forward.zig b/zig/src/families/flashnext/hip/forward.zig
-index a1d138e2c..5dbc34e43 100644
+index ba72d829d..32c62d6bd 100644
 --- a/zig/src/families/flashnext/hip/forward.zig
 +++ b/zig/src/families/flashnext/hip/forward.zig
-@@ -522,12 +522,24 @@ pub fn runWithPrefetch(
+@@ -539,12 +539,24 @@ pub fn runWithPrefetch(
              hf.pending_y = try hip.moe.run(o, m.act, layer.moe, hf.mix, rows, !window);
              hf.pending_mark = moe_mark;
              if (i + 1 == m.ple.layer) try hf.flushPending(o, m, m.layers[i + 1].ahc.scale, rows);
@@ -197,8 +197,8 @@ index a1d138e2c..5dbc34e43 100644
 +                try hf.flushPending(o, m, if (i + 1 < m.layers.len) m.layers[i + 1].ahc.scale else m.mix.scale, rows);
 +                try refusalProject(o, m, hf.h_cur, rows, .{}, i);
 +                // on the last layer no preAttn follows: the `.last_row` tail reads x, so norm it again from the projected
-+                // streams (`.all` re-norms in finishAll, `.none` reads no x)
-+                if (i + 1 == m.layers.len) try hcNorm(o, m, hf.h_cur, null, null, hf.x, m.mix.scale, rows);
++                // streams (`.all` re-norms in finishAll, `.none` reads no x: only `.last_row` needs it)
++                if (i + 1 == m.layers.len and mix_mode == .last_row) try hcNorm(o, m, hf.h_cur, null, null, hf.x, m.mix.scale, rows);
 +            }
              continue;
          }
@@ -213,7 +213,7 @@ index a1d138e2c..5dbc34e43 100644
              continue;
          }
          if (i == 0 or i == m.ple.layer) try hcNorm(o, m, h, null, null, x, layer.ahc.scale, rows);
-@@ -554,6 +566,10 @@ pub fn runWithPrefetch(
+@@ -559,6 +571,10 @@ pub fn runWithPrefetch(
          const y = try hip.moe.run(o, m.act, layer.moe, mixed2, rows, !window);
          const next = if (i + 1 < m.layers.len) m.layers[i + 1].ahc.scale else m.mix.scale;
          try hcBranch(o, m, h, y, inject, x, next, rows);
@@ -224,7 +224,7 @@ index a1d138e2c..5dbc34e43 100644
      }
      // a window's count moves in `Engine.round`, which a replay runs too: the launches change nothing on the host
      if (!window) for (segs) |g| {
-@@ -583,5 +599,28 @@ pub fn runWithPrefetch(
+@@ -588,5 +604,28 @@ pub fn runWithPrefetch(
      return .{ .mixed = mixed, .streams = hf.h_cur, .layout = hl };
  }
  
@@ -270,10 +270,10 @@ index fb8e4329b..f57e27cbd 100644
      tier_flat: @import("tier_stage.zig").Flat = .{},
      /// Load-time sparse KV placement (`device`: flat device KV, zero overhead; `host`/`nvme`: tiered).
 diff --git a/zig/src/hip/launches.zig b/zig/src/hip/launches.zig
-index 954ece863..b7cc38c76 100644
+index 7f8c40319..649a6607c 100644
 --- a/zig/src/hip/launches.zig
 +++ b/zig/src/hip/launches.zig
-@@ -493,6 +493,7 @@ pub const Launcher = struct {
+@@ -504,6 +504,7 @@ pub const Launcher = struct {
      pub const fn_hc_norm = flashnext.hcNorm;
      pub const fn_hc_norm_shares = flashnext.hcNormShares;
      pub const fn_hc_norm_strided = flashnext.hcNormStrided;
