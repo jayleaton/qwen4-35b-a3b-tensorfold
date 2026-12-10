@@ -1,10 +1,118 @@
 # Qwen4 35B-A3B (EXL3) on an AMD Radeon AI PRO R9700
 
 TensorFold serving [jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3)
-(EXL3, 4.36 bits per weight) on one AMD Radeon AI PRO R9700 (32 GB, RDNA 4, gfx1201) through HIP. The default serve
+(EXL3, 4.36 bits per weight) on one AMD Radeon AI PRO R9700 (32 GB, RDNA 4, `gfx1201`) through HIP. The default serve
 drafts with the DFlash2 drafter: **404.4 tok/s on code and 614.5 tok/s on edits, one stream (median of 3 runs), every
 reply token-identical to plain decode**. The engine is public upstream TensorFold at a pinned commit plus the eighteen
 patches in `patches/hip` (release rc3m). Its OpenAI-compatible server runs standalone.
+
+## Quick Start (3 lines)
+
+```bash
+git clone https://github.com/jayleaton/qwen4-35b-a3b-tensorfold.git && cd qwen4-35b-a3b-tensorfold/r9700
+./run.sh start   # checks Ubuntu/HIP setup, downloads weights (~64 GB) & builds engine on first run, starts server
+./run.sh stop    # stops the server cleanly and frees GPU VRAM
+```
+
+- **No unlicensed drafter:** `./run.sh start --no-drafter` uses the checkpoint's built-in `--mtp-drafts 3` head instead
+  (220.7 code / 399.1 edit tok/s; see [Licences](#licences)).
+- **Inspect or verify:** `./run.sh status`, `./run.sh logs -f`, `./run.sh check` (runs preflight only before downloading).
+- **Custom paths/port:** `MODEL_DIR=/nvme/models PORT=8081 ./run.sh start` (also supports `--profile mtp|long|x16`).
+
+Once `./run.sh start` prints `Qwen4-35B-A3B (R9700) is ready!`, send an OpenAI-compatible request:
+
+```bash
+curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":16,"temperature":0}' \
+  | jq -r '.choices[0].message.content'
+```
+
+## Ubuntu 24.04 (and 26.04) + AMD ROCm/HIP Prerequisites
+
+If this is a fresh Ubuntu machine, complete these one-time setup steps before `./run.sh start`:
+
+### 1. Base tools & GPU group permissions
+
+```bash
+sudo apt update && sudo apt install -y git jq curl python3 xz-utils
+sudo usermod -aG render,video "$USER"
+```
+
+Log out and back in (or run `newgrp render` in your current shell) so your user has read/write access to `/dev/kfd` and
+`/dev/dri/renderD*`.
+
+### 2. ROCm / HIP driver & SDK (for RDNA 4 / `gfx1201`)
+
+Install AMD's ROCm runtime and HIP compiler (`hipcc`) via AMD's official Ubuntu installer (`amdgpu-install`), then
+register `/opt/rocm/lib` with the dynamic linker so `libamdhip64.so` is found automatically:
+
+```bash
+# Follow AMD's ROCm Linux installation guide for Ubuntu 24.04/26.04 with RDNA 4 (gfx1201) support:
+#   https://rocm.docs.amd.com/projects/install-on-linux/en/latest/
+# Ensure both the runtime and HIP compiler (hipcc) are installed, then register the libraries:
+echo '/opt/rocm/lib' | sudo tee /etc/ld.so.conf.d/rocm.conf
+sudo ldconfig
+```
+
+### 3. Zig 0.17.0 (not packaged by Ubuntu `apt`)
+
+```bash
+mkdir -p ~/opt
+curl -fL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz | tar -xJ -C ~/opt
+mv ~/opt/zig-x86_64-linux-0.17.0 ~/opt/zig-0.17.0
+export PATH="$HOME/opt/zig-0.17.0:$PATH"
+# Persist in ~/.bashrc:
+echo 'export PATH="$HOME/opt/zig-0.17.0:$PATH"' >> ~/.bashrc
+```
+
+### 4. Verify before starting
+
+```bash
+amd-smi static --asic | grep -E 'MARKET_NAME|TARGET_GRAPHICS_VERSION'   # or: rocm-smi --showproductname
+rocminfo | grep -E 'Name:|Marketing Name:'                              # expect gfx1201
+/opt/rocm/bin/hipcc --version                                           # expect ROCm/HIP 7.x+
+zig version                                                             # expect 0.17.0
+./run.sh check                                                          # runs all preflight checks
+```
+
+> **Note:** On ROCm 10.1+, `rocm-smi` prints a deprecation notice in favour of `amd-smi`. Both `amd-smi` and `rocminfo`
+> work; `./run.sh` uses `rocminfo`/`amd-smi` and kernel sysfs automatically.
+
+## Troubleshooting (Ubuntu + AMD/HIP)
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Permission denied` on `/dev/kfd` or `HipFailed` / `0 GPUs` | User is not in `render` and `video` groups yet | Run `sudo usermod -aG render,video "$USER"`, then log out and back in (verify with `id -nG` and `ls -l /dev/kfd`). |
+| `DriverUnavailable` or cannot open `libamdhip64.so` | `/opt/rocm/lib` is not in `ldconfig`, or only a versioned `.so.7` exists | Run `echo '/opt/rocm/lib' \| sudo tee /etc/ld.so.conf.d/rocm.conf && sudo ldconfig`, or set `TENSORFOLD_HIP=/opt/rocm/lib/libamdhip64.so` (`./run.sh` auto-detects and exports this). |
+| `this GPU is gfx1036; this build's kernels are for gfx1201` | Ryzen integrated GPU is GPU ordinal 0 ahead of the R9700 | Run `rocminfo` to find the `gfx1201` ordinal and set `HIP_VISIBLE_DEVICES=<N>` (`./run.sh` auto-selects the `gfx1201` ordinal when `HIP_VISIBLE_DEVICES` is unset). |
+| `HSA_OVERRIDE_GFX_VERSION` errors or kernel arch mismatch | Stale `HSA_OVERRIDE_GFX_VERSION` from older ROCm setups | Run `unset HSA_OVERRIDE_GFX_VERSION`. RDNA 4 (`gfx1201`) runs natively in ROCm and should not be overridden. |
+| `hip/hip_runtime_api.h: No such file` during `zig build` | `hipcc` resolved via `/usr/bin/hipcc` instead of `/opt/rocm/bin/hipcc`, so `../include` points at `/usr/include` | Pass `HIPCC=/opt/rocm/bin/hipcc` (or `-Dhip-include=/opt/rocm/include`). Both `./run.sh` and `./setup.sh` handle this automatically. |
+| `zig: command not found` or wrong Zig version | Ubuntu `apt`/`snap` does not ship Zig `0.17.0` | Install Zig `0.17.0` into `~/opt/zig-0.17.0` (step 3 above) or set `ZIG=/path/to/zig`. |
+| `KV_DIR is on tmpfs` in `--profile long` (400K ctx) | `kv_dir` points at a RAM-backed filesystem instead of SSD/NVMe | Pass `--kv-dir /path/to/ssd/kv` (or `KV_DIR=/path/to/ssd/kv`). |
+
+## Profiles & CLI Options (`./run.sh`)
+
+```bash
+./run.sh start [options]   # idempotent: reuses built binary & verified weights, starts in background
+./run.sh stop              # SIGTERM -> wait -> SIGKILL fallback, removes PID file, confirms VRAM freed
+./run.sh status            # PID, profile, /v1/models health, GPU VRAM, log path
+./run.sh logs [-f] [-n N]  # tail server logs (default: last 50 lines)
+./run.sh check             # preflight checks only
+```
+
+| Profile (`--profile` / `PROFILE=`) | Context | Streams | Drafting | Notes |
+| --- | ---: | ---: | --- | --- |
+| `default` | 131,072 | 1 | DFlash2 (`--drafter-bits 4`) | Default. Fastest single-stream decode (335.7 code / 520.9 edit tok/s). |
+| `mtp` (or `--no-drafter`) | 131,072 | 1 | `--mtp-drafts 3` | Uses checkpoint's own Apache-2.0 MTP head; skips unlicensed drafter download. |
+| `long` | 409,600 | 1 | DFlash2 (or MTP with `--no-drafter`) | Spills KV past VRAM to `--kv-dir` (SSD/NVMe; `kv=nvme`). |
+| `x16` | 8,192 | 16 | Plain | High-throughput batched serving (620.0 distinct / 921.6 same prompt tok/s). |
+
+Key environment variables (or matching CLI flags): `MODEL_DIR` (`~/models`), `ENGINE_DIR` (`~/src/tensorfold`),
+`TENSORFOLD_BIN` (reuse an existing `tensorfold-native` binary without rebuilding), `HOST` (`127.0.0.1`), `PORT`
+(`8080`), `NAME` (`qwen4-35b-a3b`), `KV_DIR` (`r9700/kv`), `HF_TOKEN`, `HIPCC`, `ZIG`, `JOBS` (`12`).
+
+---
 
 This is the R9700 folder of the Qwen4-35B-A3B TensorFold recipes (one folder per hardware).
 [`recipe.toml`](recipe.toml) holds the whole recipe in one file (pins, build, serve, gates, hardware) for the
@@ -115,13 +223,9 @@ checkpoint:
 - **One card:** the drafter runs on one rank; `--tp` above 1 refuses `--drafter`.
 - **Other cards:** measured only on the R9700 (gfx1201). The kernels target RDNA 4; other GPUs are untested.
 
-## Build and run
+## Manual build and run
 
-Every command below runs from this folder (`r9700/`); the scripts also work when called from anywhere else.
-
-Needs Linux on x86_64 with ROCm (hipcc for gfx1201), zig 0.17.0, git, jq, curl and python3, and about 64 GB of free
-disk (an SSD: the n-gram table is read from it). `setup.sh` also builds `libtfgrammar` (structured output and required
-tool calls) from xgrammar v0.2.8, cloned into `ENGINE_DIR/.deps/xgrammar` unless `XGRAMMAR` names a checkout.
+If you prefer running each step by hand instead of `./run.sh start`, every command below runs from this folder (`r9700/`):
 
 ```sh
 ./fetch.sh ~/models                  # checkpoint + DFlash2 drafter at their pins, every file by sha256 (~64 GB)
@@ -151,16 +255,13 @@ Other shapes (same command, these flags changed):
 | 16 streams | `--context 8192 --parallel 16` |
 | 409,600-token window (`long` arm) | `--context 409600 --policy exl3_int8=on,hc_i8=on,head_screen=on,kv=nvme,kv_dir=kv` |
 
-The `long` arm keeps its attention caches in files under `kv_dir`, a directory that must exist (`mkdir -p kv` here, or
-a link to a directory on another drive). It must sit on an SSD or NVMe drive, not tmpfs. A relative `kv_dir` resolves
-against the server's working directory: run it from this folder, or give an absolute path.
-
 The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`).
 
 ## Files
 
 | File | What |
 | --- | --- |
+| `run.sh` | single-command CLI: `start`, `stop`, `status`, `logs`, `check` (Ubuntu/HIP preflight, fetch, build, daemonize) |
 | `recipe.toml` | the recipe kit's manifest: pins, build, the default profile, the `mtp` and `long` arms, gates, soak |
 | `pins.json` | the same pins with every model file's size and sha256, read by the scripts |
 | `fetch.sh MODELS_DIR [--no-drafter]` | fetch and verify the checkpoint and the drafter; resumable, `HF_TOKEN` honoured |

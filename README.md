@@ -52,19 +52,16 @@ as on rc3h; T=1 head-screen on == off parity holds. See [`r9700/README.md`](r970
 ### Quick Start (`r9700/`)
 
 ```bash
-cd r9700
-./fetch.sh ~/models            # checkpoint + DFlash2 drafter, SHA-256 verified (~64 GB); pass --no-drafter for MTP-3 only
-./setup.sh ~/src/tensorfold    # clones TensorFold pin, applies patches/hip, builds engine + libtfgrammar
-
-~/src/tensorfold/zig-out/native-hip/bin/tensorfold-native serve \
-  ~/models/Qwen4-35B-A3B-EXL3-4.36bpw-v3 \
-  --name qwen4-35b-a3b --context 131072 --parallel 1 \
-  --policy exl3_int8=on,hc_i8=on,head_screen=on \
-  --vision --prompt-cache-gib 4 --drafter drafter --drafter-bits 4
+git clone https://github.com/jayleaton/qwen4-35b-a3b-tensorfold.git && cd qwen4-35b-a3b-tensorfold/r9700
+./run.sh start   # Ubuntu/HIP preflight, downloads weights & builds engine once, starts background server
+./run.sh stop    # cleanly stops the server and releases GPU VRAM
 ```
 
-See [`r9700/README.md`](r9700/README.md) for the full recipe card, MTP-3 serve command, gates, known limits, and
-drafter licence notes.
+Use `./run.sh start --no-drafter` for MTP-3 without the unlicensed DFlash2 drafter, or `./run.sh status` / `./run.sh logs -f`
+to inspect the running server.
+
+See [`r9700/README.md`](r9700/README.md) for Ubuntu 24.04/26.04 ROCm/HIP prerequisites, troubleshooting, profiles (`default`,
+`mtp`, `long`, `x16`), gates, known limits, and drafter licence notes.
 
 ---
 
