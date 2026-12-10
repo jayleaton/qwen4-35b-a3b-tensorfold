@@ -26,7 +26,12 @@ models=$(cd "$1" && pwd -P)
 verify=(python3 -I "$here/tools/verify_pins.py" "$pins")
 size_of() { wc -c < "$1" | tr -d ' '; }
 download() { # URL OUT
-  local args=(-fsSL --connect-timeout 30 -C - -o "$2" "$1")
+  local args=(-fL --show-error --connect-timeout 30 -C - -o "$2" "$1")
+  if [ -t 2 ]; then
+    args=(--progress-bar "${args[@]}")
+  else
+    args=(-s "${args[@]}")
+  fi
   if [ -n "${HF_TOKEN:-}" ]; then
     printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN" | curl -K - "${args[@]}"
   else
