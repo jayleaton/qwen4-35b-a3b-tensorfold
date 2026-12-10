@@ -15,7 +15,7 @@
       "hardware": [
         "r9700"
       ],
-      "notes": "r9700/: EXL3 4.36 bpw (v3); measured only on the R9700 (gfx1201)"
+      "notes": "r9700/: EXL3 4.36 bpw (v3) and EXL3-INT8 4.0 bpw (kusuriya-labs, RDNA 4 i8a8 WMMA); measured only on the R9700 (gfx1201)"
     },
     {
       "backend": "metal",
@@ -32,6 +32,7 @@
       "hardware_count": 1,
       "backend": "hip",
       "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0019 (rc3o)",
+      "quant": "EXL3 4.36 bpw v3",
       "drafting": "dflash2",
       "acceptance_length": 5.54,
       "context_capacity": 131072,
@@ -44,13 +45,51 @@
         "8k": 13684,
         "32k": 13441
       },
-      "notes": "r9700/README.md Speed, rc3o (tree 3e915a0a09b2), stock (0 mV, 300 W, 1259 MHz), HIP 7.17, EXL3 4.36 bpw v3, default serve (DFlash2), engine bench, greedy, code prompt: median of 3 runs (433.7-434.8). Medians: edit 690.1, chat 219.3, json 273.4, long 272.3; --mtp-drafts 3 code/edit 235.0/487.6; plain 146.3 tok/s; 23.5K prefill 13,608 tok/s. Long arm (kv=nvme) 400K prompt: prefill 7,036 tok/s warm (6,395 cold), decode 285.6-289.2 tok/s. KL 0.019075 / top-1 96.20% vs HF BF16; 0 GPU faults."
+      "kl_divergence": 0.019075,
+      "notes": "r9700/README.md Speed, rc3o (tree 3e915a0a09b2), stock (0 mV, 300 W, 1259 MHz), HIP 7.17, EXL3 4.36 bpw v3, default serve (DFlash2), engine bench, greedy, code prompt: median of 3 runs (433.7-434.8). Medians: edit 690.1, chat 219.3, json 273.4, long 272.3; --mtp-drafts 3 code/edit 235.0/487.6; plain 146.3 tok/s; 23.5K prefill 13,608 tok/s. Tuned (-80 mV, 1340 MHz MCLK, 100% SHA-256 exact): code 457.8 (300 W) / 459.5 (330 W) / 447.0 (250 W quiet). Long arm (kv=nvme) 400K prompt: prefill 7,036 tok/s warm (6,395 cold), decode 285.6-289.2 tok/s. KL 0.019075 / top-1 96.20% vs HF BF16; 0 GPU faults."
     },
     {
       "hardware": "r9700",
       "hardware_count": 1,
       "backend": "hip",
       "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0019 (rc3o)",
+      "quant": "EXL3-INT8 4.0 bpw (kusuriya-labs)",
+      "drafting": "dflash2",
+      "context_capacity": 131072,
+      "slots": 1,
+      "rate_scope": "per-stream",
+      "decode": {
+        "1": 484.3
+      },
+      "prefill": {
+        "8k": 11883,
+        "32k": 12252
+      },
+      "kl_divergence": 0.02845,
+      "notes": "r9700/README.md EXL3-INT8 highlight, rc3o (tree 3e915a0a09b2), stock (0 mV, 300 W, 1259 MHz), kusuriya-labs EXL3-INT8-4bpw on RDNA 4 i8a8 WMMA kernels (DFlash2, greedy): code 484.3, edit 729.6, chat 244.5, long 304.5, plain M=1 167.7-168.4, 23.5K prefill 12,453 tok/s; 100% drafts-on == drafts-off exact, KL 0.02845 / top-1 95.30% vs HF BF16; 0 GPU faults."
+    },
+    {
+      "hardware": "r9700",
+      "hardware_count": 1,
+      "backend": "hip",
+      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0019 (rc3o)",
+      "quant": "EXL3-INT8 4.0 bpw (kusuriya-labs, -80mV/1340MHz)",
+      "drafting": "dflash2",
+      "context_capacity": 131072,
+      "slots": 1,
+      "rate_scope": "per-stream",
+      "decode": {
+        "1": 505.5
+      },
+      "kl_divergence": 0.02845,
+      "notes": "r9700/README.md EXL3-INT8 tuned highlight, rc3o (tree 3e915a0a09b2), kusuriya-labs EXL3-INT8-4bpw on RDNA 4 i8a8 WMMA kernels, tuned 300 W / -80 mV / 1340 MHz MCLK (100% SHA-256 exact vs stock, 0 GPU faults): code 505.5, edit 760.1, chat 255.0, long 322.2, plain M=1 175.9, 23.5K prefill 12,997 tok/s. Max-perf 330 W / -80 mV / 1340 MHz: code 507.5, edit 770.4, plain M=1 176.6, 23.5K prefill 13,412 tok/s (100% SHA-256 exact). Quiet daily 250 W / -80 mV / 1340 MHz: code 491.8, edit 737.0, plain M=1 174.7 at -45 W / 22.7% fan. Verified-exact MCLK capped at 1340 MHz (1385 MHz caused silent greedy SHA corruption with 0 dmesg faults)."
+    },
+    {
+      "hardware": "r9700",
+      "hardware_count": 1,
+      "backend": "hip",
+      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0019 (rc3o)",
+      "quant": "EXL3 4.36 bpw v3",
       "drafting": "none",
       "rate_scope": "aggregate",
       "decode": {
@@ -68,6 +107,7 @@
       "hardware_count": 1,
       "backend": "hip",
       "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0019 (rc3o)",
+      "quant": "EXL3 4.36 bpw v3",
       "drafting": "dflash2",
       "rate_scope": "aggregate",
       "decode": {
@@ -83,6 +123,7 @@
       "hardware_count": 1,
       "backend": "hip",
       "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0019 (rc3o)",
+      "quant": "EXL3 4.36 bpw v3",
       "drafting": "mtp",
       "rate_scope": "per-stream",
       "decode": {
