@@ -2,9 +2,9 @@
 
 TensorFold serving [jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3)
 (EXL3, 4.36 bits per weight) on one AMD Radeon AI PRO R9700 (32 GB, RDNA 4, `gfx1201`) through HIP. The default serve
-drafts with the DFlash2 drafter: **404.4 tok/s on code and 614.5 tok/s on edits, one stream (median of 3 runs), every
-reply token-identical to plain decode**. The engine is public upstream TensorFold at a pinned commit plus the eighteen
-patches in `patches/hip` (release rc3m). Its OpenAI-compatible server runs standalone.
+drafts with the DFlash2 drafter: **433.9 tok/s on code and 688.3 tok/s on edits, one stream (paired ABBA), every
+reply token-identical to plain decode**. The engine is public upstream TensorFold at a pinned commit plus the nineteen
+patches in `patches/hip` (release rc3o). Its OpenAI-compatible server runs standalone.
 
 ## Quick Start (3 lines)
 
@@ -15,7 +15,7 @@ git clone https://github.com/jayleaton/qwen4-35b-a3b-tensorfold.git && cd qwen4-
 ```
 
 - **No unlicensed drafter:** `./run.sh start --no-drafter` uses the checkpoint's built-in `--mtp-drafts 3` head instead
-  (220.7 code / 399.1 edit tok/s; see [Licences](#licences)).
+  (235.1 code / 487.4 edit tok/s; see [Licences](#licences)).
 - **Inspect or verify:** `./run.sh status`, `./run.sh logs -f`, `./run.sh check` (runs preflight only before downloading).
 - **Custom paths/port:** `MODEL_DIR=/nvme/models PORT=8081 ./run.sh start` (also supports `--profile mtp|long|x16`).
 
