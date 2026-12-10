@@ -1,0 +1,177 @@
+{
+  "schema_version": 1,
+  "release": "rc3o",
+  "date": "2026-12-10",
+  "hardware": {
+    "profile": "r9700x1",
+    "gpu": "AMD Radeon AI PRO R9700 (32 GB, gfx1201, RDNA 4)",
+    "rocm_hip": "7.17",
+    "os": "Linux x86_64",
+    "stock_settings": {
+      "power_w": 300,
+      "vddgfx_offset_mv": 0,
+      "mclk_mhz": 1259,
+      "sclk_offset_mhz": 0,
+      "perf_level": "auto"
+    }
+  },
+  "engine": {
+    "repo": "https://github.com/ashhart/TensorFold.git",
+    "base_rev": "c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0",
+    "base_tree": "4ecc0da25c3154e837d17041ac33525302d44d9b",
+    "series": "r9700/patches/hip (0001-0019)",
+    "source_commit": "d03c9f7bb9e6af58fc9b41fe09ffe0da835807cb",
+    "patched_tree": "3e915a0a09b2876e01739928a19b8fbcc6793f98",
+    "policy": "exl3_int8=on,hc_i8=on,head_screen=on"
+  },
+  "checkpoint": {
+    "repo": "jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3",
+    "revision": "48f2070541a10df2c2b47be7cc8b78c3d24257c1",
+    "bpw": 4.36,
+    "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2@cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
+  },
+  "gates": {
+    "git_am_warnings": 0,
+    "zig_fmt_check": "PASS",
+    "pr_check_new_errors": 0,
+    "pr_check_new_lean_findings": 0,
+    "gate5_gfx1201_spills": 0,
+    "gate5_gfx1201_scratch_gt0": 0,
+    "gate5_gfx1201_new_failures": 0,
+    "kl_vs_hf_bf16_16384_rows": {
+      "mean_kl": 0.0190745,
+      "top1": 0.961975,
+      "finite": true
+    },
+    "drafts_on_eq_drafts_off": "PASS (3/3 spec runs, all 15 cells EQ + run-to-run identical)",
+    "sha256_vs_rc3o_stock": "16/16 identical",
+    "concurrency_alone_unequal": 0,
+    "dmesg_amdgpu_faults_delta": 0
+  },
+  "stock_4_36bpw_v3": {
+    "spec_x1_median_of_3": {
+      "context": 131072,
+      "dflash2": {
+        "code": { "median": 434.0, "min": 433.7, "max": 434.8, "runs": [434.8, 434.0, 433.7], "tok_per_round": 5.54, "accepted": "418/652" },
+        "edit": { "median": 690.1, "min": 688.3, "max": 692.9, "runs": [692.9, 688.3, 690.1], "tok_per_round": 10.62, "accepted": "462/552" },
+        "chat": { "median": 219.3, "min": 218.8, "max": 220.1, "runs": [220.1, 218.8, 219.3], "tok_per_round": 2.76, "accepted": "120/478" },
+        "json": { "median": 273.4, "min": 272.4, "max": 273.4, "runs": [273.4, 272.4, 273.4], "tok_per_round": 3.45, "accepted": "56/154" },
+        "long": { "median": 272.3, "min": 266.9, "max": 275.1, "runs": [275.1, 272.3, 266.9], "tok_per_round": 3.67 }
+      },
+      "mtp3": {
+        "code": { "median": 235.0, "min": 234.7, "max": 235.0, "runs": [235.0, 234.7, 235.0], "tok_per_round": 2.50, "accepted": "306/546" },
+        "edit": { "median": 487.6, "min": 486.6, "max": 488.5, "runs": [488.5, 486.6, 487.6], "tok_per_round": 6.54, "accepted": "432/562" },
+        "chat": { "median": 206.6, "min": 206.1, "max": 207.8, "runs": [207.8, 206.1, 206.6], "tok_per_round": 2.27 },
+        "json": { "median": 223.5, "min": 223.5, "max": 224.2, "runs": [224.2, 223.5, 223.5], "tok_per_round": 2.38, "accepted": "46/88" },
+        "long": { "median": 222.2, "min": 221.5, "max": 222.2, "runs": [222.2, 221.5, 222.2], "tok_per_round": 2.28 }
+      },
+      "plain": {
+        "code": { "median": 146.3, "min": 139.7, "max": 146.7, "runs": [146.7, 139.7, 146.3] },
+        "chat": { "median": 146.8, "min": 146.4, "max": 147.1, "runs": [147.1, 146.4, 146.8] },
+        "edit": { "median": 146.2, "min": 146.1, "max": 147.3, "runs": [147.3, 146.2, 146.1] },
+        "json": { "median": 146.4, "min": 146.4, "max": 147.3, "runs": [147.3, 146.4, 146.4] },
+        "long": { "median": 139.8, "min": 139.6, "max": 140.4, "runs": [140.4, 139.6, 139.8] }
+      }
+    },
+    "prefill": {
+      "8k_tok_s": { "mean": 13683.6, "reps": [13717.2, 13649.9], "prompt_tokens": [8050, 8090], "hash": "82b4976a8d2ac9b5" },
+      "23_5k_tok_s": { "median": 13607.6, "prompt_tokens": 23597, "soak_exact": true },
+      "32k_tok_s": { "mean": 13440.8, "reps": [13458.7, 13422.8], "prompt_tokens": [32225, 32178], "hash": "61ee583291c31d4f" }
+    },
+    "concurrency_plain_16k": {
+      "context": 16384,
+      "parallel": 16,
+      "same_prompt_greedy": {
+        "code": { "1": 146.7, "2": 242.6, "4": 463.8, "8": 751.6, "16": 1003.9, "16_steady": 1066.4 },
+        "chat": { "1": 146.5, "2": 255.4, "4": 456.9, "8": 749.6, "16": 1039.1, "16_steady": 1062.9 }
+      },
+      "distinct_greedy": { "1": 145.6, "2": 222.9, "4": 354.6, "8": 513.3, "16": 681.9, "16_steady": 753.5 },
+      "distinct_t1_topk20": { "1": 142.0, "2": 225.3, "4": 346.2, "8": 495.1, "16": 692.2, "16_steady": 759.1 },
+      "alone_unequal": 0
+    },
+    "concurrency_plain_4k32": {
+      "context": 4096,
+      "parallel": 32,
+      "same_prompt_greedy_32": { "code": 1202.6, "code_steady": 1298.0, "chat": 1253.0, "chat_steady": 1289.7 },
+      "distinct_greedy_32": 922.7,
+      "distinct_greedy_32_steady": 1057.7,
+      "distinct_t1_topk20_32": 861.9,
+      "distinct_t1_topk20_32_steady": 959.6,
+      "alone_unequal": 0
+    },
+    "concurrency_dflash2_16k": {
+      "context": 16384,
+      "parallel": 16,
+      "same_prompt_code_greedy": { "2": 476.3, "4": 737.6, "8": 850.8, "16": 1004.5 },
+      "distinct_greedy": { "2": 372.6, "4": 439.7, "8": 511.2, "16": 686.6 },
+      "distinct_t1_topk20": { "2": 332.6, "4": 415.3, "8": 488.2, "16": 691.5 },
+      "alone_unequal": 0,
+      "serial_unequal": 0
+    },
+    "long_400k_nvme": {
+      "context": 409600,
+      "parallel": 1,
+      "prompt_tokens": 400000,
+      "completion_tokens": 128,
+      "cold_host_cache": { "ttft_s": 62.546, "prefill_tok_s": 6395.2, "decode_tok_s": 289.18, "rss_peak_gib": 23.53, "nvme_write_gib": 7.553 },
+      "warm_host_cache": { "ttft_s": 56.851, "prefill_tok_s": 7036.0, "decode_tok_s": 285.61, "rss_peak_gib": 23.53, "nvme_write_gib": 7.553 },
+      "tokens_identical_to_rc3m": true
+    }
+  },
+  "optional_tuning_4_36bpw_v3": {
+    "300w_uv80_m1340": {
+      "df2_code": 457.81,
+      "df2_edit": 727.53,
+      "df2_chat": 230.67,
+      "df2_long": 283.33,
+      "plain_m1_code": 154.31,
+      "prefill_23_5k_med": 14477.2,
+      "sha256_exact_vs_stock": true,
+      "dmesg_faults": 0
+    },
+    "330w_uv80_m1340": {
+      "df2_code": 459.46,
+      "df2_edit": 735.93,
+      "df2_chat": 232.44,
+      "df2_long": 284.12,
+      "plain_m1_code": 155.06,
+      "prefill_23_5k_med": 14861.6,
+      "sha256_exact_vs_stock": true,
+      "dmesg_faults": 0
+    },
+    "unsafe_mclk_1385_note": "1385 MHz MCLK caused silent greedy SHA-256 corruption with 0 dmesg faults (300 W / 0 mV soak edit hash mismatch; 250 W / -80 mV post-soak prefill hash mismatch). Max verified exact MCLK is 1340 MHz."
+  },
+  "exl3_int8_4bpw_highlights": {
+    "quant_credit": "kusuriya-labs/shelf (EXL3-INT8 mul24 0x00DCD12D, 4.0 bpw)",
+    "stock_300w_0mv_m1259": {
+      "df2_code": 484.33,
+      "df2_edit": 729.61,
+      "df2_chat": 244.53,
+      "df2_long": 304.48,
+      "plain_m1_code": 167.71,
+      "prefill_23_5k_med": 12452.9,
+      "internal_exact": true,
+      "dmesg_faults": 0
+    },
+    "300w_uv80_m1340": {
+      "df2_code": 505.45,
+      "df2_edit": 760.06,
+      "df2_chat": 255.03,
+      "df2_long": 322.17,
+      "plain_m1_code": 175.86,
+      "prefill_23_5k_med": 12996.7,
+      "sha256_exact_vs_stock": true,
+      "dmesg_faults": 0
+    },
+    "330w_uv80_m1340": {
+      "df2_code": 507.46,
+      "df2_edit": 770.39,
+      "df2_chat": 257.1,
+      "df2_long": 326.5,
+      "plain_m1_code": 176.59,
+      "prefill_23_5k_med": 13411.9,
+      "sha256_exact_vs_stock": true,
+      "dmesg_faults": 0
+    }
+  }
+}
