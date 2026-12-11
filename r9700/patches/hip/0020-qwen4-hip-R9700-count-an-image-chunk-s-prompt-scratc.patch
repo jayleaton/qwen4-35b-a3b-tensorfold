@@ -1,0 +1,84 @@
+From be38d09777e9f7bf6881230c7f346f5786a769a1 Mon Sep 17 00:00:00 2001
+From: vethoi <41470038+vethoi@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:40:04 +0700
+Subject: [PATCH] qwen4 hip: R9700 count an image chunk's prompt scratch under
+ --vision
+
+The arena was sized by a dry run of a text chunk, which takes the fused QSA
+attention. A chunk carrying an image (M-RoPE) is kept off that path and takes
+the unfused attention's fp32 q/index/att rows for the whole chunk, which the
+dry run never saw: every image prompt past one 8192-row chunk failed with
+"scratch arena of 1114841344 bytes cannot take 134217728 more".
+
+With a vision tower open, scratchAt runs the dry run again with an image view
+(no image behind it: the counting stream launches nothing) and the arena
+takes the larger peak.
+---
+ zig/src/families/flashnext/hip/engine.zig | 50 +++++++++++++++--------
+ 1 file changed, 33 insertions(+), 17 deletions(-)
+
+diff --git a/zig/src/families/flashnext/hip/engine.zig b/zig/src/families/flashnext/hip/engine.zig
+index fc1428f26..c75d20034 100644
+--- a/zig/src/families/flashnext/hip/engine.zig
++++ b/zig/src/families/flashnext/hip/engine.zig
+@@ -372,24 +372,40 @@ pub const Engine = struct {
+         const tokens = try e.gpa.alloc(u32, rows);
+         defer e.gpa.free(tokens);
+         @memset(tokens, 0);
+-        const before = e.host.used;
+-        defer e.host.used = before;
+-        const out = out: {
+-            // freed before the head's caches, so the dry run never holds both on the device
+-            var c = try e.caches(@max(e.o.capacity, rows) + cache.max_window);
+-            defer c.deinit(e.gpa);
+-            const segs = [_]forward.Seg{.{ .c = &c, .tokens = tokens, .pos = pos }};
+-            break :out try forward.run(o, &e.weights.model, &e.host, &segs, false, try forward.stage(&e.weights.model, &e.host, &segs, false));
+-        };
+-        if (e.weights.model.mtp) |*h| {
+-            var hc = try head_mod.cachesPolicy(e.gpa, &e.driver, h, @max(e.o.capacity, rows) + cache.max_window, e.act, e.eos, e.o.policy);
+-            defer hc.deinit(e.gpa);
+-            var ones = try hip.DeviceBuffer.alloc(&e.driver, rows * e.cfg.hc_count * e.act.size());
+-            defer ones.free();
+-            try head_mod.runPrompt(o, &e.weights.model, &e.host, &hc, tokens, pos, null, out, 0, ones);
++        // an image's chunk takes the unfused M-RoPE attention (fp32 rows): under --vision it is counted too
++        const image: ?vision.MediaView = if (e.vision) |v| .{
++            // the counting stream launches nothing: the view needs no image behind it
++            .features = counting.base,
++            .src = counting.base,
++            .rope = counting.base,
++            .n = rows,
++            .delta = 0,
++            .width = e.cfg.hidden,
++            .splice_fn = v.tower.ops.splice_fn,
++        } else null;
++        const passes = [_]?vision.MediaView{ null, image };
++        const n_passes: usize = if (image == null) 1 else 2;
++        for (passes[0..n_passes]) |media| {
++            counting.reset();
++            const before = e.host.used;
++            defer e.host.used = before;
++            const out = out: {
++                // freed before the head's caches, so the dry run never holds both on the device
++                var c = try e.caches(@max(e.o.capacity, rows) + cache.max_window);
++                defer c.deinit(e.gpa);
++                const segs = [_]forward.Seg{.{ .c = &c, .tokens = tokens, .pos = pos, .media = media }};
++                break :out try forward.run(o, &e.weights.model, &e.host, &segs, false, try forward.stage(&e.weights.model, &e.host, &segs, false));
++            };
++            if (e.weights.model.mtp) |*h| {
++                var hc = try head_mod.cachesPolicy(e.gpa, &e.driver, h, @max(e.o.capacity, rows) + cache.max_window, e.act, e.eos, e.o.policy);
++                defer hc.deinit(e.gpa);
++                var ones = try hip.DeviceBuffer.alloc(&e.driver, rows * e.cfg.hc_count * e.act.size());
++                defer ones.free();
++                try head_mod.runPrompt(o, &e.weights.model, &e.host, &hc, tokens, pos, media, out, 0, ones);
++            }
++            _ = try e.logits(o, out.mixed, verify_rows);
+         }
+-        _ = try e.logits(o, out.mixed, verify_rows);
+-        // the peak, not what is left at the end: each layer hands its scratch back when it is done
++        // the peak over the passes, not what is left at the end: each layer hands its scratch back when it is done
+         return counting.peak + (16 << 20);
+     }
+ 
+-- 
+2.53.0
+

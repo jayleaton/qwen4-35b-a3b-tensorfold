@@ -285,8 +285,8 @@ The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v
 
 ## The patch series
 
-Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at tree `3e915a0a09b2`, which
-`setup.sh` checks. Each patch is squashed from the R9700 integration history and lists its commits.
+Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at tree `c791ab2bf476`, which
+`setup.sh` checks (0001-0019, the rc3o tree measured above, end at `3e915a0a09b2`). Each patch is squashed from the R9700 integration history and lists its commits.
 
 | Patch | What |
 | --- | --- |
@@ -309,6 +309,7 @@ Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at 
 | 0017 | rc3l-T: int32 MoE atomics with an exact overflow replay, and a faster exact head screen |
 | 0018 | rc3m: wide W4A8 dense prefill GEMMs, an exact FP16 GEMM for the QSA input projection, prefill hyper-connections planar end to end, and Q norm + RoPE fused into sparse attention |
 | 0019 | rc3o: unified decode/prefill, VMM paged KV (`kv_pages`), gfx12 WMMA DFlash2 drafter + fused HC, `EXL3-INT8` (`mul24`) `i8a8` WMMA grouped decode / fused GDN+gnorm / mixed-K MoE / HC prefill, WMMA 4-bit head screen, and device-side `json-schema` argmax |
+| 0020 | An image chunk's prompt scratch counted under `--vision`: image prompts past one 8192-row chunk no longer fail with `OutOfDeviceMemory` (#18) |
 
 ## Credits
 
