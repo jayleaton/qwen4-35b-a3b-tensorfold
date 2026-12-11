@@ -4,7 +4,7 @@ TensorFold serving [jayleaton/Qwen4-35B-A3B-EXL3](https://huggingface.co/jayleat
 4.08 bits per weight) on one Apple Silicon Mac through Metal: auto speculative decoding by default (the DFlash2 drafter
 and the checkpoint's own MTP head, a per-round choice between them), vision, the prompt cache with an optional NVMe
 tier, a 400K-token profile, and presence and frequency penalties. The engine is public upstream TensorFold at a pinned
-commit plus the twenty-three patches in `patches/metal`. Its OpenAI-compatible server runs standalone; it is also how the
+commit plus the twenty-nine patches in `patches/metal`. Its OpenAI-compatible server runs standalone; it is also how the
 model is served inside [LocalRouter](https://github.com/jayleaton/localrouter).
 
 This is the Mac folder of the Qwen4-35B-A3B TensorFold recipes (one folder per hardware).
@@ -16,19 +16,20 @@ an agent to follow without the scripts.
 | | |
 | --- | --- |
 | Model | Qwen4-35B-A3B, EXL3 4.08 bpw, `jayleaton/Qwen4-35B-A3B-EXL3` @ `b1234ee8328f` (Apache-2.0) |
-| Engine | [TensorFold](https://github.com/ashhart/TensorFold) `df7412d482` (upstream main, 2026-12-04) + `patches/metal` 0001-0023 (RC6) |
-| Default serve | auto: `--drafter DFLASH2_DIR --mtp-drafts 4` (32K profile below) |
+| Engine | [TensorFold](https://github.com/ashhart/TensorFold) `df7412d482` (upstream main, 2026-12-04) + `patches/metal` 0001-0029 (RC9) |
+| Default serve | auto: `--drafter DFLASH2_DIR --mtp-drafts 4` (32K profile below); `--drafter DFLASH2_DIR --drafter-bits 8` for peak x1 DFlash2 Q8 |
 | Drafter | `RadixArk/Qwen4-35B-A3B-Dflash2` @ `cb9d9b218715`, used by the default serve. **Unlicensed: its repository declares no licence** ([Licences](#licences)) |
 | Without the drafter | `--mtp-drafts 3` alone: the checkpoint's own MTP head (Apache-2.0, no extra download) |
-| Profiles | **32K** (`--context 32768`), 31.00 GiB booked; **400K** (`--context 409600` with the NVMe tier), 54.25 GiB booked, **experimental** (bookings measured on RC4) |
-| Measured on | Apple M5 Ultra, 96 GiB unified memory |
-| Gates | KL against HF BF16 0.02435 / 95.57% top-1 (internal set); correctness (drafted == plain, images, cancel, cache reuse) PASS; 128K and 400K needles PASS |
+| Profiles | **32K** (`--context 32768`), 31.00 GiB booked (RC4; C=32 footprint 55–60 GB on RC9); **400K** (`--context 409600` with the NVMe tier), 54.25 GiB booked, **experimental** (bookings measured on RC4) |
+| Measured on | Apple M5 Ultra (64-core GPU), 96 GiB unified memory |
+| Gates | KL against HF BF16 0.02355 / 95.54% top-1 (internal set); `dfgate` 18/18 (all 6 modes including Q8 drafter); 21/21 SHA-256 exact vs RC8; 564/564 contract + Metal tests; images, cancel, penalties, cache reuse, 128K/400K needles, NVMe round trip PASS (unified RC8+NAX gate) |
 | Soak | OpenCode soak: post-release (RC4: 66.6 minutes on the 32K profile, 705/705 requests answered, 0 restarts) |
 
-Every RC6 number below, except the 8/16-stream rows (see ¹), comes from the engine at exactly this patched tree
-(`982d0ba1d964`), gated with patches 0001-0021; 0022 adds licence notices and 0023 adds source comments, so the gated code is unchanged.
-Numbers are gated by the release run and measured on the server directly; decode rows are multi-prompt medians.
-RC5 was an internal candidate that did not ship; its numbers and RC4's are kept for comparison.
+Every RC9 number below, except the rows marked ¹ (which come from the unified RC8+NAX gate at patches 0001-0028, whose
+prefill, KV, vision, cancel, and MTP-only paths patch 0029 inherits unchanged), comes from the engine at exactly this
+patched tree (`5eafd0d1240c`, patches 0001-0029). Numbers are measured directly against the server; `splashx1` rows are
+4-run medians over a 640-token greedy code prompt, and 4-prompt rows are medians across 4 distinct code / 4 distinct
+chat prompts (512 tokens, greedy, thinking off). RC6 and RC4 are kept for comparison.
 
 ### Engine bench
 
@@ -37,28 +38,37 @@ Decode-only tokens a second, one stream unless noted. The oMLX column is libre-s
 checkpoint. oQ4e keeps attention, linear-attention and residual-mixing weights at 8 bits; its MTP code numbers by draft
 depth were 240 / 289 / 274 / 221 (depth 1 / 2 / 3 / 4).
 
-| Cell | RC6 | RC5 | RC4 | oMLX 0.8.5, reported by libre-software.net (not measured by us; different quant) |
+| Cell | RC9 | RC6 | RC4 | oMLX 0.8.5, reported by libre-software.net (not measured by us; different quant) |
 | --- | ---: | ---: | ---: | ---: |
-| Prefill 8K / 32K, tok/s | **10,833 / 10,750** | 8,620 / 8,300 | 4,518 / 4,327 | 7.6-11.3K |
-| First token, fresh 128K / 400K prompt (400K profile experimental) | 13.3 / 42.25 s | 16.5 / 53.5 s | 34.3 / 139.3 s | |
-| Plain decode, code / chat | 127.7 / 127.4 | 127.8 / 128.4 | 119.5 / – | 193 (oQ4e, MTP off) / 219 (plain 4-bit), code |
-| MTP (`--mtp-drafts 3`), code / chat | 214.4 / 175.1 | 212.2 / 174.8 | 216.4 / – | 289 (oQ4e-mtp, code, depth 2, its best) |
-| **Auto (default)**, code / chat | **277.5 / 176.4** | 287.4 / 169.5 | 304.5 / 173.8 | |
-| Total decode, 8 / 16 streams, plain, code / chat¹ | 540.3 / 779.8, 516.2 / 771.8 | 539.1 / 768.7 | | |
-| Total decode, 8 / 16 streams, auto, code / chat¹ | 532.8 / 760.6, 444.8 / 674.5 | | | |
-| KL / top-1 vs HF BF16 (internal set) | 0.02435 / 95.57% | 0.02406 / 95.72% | 0.02275 / 95.68% | |
+| Cold prefill 8K / 16K / 32K, tok/s (33 GB RAM) | **13,541 / 13,388 / 13,365** | 10,833 / – / 10,750 | 4,518 / – / 4,327 | 7.6-11.3K |
+| First token, fresh 128K / 400K needle prompt (400K experimental)¹ | **10.43 / 32.76 s** | 13.3 / 42.25 s | 34.3 / 139.3 s | |
+| One stream, `splashx1` code (640 tok): DFlash2 Q8 / Q4 / auto | **364.8** (peak **365.8**) / **362.2** / **348.4** | – | – | |
+| Plain decode (4-prompt median), code / chat | **143.0 / 142.5** | 127.7 / 127.4 | 119.5 / – | 193 (oQ4e, MTP off) / 219 (plain 4-bit), code |
+| MTP (`--mtp-drafts 3`), code / chat¹ | **234.6 / 187.1** | 214.4 / 175.1 | 216.4 / – | 289 (oQ4e-mtp, code, depth 2, its best) |
+| DFlash2 Q4 (4-prompt median), code / chat | **343.2 / 202.5** | – | – | |
+| **Auto (default)** (4-prompt median), code / chat | **333.0 / 195.7** | 277.5 / 176.4 | 304.5 / 173.8 | |
+| Total decode, 8 streams, plain / DFlash2 Q4 / auto, code | **621.4 / 704.9 / 788.3** (peak **803.0**) | 540.3 / – / 532.8² | – | |
+| Total decode, 8 streams, plain / DFlash2 Q4 / auto, chat | **564.9 / 578.8 / 627.9** | 516.2 / – / 444.8² | – | |
+| Total decode, 32 streams, plain / DFlash2 Q4 / auto, code (55–60 GB) | **1,291.8 / 1,267.2 / 1,232.4** | – | – | |
+| Total decode, 32 streams, plain / DFlash2 Q4 / auto, chat (55–60 GB) | **1,201.1 / 1,184.6 / 1,157.4** | – | – | |
+| KL / top-1 vs HF BF16 (internal 8×2048 set) | **0.02355 / 95.54%** | 0.02435 / 95.57% | 0.02275 / 95.68% | |
 
-Decode is tokens a second, one stream unless noted; the 8- and 16-stream rows are the total over that many distinct
-prompts at once on the 32K profile (RC5: code prompts).
+Decode is tokens a second, one stream unless noted; the 8- and 32-stream rows are total decode throughput over distinct
+prompts at once on the 32K context (`--context 32768 --prompt-cache-gib 0`, 512 tokens, greedy). On 32 concurrent
+streams, `phys_footprint` is 55 GB (plain), 57 GB (DFlash2 Q4), and 60 GB (auto); 32-agent wall-clock (`splashc`, 16,384
+total completion tokens) is 963.7 plain / 948.3 DFlash2 Q4 / 936.4 auto tok/s.
 
-¹ Measured on RC6 `737dfdfbe9` (patches 0001-0020, load 1.7); auto A/B-checked as neutral at C=8/16; plain is unaffected by patch 0021.
+¹ Measured on the unified RC8+NAX prefill gate (`patches/metal` 0001-0028); RC9 (`0029`) inherits the same prefill, KV,
+vision, cancel, and MTP-only paths unchanged and re-gated KL, `dfgate` 18/18 (all 6 modes including Q8 drafter), cold
+8K/16K/32K prefill, and 21/21 SHA-256 exact parity vs RC8.
+² RC6 concurrency was measured on `patches/metal` 0001-0020 (load 1.7); auto was A/B-checked neutral at C=8/16.
 
 ### Profiles
 
 | Profile | Serve flags | Booked memory | Status |
 | --- | --- | --- | --- |
 | 32K | `--context 32768 --parallel 1 --prompt-cache-gib 4 --vision` | 31.00 GiB (RC4) | Ready; OpenCode soak post-release |
-| 400K | `--context 409600 --parallel 1 --vision --prompt-cache-disk SPILL_DIR --spill-gib 32` | 54.25 GiB (RC4) | **experimental**: 128K and 400K needles PASS on RC6; not soaked |
+| 400K | `--context 409600 --parallel 1 --vision --prompt-cache-disk SPILL_DIR --spill-gib 32` | 54.25 GiB (RC4) | **experimental**: 128K and 400K needles PASS on unified RC8+NAX gate; not soaked |
 
 Both take the same drafting flags (`--drafter DFLASH2_DIR --mtp-drafts 4`, or `--mtp-drafts 3` alone). Bookings are
 the measured peak plus 1.5 GiB, rounded up to 0.25 GiB.
@@ -76,7 +86,7 @@ the engine bench):
   `--spill-gib 32` holds about three, and the store evicts the oldest past the cap. Writes happen after the reply
   (12.9 s for 400K); reads take 2.4-2.6 s.
 - `--checkpoint-slots` is not needed at 400K: one state is 9.3 GB, so the byte budget already spills it to disk.
-- A fresh 400K prompt takes about 42 s to first token on RC6 (2.3 min on RC4). A returning 400K conversation comes back from NVMe in
+- A fresh 400K prompt takes **32.76 s** to first token on the unified RC8+NAX prefill engine (42.25 s on RC6; 2.3 min on RC4). A returning 400K conversation comes back from NVMe in
   seconds; an identical resend resumes from RAM (408,986 of 408,991 tokens cached, 0.6 s).
 - Image states stay in RAM only: an image conversation evicted from RAM prefills again.
 - Re-checked on RC4 with exactly the flags above: a 400K conversation restored from disk gave its first token in
@@ -85,17 +95,20 @@ the engine bench):
 ### Gates
 
 - **KL against HF BF16**, teacher-forced over 8 windows of 2,048 tokens against transformers' BF16 top-128
-  log-probabilities: KL 0.02435, top-1 95.57% on the internal set (chat-formatted math-reasoning prompts with
-  their replies; not reproducible publicly). The public wikitext-2 reference was not re-measured on RC6 (RC3: KL 0.05332, top-1 90.55%) (`tools/kl.py --make-ref`, [KL gate](#kl-gate)).
-  RC6's prompt passes run on the tensor units in a new summation order (patches 0019-0020); RC4 scored 0.02275 / 95.68% on the internal set. For context, exllamav3's own EXL3 build of this
-  checkpoint scored 0.02195 (top-1 95.85%) on the same set.
-- **Correctness** (PASS): drafted replies equal plain ones token for token for `--mtp-drafts 3` and auto,
-  alone and four at once; images (small-text label images read correctly); cancelled streams free their
-  slots and the next requests equal the reference; a multi-turn chat with the prompt cache equals the same chat with
-  the cache off.
-- **Long context** (PASS): a number needle at 50% depth is answered at 128K and at 400K.
-- **NVMe round trip** (PASS on RC6 at 16K; the timings below are RC4's): a conversation evicted to `--prompt-cache-disk` and read back resumes with replies equal
-  to the uncached run: first token 0.23 s at 16K (3.53 s with no cache), 4.84 s at 400K with the 400K profile's flags.
+  log-probabilities: **KL 0.02355, top-1 95.54%** on the internal set (chat-formatted math-reasoning prompts with
+  their replies; not reproducible publicly), tighter than RC6 (0.02435 / 95.57%). The public wikitext-2 reference was
+  not re-measured on RC9 (RC3: KL 0.05332, top-1 90.55%) (`tools/kl.py --make-ref`, [KL gate](#kl-gate)).
+  For context, exllamav3's own EXL3 build of this checkpoint scored 0.02195 (top-1 95.85%) on the same set.
+- **Correctness & parity** (PASS): `dfgate` 18/18 across all six modes (`plain0`, `plain`, `mtp`, `dflash2`, `dflash2-q8`,
+  and `auto`, including `x4 == alone`, multi-turn prompt cache reuse, and image turn-2 cache reuse); 21/21 SHA-256 exact
+  parity vs RC8 across `x1`, `C=8`, and `C=32`; 564/564 host + kernel-contract + Qwen4 Metal tests passing with 0 new
+  `lean_check.py` warnings. Images (`LP-4521`, `ALPHA10;BETA42`), `cancel-mtp`/`cancel-auto`/mid-prefill 32K cancel,
+  cached == uncached, and penalties (`pentest_pp c4/c0`) all PASS on the unified RC8+NAX gate (`patches/metal` 0001-0028).
+- **Long context** (PASS, unified RC8+NAX gate): a number needle at 50% depth is answered at 128K (`10.43 s` TTFT) and
+  400K (`32.76 s` TTFT); identical 32K (`0.4 s`) and 400K (`0.6 s`) resends resume from RAM.
+- **NVMe round trip** (PASS on unified RC8+NAX gate at 16K): a conversation evicted to `--prompt-cache-disk` and read
+  back resumes with replies equal to the uncached run: first token `0.16 s` at 16K (`1.16 s` with no cache, `0.05 s`
+  from RAM); `4.84 s` at 400K on RC4 with the 400K profile's flags.
 - **Smoke:** `tools/smoke.py` sends a text, a PNG and a JPEG request through `/v1/chat/completions`.
 - **Penalties:** presence and frequency penalties match an unpenalized forward minus the penalty, drafts on and off.
 
@@ -103,8 +116,10 @@ the engine bench):
 
 - Vision (`--vision`): images through the checkpoint's tower with interleaved M-RoPE positions. Video parts are refused.
 - Speculative decoding: MTP drafts (`--mtp-drafts N`) from the checkpoint's own head, with confidence-gated depth and
-  draft trees, plus prompt copies of up to 15 tokens; DFlash2 drafts (`--drafter DIR`) with best-first trees; with
-  both (auto, the default), each round picks the source with the most expected tokens.
+  draft trees, plus prompt copies of up to 15 tokens; DFlash2 drafts (`--drafter DIR`, `--drafter-bits {0,4,8}`) with
+  best-first trees at `C=1`, linear chains at `C>1`, and an optional Q8 drafter path (`--drafter-bits 8`) for peak
+  single-stream code decode; with both (auto, the default), whole-cohort `BatchPolicy` and `DraftDepthController` choose
+  the fastest source and drop to plain rounds past wide concurrency (`TF_QWEN4_PLAIN_ROUNDS`).
 - Prompt cache (`--prompt-cache-gib N`): later turns resume past their images and earlier turns. With
   `--prompt-cache-disk DIR --spill-gib N`, evicted states are kept on disk and read back for a returning conversation.
 - `presence_penalty` and `frequency_penalty`, greedy or sampled, drafted or not.
@@ -112,9 +127,11 @@ the engine bench):
 ### Known limits
 
 - **400K is experimental:** it has not been soaked under OpenCode.
-- **Prompt kernels on the tensor units (Metal 4, M5):** RC6's prompt passes use them by default; on a chip without them
+- **Prompt kernels on the tensor units (Metal 4, M5):** RC9's prompt passes use them by default; on a chip without them
   the engine keeps the earlier kernels. Only the M5 Ultra has been measured. `TF_QWEN4_DENSE_F16`, `_INT8_DENSE`,
-  `_INT8_MOE`, `_F16_NAX`, `_HC_NAX`, `_ATTN_TILE` and `_GDN_SCAN` set to 0 turn each one off.
+  `_INT8_MOE`, `_F16_NAX`, `_HC_NAX`, `_ATTN_TILE`, `_GDN_SCAN`, and `_HEAD_SCREEN` set to 0 turn each one off;
+  `TF_QWEN4_PLAIN_ROUNDS` sets the concurrency threshold where drafted rounds switch to plain (default 8 for DFlash2,
+  24 for auto; 0 disables).
 - **Flags `serve --help` does not list:** `--mtp-drafts` (a count from 0 to 64, 0 is plain decode) and `--spill-gib`
   are flags of the native server. The binary has no MTP default, so pass `--mtp-drafts` explicitly.
 - **The prompt cache keeps the prompt, not the reply:** states are kept where the prompt pass stands, so a follow-up
@@ -159,9 +176,11 @@ Serve, 400K profile (experimental; book 54.25 GiB):
   --drafter ~/models/Qwen4-35B-A3B-Dflash2 --mtp-drafts 4 --no-update-check
 ```
 
-Without the drafter, replace `--drafter ~/models/Qwen4-35B-A3B-Dflash2 --mtp-drafts 4` with `--mtp-drafts 3` in either
-command (214.4 tok/s on code instead of 277.5). Drafted replies equal plain ones token for token; drop the drafting
-flags (or pass `--mtp-drafts 0`) for plain decode.
+For peak single-stream DFlash2 code decode (`364.8 tok/s` median, `365.8` peak on `splashx1`), pass
+`--drafter ~/models/Qwen4-35B-A3B-Dflash2 --drafter-bits 8` without `--mtp-drafts`. Without the drafter, replace
+`--drafter ~/models/Qwen4-35B-A3B-Dflash2 --mtp-drafts 4` with `--mtp-drafts 3` in either command (`234.6 tok/s` on
+4-prompt code instead of `333.0` auto). Drafted replies equal plain ones token for token; drop the drafting flags (or
+pass `--mtp-drafts 0`) for plain decode.
 
 The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`). Check a running server
 with `python3 -I tools/smoke.py http://127.0.0.1:8080 qwen4-35b-a3b` (a text, a PNG and a JPEG request).
@@ -215,7 +234,8 @@ python3 -I tools/kl.py http://127.0.0.1:8899 qwen4-35b-a3b ~/kl/ref-8x2048.safet
 
 | Reference | Build | KL | top-1 |
 | --- | --- | ---: | ---: |
-| internal: 8 x 2048 chat-formatted math reasoning (not reproducible publicly) | RC6 | **0.02435** | **95.57%** |
+| internal: 8 x 2048 chat-formatted math reasoning (not reproducible publicly) | RC9 | **0.02355** | **95.54%** |
+| internal, same set | RC6 | 0.02435 | 95.57% |
 | internal, same set | RC5 (internal candidate, not shipped) | 0.02406 | 95.72% |
 | internal, same set | RC4 | 0.02275 | 95.68% |
 | internal, same set | RC3 | 0.02130 | 95.78% |
@@ -241,8 +261,8 @@ same text. The `--make-ref` side needs the Python packages above, while scoring 
 
 ## The patch series
 
-Each patch applies with `git am` in order. 0001-0010 are RC3's series, 0011-0017 take it to RC4, and 0018-0021 take
-it to RC6; 0022-0023 add the RC6 kernels' third-party notices and source headers (no code change).
+Each patch applies with `git am` in order. 0001-0010 are RC3's series, 0011-0017 take it to RC4, 0018-0023 take it to
+RC6 (0022-0023 add notices and headers), and 0024-0029 take it to RC9.
 
 | Patch | What |
 | --- | --- |
@@ -269,6 +289,12 @@ it to RC6; 0022-0023 add the RC6 kernels' third-party notices and source headers
 | 0021 | Auto drafting: DFlash2 calibrates only on rounds it drafted (MTP rounds no longer skew its tree feedback) |
 | 0022 | Third-party notices for the RC6 kernels: `THIRD_PARTY_NOTICES.md` entries for mote and oMLX, and `LICENSES/mote-MIT.txt` (docs only; no code change) |
 | 0023 | oMLX Apache-2.0 attribution headers on `int8_moe_glue.metal` and `exl3_units_fused.metal` (comments only) |
+| 0024 | Prefill scaling: 4096/8192-row prompt chunks, device-tensor NAX indexer scores and 128-bit select, concurrent int8 dense/MoE encoders, bucketed LPT, SLC-resident W8 heavy experts, V0 prefetch in `attn_tile`, and pre-scaled HC32 weights |
+| 0025 | Decode kernels (bit-exact): B=1 Block-K EXL3 for dense and MoE `gate_up`, 4/6-bit specialized multi-row MoE, register sorting network in `route_group`, 6-bit `o_proj` occupancy, fused B=1 HC32 activation + barrier-free 128-thread mix, B=1 s8 router/combine, and split-2 64×512 GDN (`qwen4_gdn_b1_s2`) |
+| 0026 | Multi-stream drafting policy: ported oMLX PR #6059 `BatchPolicy`, `ParkMemory`, and `DraftDepthController` (with `THIRD_PARTY_NOTICES.md` entry), batched 1-CB MTP, linear chains for shared DFlash2, plain rounds past wide concurrency (`TF_QWEN4_PLAIN_ROUNDS`), batched GDN for single-row shared rounds, and opt-in bf16 MTP overlay |
+| 0027 | RC8 unified decode & memory: certified lossless 4-bit Metal 4 LM-head screen (`TF_QWEN4_HEAD_SCREEN`), EXL3 LUT resolution once, frame trade on single-row keeps, lossless verify/C=32/blit batching wins, overlapped cache-bypass and async PLE I/O, 8-row windows at `C>=16`, and `C>=16` wired memory cap (−11.6 GiB) |
+| 0028 | Unified Metal 4 NAX int8 prefill overhaul (`hc32_nax_i8`, `int8_moe`, `int8_dense`, `f16_nax`, `gdn_scan`) integrated with the `C>=16` wired memory cap |
+| 0029 | RC9 M5 DFlash2 drafter & C=32 decode: `glm_dflash_attend_x1` (8-way intra-TG key split, 2-head GQA sharing), `glm_dflash_attend_addr`, stacked `kv_all` + `glm_dflash_kv_append_all`, `--drafter-bits 8` Q8 drafter option, single-read `q4v_hnorm`, fused `q4v_hdown4_act`, 2D `q4v_hmix_1x`, 4-SG `q4u_rot_in`, unrolled `q4m_route_rows<4>`, and `fuse_multi` to 128 rows |
 
 ## Credits
 
@@ -294,9 +320,10 @@ it to RC6; 0022-0023 add the RC6 kernels' third-party notices and source headers
   (`omlx/custom_kernels/quant_matmul/csrc/oq_a8{,_nax}.metal`) and the M5 gathered int8 MoE products
   (`omlx/patches/m5_gather_qmm_a8.py`, `m5_gather_qmm_nax.py`), ported in patches 0019-0020 with notices kept; the
   routed-decode router with its top-k fused into gate+up (`omlx/patches/qwen35_moe_routed_decode.py`, patch 0018,
-  reimplemented); `qsa_nax.py` for the QSA attention tile. Prior art for the one-launch prompt GDN recurrence
-  (`gated_delta_pipelined`, patch 0012). oMLX PR #6059 (batch policy and DFlash depth control) was studied; its ports
-  are not in this engine.
+  reimplemented); `qsa_nax.py` for the QSA attention tile; `omlx/patches/mlx_lm_mtp/batch_policy.py` and
+  `omlx/speculative/dflash/depth.py` (PR #6059) ported in patch 0026 (`batch_policy.zig`, `dflash_depth.zig`) with
+  notices in `THIRD_PARTY_NOTICES.md`. Prior art for the one-launch prompt GDN recurrence (`gated_delta_pipelined`,
+  patch 0012).
 - [Apple MLX](https://github.com/ml-explore/mlx) and mlx-lm (MIT, Copyright (c) 2023 Apple Inc.): Metal kernels in
   TensorFold repeat their arithmetic (covered by upstream's notice); the new kernels compile with the same Metal
   options; `steel_attention_nax.h` was prior art for the tensor-unit prompt attention (idea only).
@@ -322,7 +349,8 @@ it to RC6; 0022-0023 add the RC6 kernels' third-party notices and source headers
   (MIT, Copyright (c) 2026 David Dalcu) and oMLX (Apache-2.0, the oMLX contributors); each ported kernel file keeps
   its copyright and licence notice in its header. Patch 0023 adds the oMLX header to the two adapted kernels that lacked one; patch 0022 lists them in
   `THIRD_PARTY_NOTICES.md` and adds
-  `LICENSES/mote-MIT.txt`; the Apache-2.0 text is upstream's `LICENSES/Apache-2.0.txt`.
+  `LICENSES/mote-MIT.txt`; patch 0026 adds the oMLX PR #6059 notice to `THIRD_PARTY_NOTICES.md` and headers on
+  `batch_policy.zig` and `dflash_depth.zig`; the Apache-2.0 text is upstream's `LICENSES/Apache-2.0.txt`.
 - **Checkpoint:** Apache-2.0, as stated by its repository (`LICENSE`, pinned in `pins.json`).
 - **Drafter:** `RadixArk/Qwen4-35B-A3B-Dflash2` is **unlicensed**: its repository declares no licence at the pinned
   revision. The default serve uses it; `fetch.sh` downloads it only with `--with-drafter`, and `--mtp-drafts 3` alone

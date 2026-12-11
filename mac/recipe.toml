@@ -39,8 +39,9 @@ serve_flag = "--drafter {drafter}"
 repo = "https://github.com/ashhart/TensorFold.git"
 base = "df7412d48269ce802e0e5a02d4b86c54d790d4c0"           # upstream main, 2026-12-04
 base_tree = "2de6040c3f44ee0bfbc51fc497ce539120f8bfb9"
-patched_tree = "982d0ba1d964c04536adf9a04f7196d469141cfc"   # git rev-parse HEAD^{tree} after the series (RC6)
-# 0022 adds licence notices and 0023 source comments: the code is the gated RC6 tree (0001-0021).
+patched_tree = "5eafd0d1240c729151ae349628960f60df29aadc"   # git rev-parse HEAD^{tree} after the series (RC9)
+# 0001-0023 are RC3-RC6; 0024-0029 add RC7-RC9 (NAX int8 prefill overhaul, Block-K decode, oMLX BatchPolicy +
+# DraftDepthController, lossless 4-bit LM-head screen, C>=16 memory cap, M5 DFlash2 drafter + --drafter-bits 8).
 patches = [
   "patches/metal/0001-qwen4-metal-serve-the-routed-qwen4_moe-EXL3-checkpoi.patch",
   "patches/metal/0002-qwen4-metal-images-vision-with-M-RoPE-positions.patch",
@@ -65,12 +66,18 @@ patches = [
   "patches/metal/0021-qwen4-attribute-DFlash2-feedback-only-to-its-own-dra.patch",
   "patches/metal/0022-docs-add-mote-and-oMLX-third-party-notices-for-Qwen4.patch",
   "patches/metal/0023-qwen4-metal-oMLX-attribution-headers-on-int8_moe_glu.patch",
+  "patches/metal/0024-qwen4-metal-4096-8192-row-prompt-chunks-SLC-W8-MoE-a.patch",
+  "patches/metal/0025-qwen4-metal-Block-K-B-1-EXL3-specialized-MoE-HC32-an.patch",
+  "patches/metal/0026-qwen4-oMLX-BatchPolicy-DraftDepthController-plain-ro.patch",
+  "patches/metal/0027-qwen4-metal-lossless-4-bit-LM-head-screen-async-PLE-.patch",
+  "patches/metal/0028-qwen4-metal-unify-Metal-4-NAX-int8-prefill-overhauls.patch",
+  "patches/metal/0029-qwen4-dflash2-faster-M5-drafter-passes-Q8-drafter-op.patch",
 ]
 steps = [
   "git clone --filter=blob:none --no-checkout https://github.com/ashhart/TensorFold.git ENGINE_DIR",
   "git -C ENGINE_DIR checkout --detach df7412d48269ce802e0e5a02d4b86c54d790d4c0",
   "git -C ENGINE_DIR am --committer-date-is-author-date patches/metal/*.patch",
-  "test \"$(git -C ENGINE_DIR rev-parse 'HEAD^{tree}')\" = 982d0ba1d964c04536adf9a04f7196d469141cfc",
+  "test \"$(git -C ENGINE_DIR rev-parse 'HEAD^{tree}')\" = 5eafd0d1240c729151ae349628960f60df29aadc",
 ]
 setup = "./setup.sh ENGINE_DIR"   # all of [engine] and [build]
 
@@ -100,6 +107,7 @@ jpeg = [
 # list; --mtp-drafts takes a count from 0 to 64, 0 = plain decode.
 command = """{binary} serve {model} --name qwen4-35b-a3b --host 127.0.0.1 --port 8080 \
 --context 32768 --parallel 1 --prompt-cache-gib 4 --vision --drafter {drafter} --mtp-drafts 4 --no-update-check"""
+dflash2_q8 = "pass --drafter {drafter} --drafter-bits 8 (without --mtp-drafts) for peak single-stream DFlash2 Q8 code decode (364.8 tok/s median, 365.8 peak)"
 without_drafter = "replace --drafter {drafter} --mtp-drafts 4 with --mtp-drafts 3 (the checkpoint's own MTP head, Apache-2.0)"
 plain = "drop the drafting flags (or pass --mtp-drafts 0)"
 
@@ -116,28 +124,29 @@ memory_peak_gib = 52.66         # 400K conversation restored from disk, default 
 memory_booked_gib = 54.25       # (RC4)
 memory_booked_gib_no_ram_cache = 37.25   # --prompt-cache-gib 0 and no disk tier (2560x1440 image + 406,193 tokens; pre-RC4 build, peak 35.58)
 spill_gb = 32
-first_token_400k_s = 42.25  # fresh 400K needle prompt (RC5: 53.5, RC4: 139.3)
+first_token_400k_s = 32.76  # fresh 400K needle prompt, unified RC8+NAX gate (RC6: 42.25, RC5: 53.5, RC4: 139.3)
+first_token_128k_s = 10.43  # fresh 128K needle prompt, unified RC8+NAX gate (RC6: 13.3, RC5: 16.5, RC4: 34.3)
 
 [verify]
 kl_reference = "python3 -I tools/kl.py --make-ref HF_BF16_DIR REF.safetensors"   # Qwen/Qwen4-35B-A3B, see README
 kl_serve = "TF_QWEN4_LOGITS=/tmp/kl-dump.bin {binary} serve {model} --name qwen4-35b-a3b --port 8899 --context 16384 --parallel 4 --prompt-cache-gib 0 --no-update-check"
 kl_score = "python3 -I tools/kl.py http://127.0.0.1:8899 qwen4-35b-a3b REF.safetensors /tmp/kl-dump.bin"
-kl_expected = "0.02435 / 95.57% (internal 8 x 2048 chat/math reference, not reproducible publicly); RC5 0.02406 / 95.72%; RC4 0.02275 / 95.68%; exllamav3's own EXL3 build: 0.02195 / 95.85%"
-kl_public = "not re-measured on RC6; RC3: KL 0.05332, top-1 90.55% on the public wikitext-2 8 x 2048 reference that kl_reference builds"
-correctness = "PASS: drafted == plain for --mtp-drafts 3 and auto; images; cancel; cache reuse"
+kl_expected = "0.02355 / 95.54% (internal 8 x 2048 chat/math reference, not reproducible publicly); RC6 0.02435 / 95.57%; RC5 0.02406 / 95.72%; RC4 0.02275 / 95.68%; exllamav3's own EXL3 build: 0.02195 / 95.85%"
+kl_public = "not re-measured on RC9; RC3: KL 0.05332, top-1 90.55% on the public wikitext-2 8 x 2048 reference that kl_reference builds"
+correctness = "PASS: dfgate 18/18 (plain0/plain/mtp/dflash2/dflash2-q8/auto), 21/21 SHA-256 exact vs RC8 across x1/C=8/C=32, 564/564 host + contract + Metal tests; images, cancel, penalties, and cache reuse PASS on unified RC8+NAX gate"
 cached_equals_uncached = "a multi-turn chat with --prompt-cache-gib 4 equals the same chat with 0"
-long_context = "a number needle at 50% depth answered at 128K and 400K; identical 32K and 400K resends resume from the cache"
-disk_round_trip = "a conversation evicted to --prompt-cache-disk and read back resumes with replies == uncached (RC4 timings: 16K: first token 0.23 s, 3.53 s with no cache; 400K profile: 4.84 s)"
+long_context = "a number needle at 50% depth answered at 128K (10.43 s) and 400K (32.76 s); identical 32K (0.4 s) and 400K (0.6 s) resends resume from the cache (unified RC8+NAX gate)"
+disk_round_trip = "a conversation evicted to --prompt-cache-disk and read back resumes with replies == uncached (16K: 0.16 s disk vs 1.16 s uncached on unified RC8+NAX gate; 400K profile: 4.84 s on RC4)"
 smoke = "python3 -I tools/smoke.py http://127.0.0.1:8080 qwen4-35b-a3b: a text, a PNG and a JPEG request all pass"
 soak = "post-release (RC4: 66.6 min of OpenCode on the 32K profile with auto, 705/705 HTTP 200, 0 leaked tags, 0 restarts, peak 29.83 GiB)"
 
 [hardware]
 measured_on = "Apple M5 Ultra, 96 GiB unified memory"
-memory_peak_gib = 29.48         # 32K profile peak the booking is based on (RC4)
+memory_peak_gib = 29.48         # 32K profile peak the booking is based on (RC4); C=32 footprint is 55/57/60 GB (plain/DF2/auto) on RC9
 memory_peak_soak_max_gib = 29.83   # lifetime max over the RC4 OpenCode soak
 memory_booked_gib = 31.00       # memory_peak_gib + 1.5 GiB, rounded up to 0.25 GiB (RC4); 400K: [serve.long_context]
-prefill_tok_s = "10,833 / 10,750 at 8K / 32K (RC5: 8,620 / 8,300; RC4: 4,518 / 4,327)"
-decode_x1_tok_s = "code: 127.7 plain / 214.4 MTP-3 / 277.5 auto; chat: 127.4 / 175.1 / 176.4; multi-prompt medians (RC5 code: 127.8 / 212.2 / 287.4)"
-decode_c8_c16_tok_s = "code: plain 540.3 / 779.8, auto 532.8 / 760.6; chat: plain 516.2 / 771.8, auto 444.8 / 674.5; total over distinct prompts. Measured on RC6 737dfdfbe9 (patches 0001-0020, load 1.7); auto A/B-checked as neutral at C=8/16; plain is unaffected by patch 0021."
+prefill_tok_s = "13,541 / 13,388 / 13,365 at 8K / 16K / 32K cold (33 GB RAM; RC6: 10,833 / – / 10,750; RC4: 4,518 / – / 4,327)"
+decode_x1_tok_s = "splashx1 code (640 tok, 4-run median): 364.8 DFlash2 Q8 (peak 365.8) / 362.2 DFlash2 Q4 / 348.4 auto; 4-prompt median code: 143.0 plain / 343.2 DFlash2 Q4 / 333.0 auto (234.6 MTP-3 on unified RC8+NAX gate), chat: 142.5 plain / 202.5 DFlash2 Q4 / 195.7 auto (187.1 MTP-3 on unified RC8+NAX gate)"
+decode_c8_c32_tok_s = "C=8 code: 621.4 plain / 704.9 DFlash2 Q4 / 788.3 auto (peak 803.0), chat: 564.9 / 578.8 / 627.9; C=32 code (55-60 GB footprint): 1,291.8 plain / 1,267.2 DFlash2 Q4 / 1,232.4 auto, chat: 1,201.1 / 1,184.6 / 1,157.4; total over distinct prompts on 32K context"
 disk_gb = 64                      # checkpoint and drafter; the engine checkout and build need a few GB more; 400K adds spill_gb
 note = "only the M5 Ultra has been measured; numbers from one chip do not predict another or a smaller memory size"

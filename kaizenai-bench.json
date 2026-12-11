@@ -23,7 +23,7 @@
       "hardware": [
         "apple-m5-ultra-96gb"
       ],
-      "notes": "mac/: EXL3 4.08 bpw, RC6 engine; measured on an Apple M5 Ultra, 96 GiB"
+      "notes": "mac/: EXL3 4.08 bpw, RC9 engine (patches/metal 0001-0029); measured on an Apple M5 Ultra (64-core GPU, 96 GiB)"
     }
   ],
   "benchmarks": [
@@ -135,45 +135,88 @@
       "hardware": "apple-m5-ultra-96gb",
       "hardware_count": 1,
       "backend": "metal",
-      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0023 (RC6)",
+      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0029 (RC9)",
+      "quant": "EXL3 4.08 bpw",
       "drafting": "auto",
+      "acceptance_length": 4.81,
       "context_capacity": 32768,
       "slots": 1,
       "rate_scope": "per-stream",
       "decode": {
-        "1": 277.5
+        "1": 348.4
       },
       "prefill": {
-        "8k": 10833,
-        "32k": 10750
+        "8k": 13541,
+        "32k": 13365
       },
-      "notes": "mac/README.md Engine bench, default serve (auto: --drafter + --mtp-drafts 4), code prompt, multi-prompt median. Same table: auto chat 176.4, MTP-3 code 214.4, plain code 127.7."
+      "kl_divergence": 0.02355,
+      "notes": "mac/README.md Engine bench, RC9 (tree 5eafd0d1240c), default serve (auto: --drafter + --mtp-drafts 4): splashx1 640-token code median 348.4 tok/s (4 runs, 347.6-352.2, 4.81 tok/round); 4-prompt median code 333.0 / chat 195.7 tok/s (4.55 / 2.21 tok/round). Cold prefill (33 GB RAM): 13,541 @8K / 13,388 @16K / 13,365 @32K tok/s. 128K/400K needle TTFT 10.43 s / 32.76 s and MTP-3 code/chat 234.6 / 187.1 tok/s from unified RC8+NAX gate (patches 0001-0028). KL 0.02355 / top-1 95.54% vs HF BF16; dfgate 18/18, 21/21 SHA-256 exact vs RC8, 564/564 tests."
     },
     {
       "hardware": "apple-m5-ultra-96gb",
       "hardware_count": 1,
       "backend": "metal",
-      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0020 (RC6 737dfdfbe9)",
+      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0029 (RC9)",
+      "quant": "EXL3 4.08 bpw",
+      "drafting": "dflash2",
+      "acceptance_length": 5.16,
+      "context_capacity": 32768,
+      "slots": 1,
+      "rate_scope": "per-stream",
+      "decode": {
+        "1": 364.8
+      },
+      "prefill": {
+        "8k": 13541,
+        "32k": 13365
+      },
+      "kl_divergence": 0.02355,
+      "notes": "mac/README.md Engine bench, RC9 (tree 5eafd0d1240c), DFlash2 Q8 (--drafter --drafter-bits 8): splashx1 640-token code median 364.8 tok/s (peak 365.8, 4 runs 363.1-365.8, 5.16 tok/round). DFlash2 Q4 (--drafter-bits 4): splashx1 median 362.2 tok/s (5.04 tok/round); 4-prompt median code 343.2 / chat 202.5 tok/s."
+    },
+    {
+      "hardware": "apple-m5-ultra-96gb",
+      "hardware_count": 1,
+      "backend": "metal",
+      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0029 (RC9)",
+      "quant": "EXL3 4.08 bpw",
       "drafting": "auto",
       "rate_scope": "aggregate",
       "decode": {
-        "8": 532.8,
-        "16": 760.6
+        "1": 333.0,
+        "8": 788.3,
+        "32": 1232.4
       },
-      "notes": "mac/README.md Engine bench: total decode over 8 / 16 distinct prompts at once, 32K profile, auto, code prompts. Measured on RC6 737dfdfbe9 (patches 0001-0020); auto A/B-checked as neutral at C=8/16; plain is unaffected by patch 0021."
+      "notes": "mac/README.md Engine bench, RC9 (tree 5eafd0d1240c): total decode over 1 / 8 / 32 concurrent streams (4 distinct code prompts, 512 tokens, greedy, 32K context), auto (--drafter + --mtp-drafts 4): code 333.0 / 788.3 (peak 803.0) / 1,232.4 tok/s; chat 195.7 / 627.9 / 1,157.4 tok/s; C=32 32-agent wall-clock 936.4 tok/s (60 GB footprint)."
     },
     {
       "hardware": "apple-m5-ultra-96gb",
       "hardware_count": 1,
       "backend": "metal",
-      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0020 (RC6 737dfdfbe9)",
+      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0029 (RC9)",
+      "quant": "EXL3 4.08 bpw",
+      "drafting": "dflash2",
+      "rate_scope": "aggregate",
+      "decode": {
+        "1": 343.2,
+        "8": 704.9,
+        "32": 1267.2
+      },
+      "notes": "mac/README.md Engine bench, RC9 (tree 5eafd0d1240c): total decode over 1 / 8 / 32 concurrent streams (4 distinct code prompts, 512 tokens, greedy, 32K context), DFlash2 Q4 (--drafter --drafter-bits 4): code 343.2 / 704.9 / 1,267.2 tok/s; chat 202.5 / 578.8 / 1,184.6 tok/s; C=32 32-agent wall-clock 948.3 tok/s (57 GB footprint)."
+    },
+    {
+      "hardware": "apple-m5-ultra-96gb",
+      "hardware_count": 1,
+      "backend": "metal",
+      "engine_version": "TensorFold df7412d482 + mac/patches/metal 0001-0029 (RC9)",
+      "quant": "EXL3 4.08 bpw",
       "drafting": "none",
       "rate_scope": "aggregate",
       "decode": {
-        "8": 540.3,
-        "16": 779.8
+        "1": 143.0,
+        "8": 621.4,
+        "32": 1291.8
       },
-      "notes": "mac/README.md Engine bench: total decode over 8 / 16 distinct prompts at once, 32K profile, plain, code prompts. Measured on RC6 737dfdfbe9 (patches 0001-0020); auto A/B-checked as neutral at C=8/16; plain is unaffected by patch 0021."
+      "notes": "mac/README.md Engine bench, RC9 (tree 5eafd0d1240c): total decode over 1 / 8 / 32 concurrent streams (4 distinct code prompts, 512 tokens, greedy, 32K context), plain (--no-drafts): code 143.0 / 621.4 / 1,291.8 tok/s; chat 142.5 / 564.9 / 1,201.1 tok/s; C=32 32-agent wall-clock 963.7 tok/s (55 GB footprint)."
     }
   ],
   "repo": "jayleaton/qwen4-35b-a3b-tensorfold"
