@@ -5,7 +5,7 @@
   "rev": "df7412d48269ce802e0e5a02d4b86c54d790d4c0",
   "tree": "2de6040c3f44ee0bfbc51fc497ce539120f8bfb9",
   "series": "patches/metal",
-  "patched_tree": "982d0ba1d964c04536adf9a04f7196d469141cfc",
+  "patched_tree": "5eafd0d1240c729151ae349628960f60df29aadc",
   "zig": "0.17.0",
   "build": [
    "zig",
