@@ -1,0 +1,121 @@
+# Qwen4-35B-A3B (EXL3, 4.08 bpw v2) on one NVIDIA DGX Spark (GB10, sm_121a), served by a patched TensorFold CUDA build.
+#
+# This file is the whole recipe: a person or an agent can follow it top to bottom with no other file.
+# fetch.sh and setup.sh run the same steps, and pins.json repeats the pins with every file's size and sha256.
+# Paths (patches/, tools/, fetch.sh, setup.sh) are relative to this file's folder, spark/.
+#   [model]     the checkpoint to serve: Hugging Face repository and the exact revision.
+#   [drafter]   the speculative-decoding drafter Option B uses. Unlicensed; fetched only when asked.
+#   [engine]    where the engine source comes from: the upstream repository, the base commit and its tree, the patch
+#               series applied in order with `git am`, and the tree that must result (a check that nothing drifted).
+#   [build]     what to install, the command that builds the server, and where the binary lands.
+#   [serve]     the commands that serve the model (Option B default, MTP-only, plain, and 400K+ NVMe KV tier).
+#   [verify]    measured Wave 8 quality, parity, spill, and host test gates.
+#   [hardware]  what the numbers were measured on, raw silicon floor, and observed throughput.
+
+[recipe]
+name = "qwen4-35b-a3b-tensorfold-spark"
+licence = "MIT (this repository's scripts and docs); patches: Apache-2.0 (TensorFold's)"
+
+[model]
+repo = "jayleaton/Qwen4-35B-A3B-EXL3"
+revision = "e1bc8c635a792aeae346fdcf976dfaaa31cbab15"
+format = "exl3"
+bits_per_weight = 4.08
+download_gb = 62                  # of which ngram_embedding.safetensors (resident in unified memory) is 41
+licence = "Apache-2.0"
+fetch = "./fetch.sh MODELS_DIR"   # every file verified by size and sha256 (pins.json)
+
+[drafter]
+used_by_default_serve = true
+repo = "RadixArk/Qwen4-35B-A3B-Dflash2"
+revision = "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
+download_gb = 0.79
+licence = "NONE DECLARED: the repository states no licence, so there is no stated grant to use or redistribute it"
+fetch = "./fetch.sh MODELS_DIR --with-drafter"
+serve_flag = "--drafter {drafter} --drafter-bits 0"
+
+[engine]
+repo = "https://github.com/ashhart/TensorFold.git"
+base = "c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0"           # upstream main, 2026-12-04
+base_tree = "4ecc0da25c3154e837d17041ac33525302d44d9b"
+patched_tree = "442d1aec93e59151bba8e5d08a1e4486a5181a31"   # git rev-parse HEAD^{tree} after the series (Wave 8)
+# 0001: Flash Next CUDA A3B foundation, DFlash2 drafter, KV tier, PLE I/O, and prefill/concurrency stack;
+# 0002-0004: EXL3 CUDA support on GB10, union4 sparse attention, certified 4-bit EXL3 head screen, VL3 verify
+# predictor, and EXL3 decode/prefill MoE;
+# 0005-0012: GB10 EXL3 Waves 1-8 (SM121a MXFP8 prefill, 64-row EXL3 decode, persistent K=512 MoE down,
+# fused HC MXFP8 pre-quant, FP16 MMA GDN WY K2, L2::evict_first EXL3/HC, co-resident HC mix, and bit-exact
+# 2-warp HC down+act / 128-CTA HC up+mix / split-block router).
+patches = [
+  "patches/cuda/0001-flashnext-cuda-GB10-A3B-foundation-DFlash2-drafter-K.patch",
+  "patches/cuda/0002-flashnext-cuda-EXL3-CUDA-support-on-GB10-dense3-x3se.patch",
+  "patches/cuda/0003-flashnext-cuda-union4-sparse-prefill-attention-certi.patch",
+  "patches/cuda/0004-flashnext-cuda-EXL3-GB10-decode-and-prefill-MoE-fuse.patch",
+  "patches/cuda/0005-flashnext-cuda-GB10-EXL3-Wave-1-SM121a-MXFP8-prefill.patch",
+  "patches/cuda/0006-flashnext-cuda-GB10-EXL3-Wave-2-64-row-EXL3-decode-2.patch",
+  "patches/cuda/0007-flashnext-cuda-GB10-EXL3-Wave-3-prefill-and-concurre.patch",
+  "patches/cuda/0008-flashnext-cuda-GB10-EXL3-Wave-4-persistent-K-512-MXF.patch",
+  "patches/cuda/0009-flashnext-cuda-GB10-EXL3-Wave-5-fused-HC-MXFP8-pre-q.patch",
+  "patches/cuda/0010-flashnext-cuda-GB10-EXL3-Wave-6-FP16-MMA-GDN-WY-K2-a.patch",
+  "patches/cuda/0011-flashnext-cuda-GB10-EXL3-Wave-7-L2-evict_first-EXL3-.patch",
+  "patches/cuda/0012-flashnext-cuda-GB10-EXL3-Wave-8-bit-exact-2-warp-HC-.patch",
+]
+steps = [
+  "git clone --filter=blob:none --no-checkout https://github.com/ashhart/TensorFold.git ENGINE_DIR",
+  "git -C ENGINE_DIR checkout --detach c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0",
+  "git -C ENGINE_DIR am --committer-date-is-author-date patches/cuda/*.patch",
+  "test \"$(git -C ENGINE_DIR rev-parse 'HEAD^{tree}')\" = 442d1aec93e59151bba8e5d08a1e4486a5181a31",
+]
+setup = "./setup.sh ENGINE_DIR"   # all of [engine] and [build]
+
+[build]
+needs = ["Ubuntu 24.04 on Linux aarch64 (NVIDIA DGX Spark GB10)", "CUDA Toolkit 13.0+ (nvcc for sm_121a)", "zig 0.17.0", "git", "jq"]
+command = "zig build -Dgpu=spark -Dnvcc=/usr/local/cuda/bin/nvcc -Dflashnext-shape=a3b"   # run in ENGINE_DIR
+binary = "ENGINE_DIR/zig-out/native/bin/tensorfold-native"
+# Optional: tool_choice required/named and response_format json_schema need the grammar library.
+grammar = [
+  "git clone --branch v0.2.8 --recurse-submodules https://github.com/mlc-ai/xgrammar XGRAMMAR_DIR",  # commit 97787376faee
+  "zig build grammar -Dxgrammar=XGRAMMAR_DIR",
+]
+
+[serve]
+# OpenAI-compatible server (/v1/chat/completions, /v1/completions, /v1/responses).
+# Option B (default): DFlash2 drafter beside the checkpoint's MTP head (per-round calibrated lone-stream choice;
+# shared rounds draft via MTP). Every exact GB10 speed switch is enabled in [serve.env].
+command = """{binary} serve {model} --name qwen4-35b-a3b --host 127.0.0.1 --port 8080 \
+--context 65536 --parallel 16 --drafter {drafter} --drafter-bits 0 --no-update-check"""
+without_drafter = "drop --drafter {drafter} --drafter-bits 0 to use the checkpoint's own MTP head (Apache-2.0, no extra download)"
+plain = "replace --drafter {drafter} --drafter-bits 0 with --no-drafts"
+high_concurrency = "pass --context 65536 --parallel 32 for 32 concurrent streams (Distinct N=32: 624.9 tok/s; sparkDash c=32: code 1,644.2 / struct 1,528.0 / json 1,035.6 / prose 761.2)"
+
+[serve.env]
+TF_FLASHNEXT_DECODE_GRAPH = "1"
+TF_FLASHNEXT_PDL = "1"
+TF_FLASHNEXT_HEAD_SCREEN = "1"
+TF_QMMF_FOLD = "1"
+TF_FLASHNEXT_HC_WEIGHTS = "mxfp8"
+TF_FLASHNEXT_DFLASH_SUBSET = "0"
+TF_FLASHNEXT_DFLASH_CHAIN = "0"
+
+[serve.long_context]
+# 400K+ tokens a stream: TF_FLASHNEXT_KV_TIER=auto (engine default) keeps attention caches in device memory while they
+# fit and spills to NVMe when streams outgrow memory. If unified memory is tight from a warm page cache, run
+# `python3 -I tools/drop_cache.py MODELS_DIR` before launching.
+command = """{binary} serve {model} --name qwen4-35b-a3b --host 127.0.0.1 --port 8080 \
+--context 524288 --parallel 8 --drafter {drafter} --drafter-bits 0 --no-update-check"""
+
+[verify]
+kl_expected = "16,384-row teacher-forced KL vs HF BF16: 0.021866 (hs0) / 0.021930 (hs1); 0/16,384 argmax misses, 0.0 max top-1 diff"
+parity = "24/24 exact SHA-256 greedy parity (n-hs1 == d-hs1 across x1/x4/x16, and Wave 8 == Wave 7)"
+spills = "0 B register spills across all hot EXL3/HC/router/GDN/attention kernels"
+host_tests = "13/13 local FlashNext/EXL3 Zig host test suites PASS"
+cuda_errors = "0 CUDA errors across all verification runs"
+
+[hardware]
+measured_on = "NVIDIA DGX Spark (GB10, sm_121a, 48 SMs, 128 GB unified memory, CUDA 13.0, Ubuntu 24.04 aarch64)"
+silicon_floor = "235.8 GB/s raw DRAM read bandwidth; 148-176 TFLOPS MXFP8"
+model_vram_gib = 20.29            # GPU weight shards resident; 38.15 GiB n-gram table stays resident in unified memory
+prefill_tok_s = "7,305.7 @8K (peak 7,308.7, 76.0% silicon floor) / 7,570.1 @32K (peak 7,587.0, 81.3% silicon floor), paired ABBA cold prefill"
+decode_x1_tok_s = "plain: 71.81 tok/s (8/8 ABBA wins, peak 72.4, 74.8% of 235.8 GB/s DRAM floor; DF2 1r window 13.72 ms); Option B DF2: code 227.5 (peak 229.6) / code2 224.0 / chat 113.0 (peak 117.4) / chat2 97.0"
+decode_batched_tok_s = "Option B x4: 220.2 / x16: 579.5; Distinct N=1/8/16/32 (Option B, --parallel 32): 137.6 / 328.3 / 469.2 / 624.9; sparkDash c=32: code 1,644.2 / struct 1,528.0 / json 1,035.6 / prose 761.2"
+disk_gb = 64                      # checkpoint and drafter; engine checkout and build need a few GB more
+note = "measured on one NVIDIA DGX Spark (GB10, sm_121a); numbers do not predict other GPUs or memory configurations"

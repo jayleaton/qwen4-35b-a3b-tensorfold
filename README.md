@@ -18,7 +18,7 @@ exact upstream TensorFold commit, engine patches, model weights (by SHA-256), bu
 | --- | --- | --- | --- | --- | --- | --- |
 | **AMD Radeon AI PRO R9700 (32 GB)** | [`r9700/`](r9700/) | EXL3 4.36 bpw (`v3`) | DFlash2 (`128K` ctx, vision, xgrammar); `400K` on NVMe KV | **434.0** code / **690.1** edit / **682** x16 distinct / **13.68K** 8K PF | `0.0191` / `96.20%` top-1 | **Ready** |
 | **Apple Silicon (Metal, M5 Ultra 96 GiB)** | [`mac/`](mac/) | EXL3 4.08 bpw | Auto: DFlash2 + MTP-4 (`32K` ctx, vision); `--drafter-bits 8` Q8 DFlash2; `400K` on NVMe KV (experimental) | **371.4** DFlash2 Q8 / **358.6** auto / **798.6** C=8 auto / **1,384.6** C=32 / **14,301** 8K PF | `0.02358` / `95.61%` top-1 | **Ready** |
-| **NVIDIA DGX Spark (GB10)** | `spark/` | Mixed FP8/NVFP4 | — | — | — | In progress |
+| **NVIDIA DGX Spark (GB10)** | [`spark/`](spark/) | EXL3 4.08 bpw (`v2`) | Option B: DFlash2 + MTP (`64K` ctx, xgrammar); `400K+` on NVMe KV | **227.5** code / **224.0** code2 / **71.81** plain / **7.31K** 8K & **7.57K** 32K PF / **1,644** C=32 | `0.02193` (`0/16,384` misses) | **Ready** |
 
 ---
 
@@ -108,6 +108,49 @@ cd mac
 
 See [`mac/README.md`](mac/README.md) for the full recipe card, the 400K profile, the drafter licence note, the oMLX
 comparison (as reported by libre-software.net), xgrammar option, gates and credits.
+
+---
+
+## NVIDIA DGX Spark (GB10, CUDA) — [`spark/`](spark/)
+
+Measured on one NVIDIA DGX Spark (`GB10`, `sm_121a`, 48 SMs, 128 GB unified memory, CUDA 13.0, Ubuntu 24.04 aarch64)
+serving [`jayleaton/Qwen4-35B-A3B-EXL3`](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3) (4.08 bpw v2, Wave 8
+engine, `patches/cuda` 0001–0012, tree `442d1aec93e5`) with Option B speculative decoding by default (DFlash2 drafter
+paired with the checkpoint's MTP head; drop `--drafter` for MTP-only without the unlicensed drafter).
+
+### Measured Stats (`spark/`)
+
+Wave 8 (`patches/cuda` 0001–0012, tree `442d1aec93e5`). Cold prefill, plain `x1` decode, and Option B decode are
+paired ABBA measurements with page cache dropped between slots against GB10's independent raw silicon floor
+(`235.8 GB/s` DRAM read, `148–176 TFLOPS` MXFP8).
+
+| Metric | Wave 8 (shipped) |
+| --- | ---: |
+| Cold prefill — 8K / 32K real text (paired ABBA) | **7,305.7** (peak **7,308.7**) / **7,570.1 tok/s** (peak **7,587.0**) (`76.0% / 81.3%` silicon floor) |
+| Decode — plain (`--no-drafts`), 1 stream (paired ABBA) | **71.81 tok/s** (peak **72.4**, `8/8` wins, `74.8%` DRAM floor; DF2 1r window `13.72 ms`) |
+| Decode — Option B DFlash2, 1 stream, `code` / `code2` | **227.5** (peak **229.6**) / **224.0 tok/s** |
+| Decode — Option B DFlash2, 1 stream, `chat` / `chat2` | **113.0** (peak **117.4**) / **97.0 tok/s** |
+| Decode — Option B batched copies, `x4` / `x16` (aggregate) | **220.2** / **579.5 tok/s** |
+| Decode — Option B distinct prompts, `N=1 / 8 / 16 / 32` (aggregate) | **137.6 / 328.3 / 469.2 / 624.9 tok/s** |
+| `sparkDash` `c=32` aggregate — `code` / `struct` / `json` / `prose` | **1,644.2 / 1,528.0 / 1,035.6 / 761.2 tok/s** |
+| Quality — 16,384-row teacher-forced KL vs HF BF16 (`hs0` / `hs1`) | **0.021866 / 0.021930** (`0/16,384` argmax misses, `0.0` max top-1 diff) |
+| Parity, spills & tests | **24/24 exact SHA-256** (`n-hs1 == d-hs1` and `w8 == w7`), `0 B` spills, `13/13` Zig suites PASS, `0` CUDA errors |
+
+### Quick Start (`spark/`)
+
+```bash
+cd spark
+./fetch.sh ~/models --with-drafter   # checkpoint + DFlash2 drafter, SHA-256 verified (~63 GB); drop --with-drafter for MTP only
+./setup.sh ~/src/tensorfold          # clones TensorFold pin, applies patches/cuda, builds for -Dgpu=spark -Dflashnext-shape=a3b
+
+TF_FLASHNEXT_DECODE_GRAPH=1 TF_FLASHNEXT_PDL=1 TF_FLASHNEXT_HEAD_SCREEN=1 \
+TF_QMMF_FOLD=1 TF_FLASHNEXT_HC_WEIGHTS=mxfp8 TF_FLASHNEXT_DFLASH_SUBSET=0 TF_FLASHNEXT_DFLASH_CHAIN=0 \
+~/src/tensorfold/zig-out/native/bin/tensorfold-native serve ~/models/Qwen4-35B-A3B-EXL3 \
+  --name qwen4-35b-a3b --context 65536 --parallel 16 --drafter ~/models/Qwen4-35B-A3B-Dflash2 --drafter-bits 0
+```
+
+See [`spark/README.md`](spark/README.md) for the full recipe card, speed switches, 400K+ NVMe KV tiering, page-cache
+drop helper (`tools/drop_cache.py`), xgrammar option, patch series, and drafter licence notes.
 
 ---
 

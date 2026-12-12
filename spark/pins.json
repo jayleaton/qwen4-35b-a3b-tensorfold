@@ -1,0 +1,157 @@
+{
+ "note": "Qwen4-35B-A3B in EXL3 (4.08 bpw, v2) on one NVIDIA DGX Spark (GB10, sm_121a): the TensorFold engine (public upstream at a pinned commit plus patches/cuda), the checkpoint with its vision tower, and the optional DFlash2 drafter. Every model file is pinned by Hugging Face revision, size and sha256.",
+ "engine": {
+  "repo": "https://github.com/ashhart/TensorFold.git",
+  "rev": "c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0",
+  "tree": "4ecc0da25c3154e837d17041ac33525302d44d9b",
+  "series": "patches/cuda",
+  "patched_tree": "442d1aec93e59151bba8e5d08a1e4486a5181a31",
+  "zig": "0.17.0",
+  "gpu": "spark",
+  "build": [
+   "zig",
+   "build",
+   "-Dgpu=spark",
+   "-Dnvcc=/usr/local/cuda/bin/nvcc",
+   "-Dflashnext-shape=a3b"
+  ],
+  "binary": "zig-out/native/bin/tensorfold-native",
+  "grammar": {
+   "repo": "https://github.com/mlc-ai/xgrammar",
+   "tag": "v0.2.8",
+   "commit": "97787376faee5ed8466cfad57c99855e4ce2f6aa"
+  }
+ },
+ "checkpoint": {
+  "repo": "jayleaton/Qwen4-35B-A3B-EXL3",
+  "revision": "e1bc8c635a792aeae346fdcf976dfaaa31cbab15",
+  "files": {
+   ".gitattributes": [
+    2589,
+    "f94480f4407fb5c1c738ce6b64824bed629672d2e954ed927065cb523b870908"
+   ],
+   "LICENSE": [
+    11544,
+    "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+   ],
+   "README-tokenizer.md": [
+    7431,
+    "2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75"
+   ],
+   "README.md": [
+    6404,
+    "aa537c9b4708965ce1fec6f2115d7e81f6d3ce2d10099bf839f1d46fce9a4da1"
+   ],
+   "chat_template.jinja": [
+    11897,
+    "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+   ],
+   "config.json": [
+    4810,
+    "4876a55c5c1a1efda7cd669c0d000377e26df65a164594c7fb2a6bfee875248d"
+   ],
+   "configuration.json": [
+    29,
+    "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa"
+   ],
+   "encoding_qwen4.py": [
+    32745,
+    "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7"
+   ],
+   "generation_config.json": [
+    201,
+    "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+   ],
+   "merges.txt": [
+    3600846,
+    "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd"
+   ],
+   "model-00001-of-00003.safetensors": [
+    8289478385,
+    "bcbe23ff5c6177dd5fd84de3c2b5e3684a17834bd037e8e1f16a5175e60cc67c"
+   ],
+   "model-00002-of-00003.safetensors": [
+    8589047401,
+    "c9081ac95a459014ae0704976d4de8594240039d74a24ba282e05dfee8778e8f"
+   ],
+   "model-00003-of-00003.safetensors": [
+    3236367762,
+    "f174a283f936bdb3cec21770455f132963ae28e72b3334d18d129523d369d1bf"
+   ],
+   "model-vision.safetensors": [
+    893179528,
+    "1a8523fa1705e25a6e78681039aa14effeab525f320f591bf31e4b390db6d3b6"
+   ],
+   "model.safetensors.index.json": [
+    13238314,
+    "b886ec15e8d7e3ec7439a800c5828f73363773816a0e723ac5a615094cd22e34"
+   ],
+   "ngram_embedding.safetensors": [
+    40960938936,
+    "84ced98065b6dd9a4c2e96afce512379e5fb3af0d1c3457f10b4a6bcff8f9115"
+   ],
+   "preprocessor_config.json": [
+    476,
+    "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+   ],
+   "processing_qwen4.py": [
+    31336,
+    "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8"
+   ],
+   "processor_config.json": [
+    132,
+    "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+   ],
+   "quantization_config.json": [
+    40519416,
+    "0d7e9b5069c3ee6217a8006942e26cbd7954bd8c652d946236ea77fdca63429c"
+   ],
+   "qwen4_detector.py": [
+    7781,
+    "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05"
+   ],
+   "tiktoken.model": [
+    4827458,
+    "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+   ],
+   "tokenization_qwen4.py": [
+    14766,
+    "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18"
+   ],
+   "tokenizer.json": [
+    13305274,
+    "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+   ],
+   "tokenizer_config.json": [
+    8645,
+    "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+   ],
+   "video_preprocessor_config.json": [
+    471,
+    "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+   ],
+   "vocab.json": [
+    6970804,
+    "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
+   ]
+  }
+ },
+ "drafter": {
+  "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+  "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
+  "files": {
+   "config.json": [
+    2072,
+    "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f"
+   ],
+   "model.safetensors": [
+    790326352,
+    "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"
+   ]
+  }
+ },
+ "licences": {
+  "checkpoint": "the checkpoint repository's LICENSE file (pinned above)",
+  "drafter": "none declared: the RadixArk/Qwen4-35B-A3B-Dflash2 repository declares no licence at the pinned revision"
+ }
+}

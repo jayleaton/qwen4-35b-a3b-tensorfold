@@ -24,6 +24,14 @@
         "apple-m5-ultra-96gb"
       ],
       "notes": "mac/: EXL3 4.08 bpw, RC13 engine (patches/metal 0001-0033); measured on an Apple M5 Ultra (64-core GPU, 96 GiB)"
+    },
+    {
+      "backend": "cuda",
+      "status": "supported",
+      "hardware": [
+        "dgx-spark-gb10"
+      ],
+      "notes": "spark/: EXL3 4.08 bpw (v2), Wave 8 engine (patches/cuda 0001-0012); measured on one NVIDIA DGX Spark (GB10, sm_121a, 128 GB unified memory)"
     }
   ],
   "benchmarks": [
@@ -217,6 +225,65 @@
         "32": 1384.6
       },
       "notes": "mac/README.md Engine bench, RC13 (tree 34dbdde028c8): total decode over 1 / 8 / 32 concurrent streams (4 distinct code prompts, 512 tokens, greedy, 32K context), plain (--no-drafts): code 147.9 (~92%+ practical single-row floor vs 1,148.0 GB/s cold DRAM roofline) / 638.0 / 1,384.6 tok/s; chat 147.3 / 577.5 / 1,276.2 tok/s; C=32 32-agent wall-clock (splashc) 1,015.3 tok/s (55 GB footprint)."
+    },
+    {
+      "hardware": "dgx-spark-gb10",
+      "hardware_count": 1,
+      "backend": "cuda",
+      "engine_version": "TensorFold c05d9ff3b8 + spark/patches/cuda 0001-0012 (Wave 8)",
+      "quant": "EXL3 4.08 bpw v2",
+      "drafting": "dflash2",
+      "context_capacity": 65536,
+      "slots": 1,
+      "rate_scope": "per-stream",
+      "decode": {
+        "1": 227.5
+      },
+      "prefill": {
+        "8k": 7305.7,
+        "32k": 7570.1
+      },
+      "kl_divergence": 0.02193,
+      "notes": "spark/README.md Wave 8 (tree 442d1aec93e5), NVIDIA DGX Spark (GB10, sm_121a, 48 SMs, 128 GB unified memory, CUDA 13.0), EXL3 4.08 bpw v2, Option B default (--drafter --drafter-bits 0 beside MTP): paired ABBA x1 code 227.5 (peak 229.6), code2 224.0, chat 113.0 (peak 117.4), chat2 97.0 tok/s; calibrated 1r window 13.72 ms. Paired ABBA cold prefill: 8K 7,305.7 (peak 7,308.7, 76.0% silicon floor) / 32K 7,570.1 (peak 7,587.0, 81.3% silicon floor) vs 235.8 GB/s DRAM read & 148-176 TFLOPS MXFP8 floor. 16,384-row teacher-forced KL 0.021866 (hs0) / 0.021930 (hs1, 0/16,384 argmax misses, 0.0 max top-1 diff); 24/24 exact SHA-256 parity (n-hs1 == d-hs1 and Wave 8 == Wave 7), 0 B spills, 13/13 Zig host suites PASS, 0 CUDA errors."
+    },
+    {
+      "hardware": "dgx-spark-gb10",
+      "hardware_count": 1,
+      "backend": "cuda",
+      "engine_version": "TensorFold c05d9ff3b8 + spark/patches/cuda 0001-0012 (Wave 8)",
+      "quant": "EXL3 4.08 bpw v2",
+      "drafting": "none",
+      "context_capacity": 65536,
+      "slots": 1,
+      "rate_scope": "per-stream",
+      "decode": {
+        "1": 71.81
+      },
+      "prefill": {
+        "8k": 7305.7,
+        "32k": 7570.1
+      },
+      "kl_divergence": 0.02193,
+      "notes": "spark/README.md Wave 8 (tree 442d1aec93e5), NVIDIA DGX Spark (GB10, sm_121a), EXL3 4.08 bpw v2, plain (--no-drafts) paired ABBA x1 decode: 71.81 tok/s (8/8 slot wins, peak 72.4, 74.8% of 235.8 GB/s raw DRAM read floor). 24/24 exact SHA-256 parity vs Option B DFlash2 and Wave 7."
+    },
+    {
+      "hardware": "dgx-spark-gb10",
+      "hardware_count": 1,
+      "backend": "cuda",
+      "engine_version": "TensorFold c05d9ff3b8 + spark/patches/cuda 0001-0012 (Wave 8)",
+      "quant": "EXL3 4.08 bpw v2",
+      "drafting": "dflash2",
+      "context_capacity": 65536,
+      "slots": 32,
+      "rate_scope": "aggregate",
+      "decode": {
+        "1": 137.6,
+        "8": 328.3,
+        "16": 469.2,
+        "32": 624.9
+      },
+      "kl_divergence": 0.02193,
+      "notes": "spark/README.md Wave 8 (tree 442d1aec93e5), NVIDIA DGX Spark (GB10, sm_121a), EXL3 4.08 bpw v2, Option B (--parallel 32, 64K context): distinct prompts N=1/8/16/32 aggregate 137.6 / 328.3 / 469.2 / 624.9 tok/s; Option B 4-prompt copies x4 220.2 / x16 579.5 tok/s; sparkDash c=32 aggregate: code 1,644.2, structured 1,528.0, json 1,035.6, prose 761.2 tok/s (Wave 7 reference: 1,655.7 / 1,529.7 / 1,031.7 / 763.1)."
     }
   ],
   "repo": "jayleaton/qwen4-35b-a3b-tensorfold"
