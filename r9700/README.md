@@ -278,7 +278,7 @@ The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v
 | `fetch.sh MODELS_DIR [--no-drafter]` | fetch and verify the checkpoint and the drafter; resumable, `HF_TOKEN` honoured |
 | `setup.sh ENGINE_DIR` | clone or reuse TensorFold, check out the pin, apply the series, check the tree, build |
 | `patches/hip/` | the engine changes as a `git format-patch` series against the pinned commit |
-| `patches/optional/` | opt-in engine changes on top of the series, not in the tree check (0020: direction projection) |
+| `patches/optional/` | opt-in engine changes on top of the series, not in the tree check (0021: direction projection) |
 | `config/weights.sha256` | the checkpoint's sha256 list for the kit |
 | `gates/` | the kit's token hashes and conformance checks for the default profile |
 | `receipts/r9700x1/bench-receipt.json` | full recorded benchmark and gate receipt for the shipped tree (`3e915a0a09b2`) |
@@ -311,10 +311,11 @@ Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at 
 | 0018 | rc3m: wide W4A8 dense prefill GEMMs, an exact FP16 GEMM for the QSA input projection, prefill hyper-connections planar end to end, and Q norm + RoPE fused into sparse attention |
 | 0019 | rc3o: unified decode/prefill, VMM paged KV (`kv_pages`), gfx12 WMMA DFlash2 drafter + fused HC, `EXL3-INT8` (`mul24`) `i8a8` WMMA grouped decode / fused GDN+gnorm / mixed-K MoE / HC prefill, WMMA 4-bit head screen, and device-side `json-schema` argmax |
 
-### Optional: 0020, a per-layer direction projected out of the residual
+### Optional: 0021, a per-layer direction projected out of the residual
 
-`patches/optional/0020-flashnext-hip-direction-projection.patch` applies on top of 0019 (`git -C ENGINE_DIR am` it after
-`setup.sh`, then rebuild; the tree check covers 0001-0019 only). With `TF_FLASHNEXT_REFUSAL_PROJECT=<file>` set at
+`patches/optional/0021-flashnext-hip-direction-projection.patch` applies on top of the pinned series, 0001-0020 (checked
+on 0001-0019 as well; `git -C ENGINE_DIR am` it after `setup.sh`, then rebuild; the tree check covers the pinned series
+only). With `TF_FLASHNEXT_REFUSAL_PROJECT=<file>` set at
 `serve`, after each layer's residual write it takes out that layer's direction from every hyper-connection stream:
 `h -= s_l (h . v_l) v_l`. This is a llama.cpp control vector applied in "project" mode, as Strata's `--cvec-mode project`
 does. `tools/refusal_project.py` (in the patch) turns a GGUF control vector (`direction.<layer>` tensors) into the file.
