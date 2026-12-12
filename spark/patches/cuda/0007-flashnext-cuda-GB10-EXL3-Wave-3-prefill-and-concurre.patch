@@ -1,0 +1,1021 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:32:04 +0700
+Subject: [PATCH] =?UTF-8?q?flashnext(cuda):=20GB10=20EXL3=20Wave=203=20?=
+ =?UTF-8?q?=E2=80=94=20prefill=20and=20concurrency=20kernel=20optimization?=
+ =?UTF-8?q?s?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Tune EXL3 prompt and concurrency dispatch paths across cuda_exl3.zig,
+  flashnext_exl3_moe.cu, flashnext_attn_union.cuh, flashnext_attn_lanes.cuh,
+  flashnext_gdn_wy_s4.cuh, and qwen35_draft_fuse.cuh for GB10 (sm_121a).
+- Tighten batched HC/state/prompt chunk scheduling and DFlash2 draft frame
+  fusions while maintaining 0-spill hot kernels and exact greedy parity.
+---
+ zig/kernels/cuda/flashnext_attn_lanes.cuh     |   6 +-
+ zig/kernels/cuda/flashnext_attn_union.cuh     |  51 ++--
+ zig/kernels/cuda/flashnext_exl3_moe.cu        | 147 +++++++++---
+ zig/kernels/cuda/flashnext_gdn_wy_s4.cuh      |  19 +-
+ zig/kernels/cuda/qwen35_draft_fuse.cuh        | 104 ++++++++
+ zig/src/families/flashnext/cuda_batch_hc.zig  |  10 +-
+ .../families/flashnext/cuda_batch_state.zig   |   2 +-
+ zig/src/families/flashnext/cuda_chunk.zig     |   6 +-
+ .../families/flashnext/cuda_dflash_frame.zig  |   6 +-
+ zig/src/families/flashnext/cuda_exl3.zig      | 226 +++++++++++++++++-
+ zig/src/families/flashnext/cuda_glue.zig      |   4 +-
+ .../families/flashnext/cuda_lanes_load.zig    |   3 +
+ zig/src/families/flashnext/cuda_prompt.zig    |  21 +-
+ .../cuda_sequence_completion_test.zig         |   2 +-
+ zig/src/families/flashnext/cuda_tiles.zig     |   4 +-
+ 15 files changed, 523 insertions(+), 88 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_attn_lanes.cuh b/zig/kernels/cuda/flashnext_attn_lanes.cuh
+index bafdcc50ac..0507917485 100644
+--- a/zig/kernels/cuda/flashnext_attn_lanes.cuh
++++ b/zig/kernels/cuda/flashnext_attn_lanes.cuh
+@@ -33,15 +33,15 @@ extern "C" __global__ void __launch_bounds__(128)
+                             fn_lanes::rows(LI, l), DI, HALF, RATIO, nullptr, 0, 0, Pg{});
+ }
+ 
+-// fn_attn_chunks_ahead over a shared round's rows: each row's keys and values from its lane.
++// fn_attn_chunks_one over a shared round's rows: 27 KiB SMEM -> 3 CTAs/SM, bit-exact with attn_chunks<2>.
+ extern "C" __global__ void __launch_bounds__(128)
+     fn_attn_chunks_lanes(const __nv_bfloat16* __restrict__ Q, const unsigned long long* __restrict__ LP,
+                          const int* __restrict__ LI, float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                          const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR, int H,
+                          int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA) {
+     fn_pdl_enter(); const int l = fn_lanes::lane(LI, blockIdx.x);
+-    attn_chunks<2>(Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1), fn_lanes::shift(LI, l), PO, PM, PL, IDS, NKR, SPR,
+-                   H, HK, G, CH, NCH, SCALE, IDW, QSA);
++    attn_chunks<1, true>(Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1), fn_lanes::shift(LI, l), PO, PM, PL, IDS, NKR, SPR,
++                         H, HK, G, CH, NCH, SCALE, IDW, QSA);
+ }
+ 
+ // fn_attn_merge over a shared round's rows: each row's position from its lane.
+diff --git a/zig/kernels/cuda/flashnext_attn_union.cuh b/zig/kernels/cuda/flashnext_attn_union.cuh
+index 8f782ded41..6f4b8ef6a1 100644
+--- a/zig/kernels/cuda/flashnext_attn_union.cuh
++++ b/zig/kernels/cuda/flashnext_attn_union.cuh
+@@ -97,9 +97,7 @@ __device__ __forceinline__ void attn_fused_g8_union4(const __nv_bfloat16* __rest
+     while (w0 < max_blk) {
+         const int w_blks = min(WIN4_BLKS, max_blk - w0);
+         const int w_words = (w_blks + 7) >> 3;
+-        const int w_hwords = (w_blks + 3) >> 2;
+         uint32_t* bmap32 = reinterpret_cast<uint32_t*>(b0);
+-        const uint16_t* bmap16 = reinterpret_cast<const uint16_t*>(b0);
+ 
+         if (!first_win) __syncthreads();
+         for (int i = tid; i < w_words; i += 256) bmap32[i] = 0u;
+@@ -140,17 +138,15 @@ __device__ __forceinline__ void attn_fused_g8_union4(const __nv_bfloat16* __rest
+         }
+         __syncthreads();
+ 
+-        // Compact non-zero nibbles in 256-halfword (1024-block <= ULIST4_CAP=1280) ascending stripes into ulist[].
++        // Compact non-zero nibbles in 256-word (2048-block) ascending stripes (2x fewer barriers than halfword stripes).
++        // When a 256-word stripe would exceed ULIST4_CAP=1280, fall back to a 128-word (1024-block <= 1280) sub-stripe.
+         int ucnt = 0;
+         int next_w0 = w0 + w_blks;
+-        for (int sh = 0; sh < w_hwords; sh += 256) {
+-            const int hi = sh + tid;
+-            const uint32_t hw = (hi < w_hwords) ? static_cast<uint32_t>(bmap16[hi]) : 0u;
+-            const uint32_t m0 = hw & 0xFu;
+-            const uint32_t m1 = (hw >> 4) & 0xFu;
+-            const uint32_t m2 = (hw >> 8) & 0xFu;
+-            const uint32_t m3 = (hw >> 12) & 0xFu;
+-            const int c = (m0 != 0u) + (m1 != 0u) + (m2 != 0u) + (m3 != 0u);
++        for (int sw = 0; sw < w_words;) {
++            const int wi = sw + tid;
++            const uint32_t w32 = (wi < w_words) ? bmap32[wi] : 0u;
++            const uint32_t nz = (w32 | (w32 >> 1) | (w32 >> 2) | (w32 >> 3)) & 0x11111111u;
++            const int c = __popc(nz);
+             int inc = c;
+ #pragma unroll
+             for (int off = 1; off < 32; off <<= 1) {
+@@ -169,22 +165,37 @@ __device__ __forceinline__ void attn_fused_g8_union4(const __nv_bfloat16* __rest
+                 if (lane < 8) warp_scan[lane] = ws;
+             }
+             __syncthreads();
+-            const int stripe_tot = warp_scan[7];
++            int stripe_tot = warp_scan[7];
++            int take_words = 256;
+             if (ucnt + stripe_tot > ULIST4_CAP) {
+-                next_w0 = w0 + sh * 4;
+-                break;
++                const int half_tot = warp_scan[3];
++                if (ucnt + half_tot <= ULIST4_CAP) {
++                    stripe_tot = half_tot;
++                    take_words = 128;
++                } else {
++                    next_w0 = w0 + sw * 8;
++                    break;
++                }
+             }
+-            if (c > 0) {
++            if (tid < take_words && c > 0) {
+                 const int w_base = (w_id > 0) ? warp_scan[w_id - 1] : 0;
+                 int pos = ucnt + w_base + inc - c;
+-                const int b_base = w0 + hi * 4;
+-                if (m0) ulist[pos++] = (static_cast<uint32_t>(b_base + 0) << 4) | m0;
+-                if (m1) ulist[pos++] = (static_cast<uint32_t>(b_base + 1) << 4) | m1;
+-                if (m2) ulist[pos++] = (static_cast<uint32_t>(b_base + 2) << 4) | m2;
+-                if (m3) ulist[pos++] = (static_cast<uint32_t>(b_base + 3) << 4) | m3;
++                const int b_base = w0 + wi * 8;
++                uint32_t tmp = w32;
++#pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    const uint32_t mj = tmp & 0xFu;
++                    if (mj) ulist[pos++] = (static_cast<uint32_t>(b_base + j) << 4) | mj;
++                    tmp >>= 4;
++                }
+             }
+             ucnt += stripe_tot;
++            sw += take_words;
+             __syncthreads();
++            if (take_words < 256) {
++                next_w0 = w0 + sw * 8;
++                break;
++            }
+         }
+ 
+         const int ntiles = (ucnt + 7) >> 3;
+diff --git a/zig/kernels/cuda/flashnext_exl3_moe.cu b/zig/kernels/cuda/flashnext_exl3_moe.cu
+index 8e04aa27aa..bef4b58c84 100644
+--- a/zig/kernels/cuda/flashnext_exl3_moe.cu
++++ b/zig/kernels/cuda/flashnext_exl3_moe.cu
+@@ -1177,6 +1177,48 @@ fn_bf16_to_mxfp8(const __nv_bfloat16* __restrict__ x, const half* __restrict__ s
+     }
+ }
+ 
++// Paired single-read BF16 x -> two swizzled MXFP8 activations (e.g. GDN V + Z sharing x).
++extern "C" __global__ void __launch_bounds__(256)
++fn_bf16_to_mxfp8_2(const __nv_bfloat16* __restrict__ x, const half* __restrict__ suh0, const half* __restrict__ suh1,
++                   uint8_t* __restrict__ x0_fp8, uint8_t* __restrict__ x0_sc,
++                   uint8_t* __restrict__ x1_fp8, uint8_t* __restrict__ x1_sc, int M, int K) {
++    using namespace fn_x3_mx;
++    const int pk = blockIdx.x;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row = blockIdx.y * 8 + warp;
++    const int ksc = (pk << 2) + (lane >> 3);
++    if (row >= M) {
++        if (row < ((M + 127) & ~127) && (lane & 7) == 0) {
++            const size_t sc_off = sf_off_swz(row, ksc, K >> 7);
++            x0_sc[sc_off] = 127u;
++            x1_sc[sc_off] = 127u;
++        }
++        return;
++    }
++    const int k0 = pk * 128 + 4 * lane;
++    float xv[4];
++    load4_bf16(x + (size_t)row * K + k0, xv);
++    const size_t sc_off = sf_off_swz(row, ksc, K >> 7);
++#pragma unroll
++    for (int m = 0; m < 2; ++m) {
++        float su[4], v[4];
++        load4_f16((m ? suh1 : suh0) + k0, su);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] = xv[j] * su[j];
++        fwht128(v, lane);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
++        float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
++        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
++        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
++        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
++        float inv;
++        const uint8_t e = ue8m0_from_amax(amax, inv);
++        *reinterpret_cast<uint32_t*>((m ? x1_fp8 : x0_fp8) + (size_t)row * K + k0) = pack4_e4m3(v, inv);
++        if ((lane & 7) == 0) (m ? x1_sc : x0_sc)[sc_off] = e;
++    }
++}
++
+ extern "C" __global__ void __launch_bounds__(256)
+ fn_bf16_rot_in(const __nv_bfloat16* __restrict__ x, const half* __restrict__ suh,
+                __nv_bfloat16* __restrict__ x_rot, int M, int K) {
+@@ -1202,6 +1244,36 @@ fn_bf16_rot_in(const __nv_bfloat16* __restrict__ x, const half* __restrict__ suh
+     *reinterpret_cast<uint2*>(x_rot + (size_t)row * K + k0) = u;
+ }
+ 
++// Paired single-read BF16 x -> two rotated BF16 outputs (shared gate+up, attn K+V, GDN Q+K).
++extern "C" __global__ void __launch_bounds__(256)
++fn_bf16_rot_in_2(const __nv_bfloat16* __restrict__ x, const half* __restrict__ suh0, const half* __restrict__ suh1,
++                 __nv_bfloat16* __restrict__ x_rot0, __nv_bfloat16* __restrict__ x_rot1, int M, int K) {
++    using namespace fn_x3_mx;
++    const int pk = blockIdx.x;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row = blockIdx.y * 8 + warp;
++    if (row >= M) return;
++    const int k0 = pk * 128 + 4 * lane;
++    float xv[4];
++    load4_bf16(x + (size_t)row * K + k0, xv);
++#pragma unroll
++    for (int m = 0; m < 2; ++m) {
++        float su[4], v[4];
++        load4_f16((m ? suh1 : suh0) + k0, su);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] = xv[j] * su[j];
++        fwht128(v, lane);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
++        const __nv_bfloat162 lo = __floats2bfloat162_rn(v[0], v[1]);
++        const __nv_bfloat162 hi = __floats2bfloat162_rn(v[2], v[3]);
++        uint2 u;
++        u.x = *reinterpret_cast<const uint32_t*>(&lo);
++        u.y = *reinterpret_cast<const uint32_t*>(&hi);
++        *reinterpret_cast<uint2*>((m ? x_rot1 : x_rot0) + (size_t)row * K + k0) = u;
++    }
++}
++
+ extern "C" __global__ void __launch_bounds__(256)
+ fn_x3_dequant_lanes_bf16_k10(const uint32_t* __restrict__ T, long long stride_k, long long stride_nb,
+                              const half* __restrict__ svh, __nv_bfloat16* __restrict__ w_bf16, int K) {
+@@ -1453,7 +1525,6 @@ fn_x3_rot_in_2_mxfp8(const __nv_bfloat16* __restrict__ x, int x_stride, const in
+     const int KB = K >> 7;
+     const int r = item / KB, blk = item % KB;
+     const int k = blk * 128 + 4 * lane;
+-    const int ksc = (blk << 2) + (lane >> 3);
+     const int ksc_stride = K >> 5;
+     float xv[4];
+     load4_bf16(x + (size_t)r * x_stride + k, xv);
+@@ -1478,7 +1549,7 @@ fn_x3_rot_in_2_mxfp8(const __nv_bfloat16* __restrict__ x, int x_stride, const in
+             float inv;
+             const uint8_t e8 = ue8m0_from_amax(amax, inv);
+             *reinterpret_cast<uint32_t*>((m ? out1_fp8 : out0_fp8) + (size_t)p * K + k) = pack4_e4m3(v, inv);
+-            if ((lane & 7) == 0) (m ? out1_sc : out0_sc)[(size_t)p * ksc_stride + ksc] = e8;
++            if ((lane & 7) == 0) (m ? out1_sc : out0_sc)[(size_t)p * ksc_stride + (blk << 2) + (lane >> 3)] = e8;
+         }
+     }
+ }
+@@ -1708,34 +1779,42 @@ __device__ __forceinline__ void pf_tmain_gu_coop(const uint8_t* __restrict__ X,
+                 mma_mxfp8(acc[1][nb0], a[1], b0, SFA_W_K8, sfb0);
+                 mma_mxfp8(acc[0][nb0 + 1], a[0], b1, SFA_W_K8, sfb1);
+                 mma_mxfp8(acc[1][nb0 + 1], a[1], b1, SFA_W_K8, sfb1);
+-            }
+-        } else if (my_n8 > 0) {
+-            uint32_t a[2][4];
+-            ldmatrix4(a[0], ws + r_ld * 32 + c16_ld);
+-            ldmatrix4(a[1], ws + (16 + r_ld) * 32 + c16_ld);
+-#pragma unroll
+-            for (int p = 0; p < 4; ++p) {
+-                const int nb0 = p * 2;
+-                if (nb0 < my_n8) {
+-                    uint32_t bv[4];
+-                    ldmatrix4(bv, xs + (nb0 * 8) * 32 + b_off);
+-                    const uint32_t b0[2] = {bv[0], bv[1]};
+-                    const uint32_t sfb0 = static_cast<uint32_t>(xs_sc[nb0 * 8 + g]);
+-                    mma_mxfp8(acc[0][nb0], a[0], b0, SFA_W_K8, sfb0);
+-                    mma_mxfp8(acc[1][nb0], a[1], b0, SFA_W_K8, sfb0);
+-                    if (nb0 + 1 < my_n8) {
+-                        const uint32_t b1[2] = {bv[2], bv[3]};
+-                        const uint32_t sfb1 = static_cast<uint32_t>(xs_sc[(nb0 + 1) * 8 + g]);
+-                        mma_mxfp8(acc[0][nb0 + 1], a[0], b1, SFA_W_K8, sfb1);
+-                        mma_mxfp8(acc[1][nb0 + 1], a[1], b1, SFA_W_K8, sfb1);
++                if (c + 1 < chunks) {
++                    if (p == 0) {
++                        decode_tile_to_smem_k8(w_reg, w_base + ((size_t)ws_nxt * 128 + dec_nt * 16) * 32, dec_kk, lane);
++                    } else if (p == 2 && c + 2 < chunks) {
++                        w_reg = ldg_u32_evict(T_dec + (size_t)(c + 2) * T_step, wpol);
+                     }
+                 }
+             }
+-        }
+-
+-        if (c + 1 < chunks) {
+-            decode_tile_to_smem_k8(w_reg, w_base + ((size_t)ws_nxt * 128 + dec_nt * 16) * 32, dec_kk, lane);
+-            if (c + 2 < chunks) w_reg = ldg_u32_evict(T_dec + (size_t)(c + 2) * T_step, wpol);
++        } else {
++            if (my_n8 > 0) {
++                uint32_t a[2][4];
++                ldmatrix4(a[0], ws + r_ld * 32 + c16_ld);
++                ldmatrix4(a[1], ws + (16 + r_ld) * 32 + c16_ld);
++#pragma unroll
++                for (int p = 0; p < 4; ++p) {
++                    const int nb0 = p * 2;
++                    if (nb0 < my_n8) {
++                        uint32_t bv[4];
++                        ldmatrix4(bv, xs + (nb0 * 8) * 32 + b_off);
++                        const uint32_t b0[2] = {bv[0], bv[1]};
++                        const uint32_t sfb0 = static_cast<uint32_t>(xs_sc[nb0 * 8 + g]);
++                        mma_mxfp8(acc[0][nb0], a[0], b0, SFA_W_K8, sfb0);
++                        mma_mxfp8(acc[1][nb0], a[1], b0, SFA_W_K8, sfb0);
++                        if (nb0 + 1 < my_n8) {
++                            const uint32_t b1[2] = {bv[2], bv[3]};
++                            const uint32_t sfb1 = static_cast<uint32_t>(xs_sc[(nb0 + 1) * 8 + g]);
++                            mma_mxfp8(acc[0][nb0 + 1], a[0], b1, SFA_W_K8, sfb1);
++                            mma_mxfp8(acc[1][nb0 + 1], a[1], b1, SFA_W_K8, sfb1);
++                        }
++                    }
++                }
++            }
++            if (c + 1 < chunks) {
++                decode_tile_to_smem_k8(w_reg, w_base + ((size_t)ws_nxt * 128 + dec_nt * 16) * 32, dec_kk, lane);
++                if (c + 2 < chunks) w_reg = ldg_u32_evict(T_dec + (size_t)(c + 2) * T_step, wpol);
++            }
+         }
+         if (c + 2 < chunks) {
+             cp_wait<1>();
+@@ -1754,9 +1833,11 @@ __device__ __forceinline__ void pf_dn_coop_body(const uint8_t* __restrict__ Xd_f
+                                                 const float* __restrict__ wts, int K, int D, int skip, int M,
+                                                 int slots) {
+     extern __shared__ __align__(128) unsigned char smem_raw[];
+-    // S64 uses 2D L2-swizzled cb_group=4 outer (grid = (nx*4, D/512)) so y_s64[cb..cb+3] (<=18.9 MB) stays L2-resident while halving Xd_fp8 reads.
+-    const int item = S64 ? (int)(blockIdx.x >> 2) : (int)blockIdx.y;
+-    const int cb = S64 ? (int)(blockIdx.y * 4 + (blockIdx.x & 3)) : (int)blockIdx.x;
++    // S64 adapts cb_group (4/2/1) to M so active y_s64 slices stay <=18 MB inside GB10's 24 MiB L2 at 2K..12K.
++    const int cb_shift = (M > 10240) ? 0 : (M > 5120 ? 1 : 2);
++    const int cb_mask = (1 << cb_shift) - 1;
++    const int item = S64 ? (int)(blockIdx.x >> cb_shift) : (int)blockIdx.y;
++    const int cb = S64 ? (int)((blockIdx.y << cb_shift) + (blockIdx.x & cb_mask)) : (int)blockIdx.x;
+     if (item >= counts[0]) return;
+     const int e = items[3 * item];
+     if (e == skip) return;
+@@ -1845,7 +1926,6 @@ fn_x3_rot_in_2_mxfp8_sorted(const __nv_bfloat16* __restrict__ x, int x_stride, c
+     const int KB = K >> 7;
+     const int r = item / KB, blk = item % KB;
+     const int k = blk * 128 + 4 * lane;
+-    const int ksc = (blk << 2) + (lane >> 3);
+     const int ksc_stride = K >> 5;
+     float xv[4];
+     load4_bf16(x + (size_t)r * x_stride + k, xv);
+@@ -1871,7 +1951,7 @@ fn_x3_rot_in_2_mxfp8_sorted(const __nv_bfloat16* __restrict__ x, int x_stride, c
+             float inv;
+             const uint8_t e8 = ue8m0_from_amax(amax, inv);
+             *reinterpret_cast<uint32_t*>((m ? out1_fp8 : out0_fp8) + (size_t)pos * K + k) = pack4_e4m3(v, inv);
+-            if ((lane & 7) == 0) (m ? out1_sc : out0_sc)[(size_t)pos * ksc_stride + ksc] = e8;
++            if ((lane & 7) == 0) (m ? out1_sc : out0_sc)[(size_t)pos * ksc_stride + (blk << 2) + (lane >> 3)] = e8;
+         }
+     }
+ }
+@@ -1899,7 +1979,6 @@ fn_x3_pf_gu_mxfp8_coop(const uint8_t* __restrict__ Xg_fp8, const uint8_t* __rest
+     const int wm = warp >> 2, wn = warp & 3;
+     const int g = lane >> 2, t = lane & 3;
+     const int n = cb * 128 + 4 * lane;
+-    const int ksc = (cb << 2) + (lane >> 3);
+     const int nsc_stride = N >> 5;
+     float* E = reinterpret_cast<float*>(smem_raw);  // [4][16][128]
+ 
+@@ -2004,7 +2083,7 @@ fn_x3_pf_gu_mxfp8_coop(const uint8_t* __restrict__ Xg_fp8, const uint8_t* __rest
+                     float inv;
+                     const uint8_t e8 = ue8m0_from_amax(amax, inv);
+                     *reinterpret_cast<uint32_t*>(xd_fp8 + (size_t)pos * N + n) = pack4_e4m3(v, inv);
+-                    if ((lane & 7) == 0) xd_sc[(size_t)pos * nsc_stride + ksc] = e8;
++                    if ((lane & 7) == 0) xd_sc[(size_t)pos * nsc_stride + (cb << 2) + (lane >> 3)] = e8;
+                 }
+             }
+         }
+diff --git a/zig/kernels/cuda/flashnext_gdn_wy_s4.cuh b/zig/kernels/cuda/flashnext_gdn_wy_s4.cuh
+index 3039845329..e6e93ddd16 100644
+--- a/zig/kernels/cuda/flashnext_gdn_wy_s4.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_wy_s4.cuh
+@@ -323,14 +323,16 @@ __device__ __forceinline__ void k2_split4_body(
+             if (l4 == 0) sub_s[r_n] = sub;
+         }
+         __syncthreads();
+-        // Single-thread release of 8 float4 (128 B = 1 cache line) + atom.release.gpu: PTX-MCM exact, no __threadfence.
++        // Parallel 8-lane warp-0 release of 8 float4 (128 B = 1 cache line) + atom.release.gpu: PTX-MCM exact, no __threadfence.
+         unsigned int* cnt_ptr = &sync_cnt[hv * 32];
+-        if (tid == 0) {
+-            float4* dst4 = reinterpret_cast<float4*>(sub_buf + ((hv * 2 + slot) * 4 + sp) * C);
+-            const float4* src4 = reinterpret_cast<const float4*>(sub_s);
+-#pragma unroll
+-            for (int i = 0; i < 8; ++i) s4_st_cg_f4(dst4 + i, src4[i]);
+-            s4_atom_rel_inc(cnt_ptr);
++        if (tid < 32) {
++            if (tid < 8) {
++                float4* dst4 = reinterpret_cast<float4*>(sub_buf + ((hv * 2 + slot) * 4 + sp) * C);
++                const float4* src4 = reinterpret_cast<const float4*>(sub_s);
++                s4_st_cg_f4(dst4 + tid, src4[tid]);
++            }
++            __syncwarp();
++            if (tid == 0) s4_atom_rel_inc(cnt_ptr);
+         }
+ 
+         // Phase 4: S update overlaps both Z_s DRAM load and sibling sub_buf publication.
+@@ -428,8 +430,9 @@ extern "C" __global__ void __launch_bounds__(128, 3)
+                         unsigned int* __restrict__ sync_cnt, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
+                         float* __restrict__ S_out, int T, int cut0_row, float* __restrict__ cut0_state, int cut1_row,
+                         float* __restrict__ cut1_state) {
+-    fn_pdl_enter();
++    fn_pdl_wait();
+     gdn_wy::k2_split4_body<FN_NK, FN_NV>(P, cs, cw, K_in, Q_in, A_in, QKg_in, lg_in, beta_in, S_in, norm_w, eps,
+                                          sub_buf, sync_cnt, out, xs, S_out, T, cut0_row, cut0_state, cut1_row,
+                                          cut1_state);
++    fn_pdl_launch();
+ }
+diff --git a/zig/kernels/cuda/qwen35_draft_fuse.cuh b/zig/kernels/cuda/qwen35_draft_fuse.cuh
+index 82dcc2f110..4bbad94b8e 100644
+--- a/zig/kernels/cuda/qwen35_draft_fuse.cuh
++++ b/zig/kernels/cuda/qwen35_draft_fuse.cuh
+@@ -222,3 +222,107 @@ extern "C" __global__ void __launch_bounds__(128) tf_q35d_attn_fused(
+ #pragma unroll
+     for (int i = 0; i < DPL; ++i) OUT[((size_t)m * heads + h) * HD + lane * DPL + i] = __float2bfloat16_rn(out[i] / total);
+ }
++
++// GQA-8 fused DFlash2 attention: 1 CTA per (row, kv_head), 8 warps = 8 Q-heads sharing 1 DRAM load of K/V (8x less KV traffic).
++extern "C" __global__ void __launch_bounds__(256, 4) tf_q35d_attn_gqa_fused(
++    const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ KB, const __nv_bfloat16* __restrict__ VB,
++    const DraftSegment* __restrict__ segments, int block_rows, int heads, int kv_heads, int W, int window, int layer,
++    int causal, __nv_bfloat16* __restrict__ OUT) {
++    constexpr int TK = 32, G = 8;
++    __shared__ __align__(16) __nv_bfloat16 ks[TK][HD];
++    __shared__ __align__(16) __nv_bfloat16 vs[TK][HD];
++    __shared__ float sp[G][TK];
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int m = blockIdx.x, kvh = blockIdx.y;
++    const int h = kvh * G + warp;
++    const int stream = m / block_rows, local = m % block_rows;
++    const DraftSegment sg = segments[stream];
++    const int width = kv_heads * HD;
++    const __nv_bfloat16* RK = reinterpret_cast<const __nv_bfloat16*>(sg.ring) + (size_t)layer * 2 * W * width;
++    const __nv_bfloat16* RV = RK + (size_t)W * width;
++    const long long first = max(sg.begin, sg.position + local - window + 1);
++    const int ring_keys = (int)(sg.position - first), keys = ring_keys + (causal ? local + 1 : block_rows);
++
++    const float scale = rsqrtf((float)HD);
++    const uint2 qraw = *reinterpret_cast<const uint2*>(Q + ((size_t)m * heads + h) * HD + lane * 4);
++    const __nv_bfloat16* qb = reinterpret_cast<const __nv_bfloat16*>(&qraw);
++    const float q0 = bf(qb[0]) * scale, q1 = bf(qb[1]) * scale, q2 = bf(qb[2]) * scale, q3 = bf(qb[3]) * scale;
++
++    float w_mx = -INFINITY, w_sum = 0.0f;
++    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
++
++    for (int start = 0; start < keys; start += TK) {
++        const int n = min(keys - start, TK);
++        const int ring0 = start < ring_keys ? (int)((first + start) % W) : 0;
++        // 256 threads load 32 rows x 128 bf16 = 512 uint4 (2 uint4 per thread for K and 2 for V).
++#pragma unroll
++        for (int pass = 0; pass < 2; ++pass) {
++            const int idx = tid + pass * 256;
++            const int e = idx >> 4;
++            const int c8 = (idx & 15) * 8;
++            if (e < n) {
++                const int index = start + e, wrapped = ring0 + e;
++                const size_t row = index < ring_keys ? (size_t)(wrapped >= W ? wrapped - W : wrapped)
++                                                     : (size_t)(stream * block_rows + index - ring_keys);
++                const size_t off = (row * kv_heads + kvh) * HD + c8;
++                *reinterpret_cast<uint4*>(&ks[e][c8]) = __ldg(reinterpret_cast<const uint4*>((index < ring_keys ? RK : KB) + off));
++                *reinterpret_cast<uint4*>(&vs[e][c8]) = __ldg(reinterpret_cast<const uint4*>((index < ring_keys ? RV : VB) + off));
++            }
++        }
++        __syncthreads();
++
++        float my_s = -INFINITY;
++        for (int e0 = 0; e0 < n; e0 += 4) {
++            float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++            for (int b = 0; b < 4; ++b) {
++                if (e0 + b < n) {
++                    const uint2 k2 = *reinterpret_cast<const uint2*>(&ks[e0 + b][lane * 4]);
++                    const __nv_bfloat16* kb = reinterpret_cast<const __nv_bfloat16*>(&k2);
++                    d[b] = fmaf(q3, bf(kb[3]), fmaf(q2, bf(kb[2]), fmaf(q1, bf(kb[1]), q0 * bf(kb[0]))));
++                }
++            }
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) {
++#pragma unroll
++                for (int b = 0; b < 4; ++b) d[b] += __shfl_xor_sync(0xffffffffu, d[b], off);
++            }
++#pragma unroll
++            for (int b = 0; b < 4; ++b) {
++                if (lane == e0 + b && e0 + b < n) my_s = d[b];
++            }
++        }
++        float mx = my_s;
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
++        const float next = fmaxf(w_mx, mx);
++        const float alpha = w_sum > 0.0f ? __expf(w_mx - next) : 0.0f;
++        const float p = (lane < n) ? __expf(my_s - next) : 0.0f;
++        const float sum = warp_sum(p);
++        w_sum = w_sum * alpha + sum;
++        w_mx = next;
++        o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
++        sp[warp][lane] = p;
++        __syncwarp();
++
++        for (int e = 0; e < n; ++e) {
++            const float pe = sp[warp][e];
++            const uint2 v2 = *reinterpret_cast<const uint2*>(&vs[e][lane * 4]);
++            const __nv_bfloat16* vb = reinterpret_cast<const __nv_bfloat16*>(&v2);
++            o0 = fmaf(pe, bf(vb[0]), o0);
++            o1 = fmaf(pe, bf(vb[1]), o1);
++            o2 = fmaf(pe, bf(vb[2]), o2);
++            o3 = fmaf(pe, bf(vb[3]), o3);
++        }
++        __syncthreads();
++    }
++
++    const float inv = 1.0f / w_sum;
++    __nv_bfloat16 out4[4] = {
++        __float2bfloat16_rn(o0 * inv),
++        __float2bfloat16_rn(o1 * inv),
++        __float2bfloat16_rn(o2 * inv),
++        __float2bfloat16_rn(o3 * inv),
++    };
++    *reinterpret_cast<uint2*>(OUT + ((size_t)m * heads + h) * HD + lane * 4) = *reinterpret_cast<const uint2*>(out4);
++}
+diff --git a/zig/src/families/flashnext/cuda_batch_hc.zig b/zig/src/families/flashnext/cuda_batch_hc.zig
+index dc81a33f77..ac8ef14fcf 100644
+--- a/zig/src/families/flashnext/cuda_batch_hc.zig
++++ b/zig/src/families/flashnext/cuda_batch_hc.zig
+@@ -22,10 +22,10 @@ pub fn decodeOn() bool {
+     return @import("sys").environment.read(bool, "TF_FLASHNEXT_HC_DECODE_FUSE", true) catch true;
+ }
+ 
+-/// Whether a target decode pass (48..256 rows, nothing kept) takes tiles.readoutDecodeFused.
++/// Whether a target decode pass (17..256 rows, nothing kept) takes tiles.readoutDecodeFused.
+ pub fn decodeFused(pass: anytype, hc_w: wt.HcW, n: usize) bool {
+     return pass.k.hc_decode_fuse and pass.k.native_lane.clusters and !pass.hooks.prompt and
+-        pass.m.layers.len > 1 and n >= 48 and n <= 256 and tiles.nativeDecodeFused(hc_w);
++        pass.m.layers.len > 1 and n >= 17 and n <= 256 and tiles.nativeDecodeFused(hc_w);
+ }
+ 
+ /// Whether hc_w's read-out takes its normed rows from the writeback: native, nothing kept, 64 rows or more, unfused.
+@@ -202,7 +202,7 @@ test "fused read-out: on takes the tiles from 768 rows and 0 keeps the five laun
+     try std.testing.expect(!promptFused(decode, hc_w, 3072));
+ }
+ 
+-test "decode fused MXFP8 read-out takes 48..256 target decode rows on sm_90+ and skips head, prompt, <48, >256 or disabled" {
++test "decode fused MXFP8 read-out takes 17..256 target decode rows on sm_90+ and skips head, prompt, <17, >256 or disabled" {
+     const cuda = @import("cuda");
+     const zero: cuda.DeviceBuffer = .{ .d = undefined, .ptr = 0, .len = 0 };
+     const down_w: cuda.qmmf.Weight = .{ .mode = .mxfp8, .codes = 0, .scales = 0, .scale = 1.0, .n = low + streams, .k = wide, .npad = @intCast(cuda.nvfp4.padded(low + streams)) };
+@@ -227,7 +227,9 @@ test "decode fused MXFP8 read-out takes 48..256 target decode rows on sm_90+ and
+     const no_cl = Pass{ .k = .{ .hc_decode_fuse = true, .native_lane = .{ .clusters = false } }, .hooks = .{ .prompt = false }, .m = .{ .layers = &two_layers } };
+     const prompt = Pass{ .k = .{ .hc_decode_fuse = true, .native_lane = .{ .clusters = true } }, .hooks = .{ .prompt = true }, .m = .{ .layers = &two_layers } };
+     try std.testing.expect(!decodeFused(ok, hc_w, 1));
+-    try std.testing.expect(!decodeFused(ok, hc_w, 32));
++    try std.testing.expect(!decodeFused(ok, hc_w, 16));
++    try std.testing.expect(decodeFused(ok, hc_w, 17));
++    try std.testing.expect(decodeFused(ok, hc_w, 32));
+     try std.testing.expect(decodeFused(ok, hc_w, 48));
+     try std.testing.expect(decodeFused(ok, hc_w, 64));
+     try std.testing.expect(decodeFused(ok, hc_w, 256));
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index a4798bdc8d..40543beb29 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -164,7 +164,7 @@ pub const Hooks = struct {
+ 
+ /// Rows a layer's pending-row log holds, and the pending count past which a chain stores its state in place.
+ pub const late_rows: usize = 48;
+-pub const late_store: usize = 8;
++pub const late_store: usize = 40;
+ /// One log row of a layer: k [nk, dk], v [nv, dv], decay and beta [nv, 2], fp32.
+ pub const late_row_bytes: usize = (gdn.nk * gdn.dk + gdn.nv * gdn.dv + gdn.nv * 2) * 4;
+ 
+diff --git a/zig/src/families/flashnext/cuda_chunk.zig b/zig/src/families/flashnext/cuda_chunk.zig
+index fee2cd4b4e..8f479c91cf 100644
+--- a/zig/src/families/flashnext/cuda_chunk.zig
++++ b/zig/src/families/flashnext/cuda_chunk.zig
+@@ -12,8 +12,8 @@ pub fn chunkRows() !usize {
+     return parseChunk(@import("sys").environment.rawText("TF_FLASHNEXT_CHUNK"));
+ }
+ 
+-/// A pass's rows on a server of one stream: no request waits on a pass there, and this takes most of 16,384's gain.
+-pub const lone_rows: usize = 8192;
++/// A pass's rows on a server of one stream: no request waits on a pass there, fits 8K prompts in 1 pass & 32K in 3.
++pub const lone_rows: usize = 12288;
+ 
+ /// TF_FLASHNEXT_CHUNK_SOLO's rows: unset or blank, `lone_rows` when `lone`, else `busy` (off); below `busy`, refused.
+ pub fn parseSolo(v: ?[]const u8, busy: usize, lone: bool) !usize {
+@@ -61,7 +61,7 @@ test "TF_FLASHNEXT_CHUNK_SOLO is off unset, takes the busy chunk to the largest
+ 
+ test "a server of one stream takes the larger pass unless the variable or a larger busy chunk says otherwise" {
+     try std.testing.expectEqual(lone_rows, try parseSolo(null, 1536, true));
+-    try std.testing.expectEqual(@as(usize, 8192), try parseSolo("", 1536, true));
++    try std.testing.expectEqual(lone_rows, try parseSolo("", 1536, true));
+     try std.testing.expectEqual(@as(usize, 1536), try parseSolo("1536", 1536, true));
+     try std.testing.expectEqual(@as(usize, 16384), try parseSolo(null, 16384, true));
+ }
+diff --git a/zig/src/families/flashnext/cuda_dflash_frame.zig b/zig/src/families/flashnext/cuda_dflash_frame.zig
+index 3ef0c6e0a4..8e0423e255 100644
+--- a/zig/src/families/flashnext/cuda_dflash_frame.zig
++++ b/zig/src/families/flashnext/cuda_dflash_frame.zig
+@@ -22,7 +22,7 @@ pub const lp_words = 43;
+ pub const Segment = extern struct { ring: u64, begin: i64, position: i64 };
+ 
+ /// The qwen35_draft kernels (tf_q35d_*) the passes launch.
+-pub const Fns = struct { dyn_conv_batch: cuda.Function, qkv_norm_rope_batch: cuda.Function, attn_partial: cuda.Function, attn_merge: cuda.Function, mask_rows: cuda.Function, select_chain: cuda.Function, embed_rms: cuda.Function, dyn_conv_rms_batch: cuda.Function, dyn_conv_mask_rms_batch: cuda.Function, attn_fused: cuda.Function };
++pub const Fns = struct { dyn_conv_batch: cuda.Function, qkv_norm_rope_batch: cuda.Function, attn_partial: cuda.Function, attn_merge: cuda.Function, mask_rows: cuda.Function, select_chain: cuda.Function, embed_rms: cuda.Function, dyn_conv_rms_batch: cuda.Function, dyn_conv_mask_rms_batch: cuda.Function, attn_fused: cuda.Function, attn_gqa_fused: cuda.Function };
+ 
+ /// A pruned head: the MTP head's proposal rows and their vocabulary ids (top-k ids index `ids`).
+ pub const Pruned = struct { w: Projection, ids: []const u32 };
+@@ -160,6 +160,10 @@ fn attention(d: anytype, rows: usize, layer: usize, block_rows: usize) !void {
+     const c = d.c;
+     const b = d.b;
+     if (d.fused) {
++        if (c.heads == c.kv_heads * 8 and rows * c.kv_heads >= 48) {
++            try run(d, d.fns.attn_gqa_fused, .{ rows, c.kv_heads, 1 }, 256, .{ b.q, b.kb, b.vb, b.segments, cint(block_rows), cint(c.heads), cint(c.kv_heads), cint(c.ringRows()), cint(c.window), cint(layer), cint(@intFromBool(c.causal)), b.att });
++            return;
++        }
+         try run(d, d.fns.attn_fused, .{ rows, c.heads, 1 }, 128, .{ b.q, b.kb, b.vb, b.segments, cint(block_rows), cint(c.heads), cint(c.kv_heads), cint(c.ringRows()), cint(c.window), cint(layer), cint(@intFromBool(c.causal)), b.att });
+         return;
+     }
+diff --git a/zig/src/families/flashnext/cuda_exl3.zig b/zig/src/families/flashnext/cuda_exl3.zig
+index 568ae0c922..6ade5720fd 100644
+--- a/zig/src/families/flashnext/cuda_exl3.zig
++++ b/zig/src/families/flashnext/cuda_exl3.zig
+@@ -271,13 +271,63 @@ pub const OwnedProj = struct {
+                 }
+                 if (pfd_cnt > 0) {
+                     if (m >= 256 and kit.mx_enabled and (out_dtype == .bf16 or out_dtype == .f32) and self.k % 128 == 0) {
++                        const allow_bf16 = m >= 384;
++                        // Batch same-path EXL3 parts sharing x in pairs (e.g. GDN Q+K, V+Z; attn K+V) to halve x DRAM reads.
++                        var mx_idx: [max_parts]usize = undefined;
++                        var mx_cnt: usize = 0;
++                        var bf_idx: [max_parts]usize = undefined;
++                        var bf_cnt: usize = 0;
++                        var fb_idx: [max_parts]usize = undefined;
++                        var fb_cnt: usize = 0;
+                         for (pfd_idx[0..pfd_cnt]) |pi| {
+                             const p = self.parts[pi];
+-                            const allow_bf16 = m >= 384;
+-                            if (!(try kit.runMxfp8Part(stream, p.exl3.?, x, m, out + p.off * elem, self.n, out_dtype, true, allow_bf16))) {
+-                                try kit.runPfd(stream, p.exl3.?, x, m, out + p.off * elem, self.n, out_dtype);
++                            const w = p.exl3.?;
++                            if (w.k % 128 == 0 and w.n % 128 == 0) {
++                                if ((w.n >= 4096 or (w.k >= 4096 and w.n >= 2048)) and out_dtype == .bf16) {
++                                    mx_idx[mx_cnt] = pi;
++                                    mx_cnt += 1;
++                                } else if (allow_bf16) {
++                                    bf_idx[bf_cnt] = pi;
++                                    bf_cnt += 1;
++                                } else {
++                                    fb_idx[fb_cnt] = pi;
++                                    fb_cnt += 1;
++                                }
++                            } else {
++                                fb_idx[fb_cnt] = pi;
++                                fb_cnt += 1;
+                             }
+                         }
++                        var mi: usize = 0;
++                        while (mi + 1 < mx_cnt) : (mi += 2) {
++                            const p0 = self.parts[mx_idx[mi]];
++                            const p1 = self.parts[mx_idx[mi + 1]];
++                            if (!(try kit.runMxfp8Pair(stream, p0.exl3.?, p1.exl3.?, x, m, out + p0.off * elem, out + p1.off * elem, self.n, out_dtype))) {
++                                if (!(try kit.runMxfp8Part(stream, p0.exl3.?, x, m, out + p0.off * elem, self.n, out_dtype, true, allow_bf16))) try kit.runPfd(stream, p0.exl3.?, x, m, out + p0.off * elem, self.n, out_dtype);
++                                if (!(try kit.runMxfp8Part(stream, p1.exl3.?, x, m, out + p1.off * elem, self.n, out_dtype, true, allow_bf16))) try kit.runPfd(stream, p1.exl3.?, x, m, out + p1.off * elem, self.n, out_dtype);
++                            }
++                        }
++                        if (mi < mx_cnt) {
++                            const p0 = self.parts[mx_idx[mi]];
++                            if (!(try kit.runMxfp8Part(stream, p0.exl3.?, x, m, out + p0.off * elem, self.n, out_dtype, true, allow_bf16))) try kit.runPfd(stream, p0.exl3.?, x, m, out + p0.off * elem, self.n, out_dtype);
++                        }
++                        var bi: usize = 0;
++                        while (bi + 1 < bf_cnt) : (bi += 2) {
++                            const p0 = self.parts[bf_idx[bi]];
++                            const p1 = self.parts[bf_idx[bi + 1]];
++                            if (!(try kit.runBf16Pair(stream, p0.exl3.?, p1.exl3.?, x, m, out + p0.off * elem, out + p1.off * elem, self.n, self.n, out_dtype))) {
++                                if (!(try kit.runMxfp8Part(stream, p0.exl3.?, x, m, out + p0.off * elem, self.n, out_dtype, false, true))) try kit.runPfd(stream, p0.exl3.?, x, m, out + p0.off * elem, self.n, out_dtype);
++                                if (!(try kit.runMxfp8Part(stream, p1.exl3.?, x, m, out + p1.off * elem, self.n, out_dtype, false, true))) try kit.runPfd(stream, p1.exl3.?, x, m, out + p1.off * elem, self.n, out_dtype);
++                            }
++                        }
++                        if (bi < bf_cnt) {
++                            const p0 = self.parts[bf_idx[bi]];
++                            if (!(try kit.runMxfp8Part(stream, p0.exl3.?, x, m, out + p0.off * elem, self.n, out_dtype, false, true))) try kit.runPfd(stream, p0.exl3.?, x, m, out + p0.off * elem, self.n, out_dtype);
++                        }
++                        for (fb_idx[0..fb_cnt]) |pi| {
++                            const p = self.parts[pi];
++                            try kit.runPfd(stream, p.exl3.?, x, m, out + p.off * elem, self.n, out_dtype);
++                        }
+                     } else {
+                         for (pfd_idx[0..pfd_cnt]) |pi| {
+                             const p = self.parts[pi];
+@@ -701,7 +751,9 @@ pub const Kit = struct {
+     fn_pf_dn_f32: cuda.Function,
+     fn_pf_dn_s64: cuda.Function,
+     fn_bf16_to_mxfp8: cuda.Function,
++    fn_bf16_to_mxfp8_2: cuda.Function,
+     fn_bf16_rot_in: cuda.Function,
++    fn_bf16_rot_in_2: cuda.Function,
+     fn_deq_k10: cuda.Function,
+     fn_deq_k12: cuda.Function,
+     fn_deq_bf16_k10: cuda.Function,
+@@ -803,7 +855,9 @@ pub const Kit = struct {
+         kit.fn_pf_dn_f32 = try kit.mod_fn_moe.function("fn_x3_pf_dn_f32");
+         kit.fn_pf_dn_s64 = try kit.mod_fn_moe.function("fn_x3_pf_dn_s64");
+         kit.fn_bf16_to_mxfp8 = try kit.mod_fn_moe.function("fn_bf16_to_mxfp8");
++        kit.fn_bf16_to_mxfp8_2 = try kit.mod_fn_moe.function("fn_bf16_to_mxfp8_2");
+         kit.fn_bf16_rot_in = try kit.mod_fn_moe.function("fn_bf16_rot_in");
++        kit.fn_bf16_rot_in_2 = try kit.mod_fn_moe.function("fn_bf16_rot_in_2");
+         kit.fn_deq_k10 = try kit.mod_fn_moe.function("fn_x3_dequant_lanes_mxfp8_k10");
+         try kit.fn_deq_k10.allowDynamicShared(mx_deq_smem);
+         kit.fn_deq_k12 = try kit.mod_fn_moe.function("fn_x3_dequant_lanes_mxfp8_k12");
+@@ -972,6 +1026,28 @@ pub const Kit = struct {
+         buf.* = next;
+     }
+ 
++    /// Pre-allocate MXFP8 prefill buffers and warm cuBLASLt heuristics at startup so cold TTFT avoids alloc/sync stalls.
++    pub fn preallocPrefill(kit: *Kit, stream: cuda.Stream, rows: usize, slots: usize) !void {
++        if (!kit.mx_enabled or rows < 256) return;
++        const m_pad = ((rows + 127) / 128) * 128;
++        const pairs = rows * slots;
++        try ensureBuf(kit.d, stream, &kit.mx_x_fp8, @max(m_pad * wt.out_k, 2 * rows * wt.dims * 2));
++        try ensureBuf(kit.d, stream, &kit.mx_x_sc, @max(m_pad * (wt.out_k >> 5), 2 * m_pad * (wt.dims >> 5)));
++        try ensureBuf(kit.d, stream, &kit.mx_xg_fp8, pairs * wt.dims);
++        try ensureBuf(kit.d, stream, &kit.mx_xg_sc, pairs * (wt.dims >> 5));
++        try ensureBuf(kit.d, stream, &kit.mx_xu_fp8, pairs * wt.dims);
++        try ensureBuf(kit.d, stream, &kit.mx_xu_sc, pairs * (wt.dims >> 5));
++        try ensureBuf(kit.d, stream, &kit.mx_act_fp8, pairs * wt.moe_w);
++        try ensureBuf(kit.d, stream, &kit.mx_act_sc, pairs * (wt.moe_w >> 5));
++        try ensureBuf(kit.d, stream, &kit.mx_inv_pos, pairs * 4);
++        // Warm cuBLASLt internal caches/heuristics for primary prefill chunk shapes.
++        _ = kit.getMxPlan(rows, 8192, wt.dims, 8192, .bf16);
++        _ = kit.getMxPlan(rows, 4096, wt.dims, 4096, .bf16);
++        _ = kit.getMxPlan(rows, wt.dims, wt.out_k, wt.dims, .bf16);
++        _ = kit.getBf16Plan(rows, wt.moe_w, wt.dims, wt.moe_w, .bf16);
++        _ = kit.getBf16Plan(rows, wt.dims, wt.moe_w, wt.dims, .f32);
++    }
++
+     pub fn quantXSwzRot(kit: *Kit, stream: cuda.Stream, x: u64, suh: u64, m: usize, k: usize) !void {
+         const m_pad = ((m + 127) / 128) * 128;
+         const sc_bytes = m_pad * (k >> 5);
+@@ -1161,6 +1237,142 @@ pub const Kit = struct {
+         return true;
+     }
+ 
++    /// Run two MXFP8 EXL3 parts sharing x (e.g. GDN V+Z) with a single read of x.
++    pub fn runMxfp8Pair(
++        kit: *Kit,
++        stream: cuda.Stream,
++        w0: cuda.exl3.Weight,
++        w1: cuda.exl3.Weight,
++        x: u64,
++        m: usize,
++        out0: u64,
++        out1: u64,
++        o_stride: usize,
++        out_dtype: cuda.exl3.DType,
++    ) !bool {
++        if (w0.k != w1.k or w0.k % 128 != 0 or w0.n % 128 != 0 or w1.n % 128 != 0 or out_dtype != .bf16) return false;
++        const k: usize = w0.k;
++        if (kit.getMxPlan(m, w0.n, k, o_stride, out_dtype) == null) return false;
++        if (kit.getMxPlan(m, w1.n, k, o_stride, out_dtype) == null) return false;
++        const m_pad = ((m + 127) / 128) * 128;
++        const fp8_each = m_pad * k;
++        const sc_each = m_pad * (k >> 5);
++        try ensureBuf(kit.d, stream, &kit.mx_x_fp8, 2 * fp8_each);
++        try ensureBuf(kit.d, stream, &kit.mx_x_sc, 2 * sc_each);
++        const max_n = @max(w0.n, w1.n);
++        try ensureBuf(kit.d, stream, &kit.mx_w_fp8, max_n * k);
++        try ensureBuf(kit.d, stream, &kit.mx_w_sc, max_n * (k >> 5));
++        {
++            var qa: cuda.Args = .{};
++            qa.add(x);
++            qa.add(w0.suh);
++            qa.add(w1.suh);
++            qa.add(kit.mx_x_fp8.ptr);
++            qa.add(kit.mx_x_sc.ptr);
++            qa.add(kit.mx_x_fp8.ptr + fp8_each);
++            qa.add(kit.mx_x_sc.ptr + sc_each);
++            qa.add(@as(c_int, @intCast(m)));
++            qa.add(@as(c_int, @intCast(k)));
++            try cuda.launch.launch(kit.fn_bf16_to_mxfp8_2, .{
++                .grid = .{ .x = @intCast(k >> 7), .y = @intCast(m_pad / 8), .z = 1 },
++                .block = .{ .x = 256, .y = 1, .z = 1 },
++            }, stream, &qa);
++        }
++        const ws = [2]cuda.exl3.Weight{ w0, w1 };
++        const outs = [2]u64{ out0, out1 };
++        inline for (0..2) |idx| {
++            const w = ws[idx];
++            const plan = kit.getMxPlan(m, w.n, k, o_stride, out_dtype) orelse return false;
++            const st = bdense.strides(k, w.halves);
++            const deq_fn = switch (w.halves) {
++                10 => kit.fn_deq_k10,
++                12 => kit.fn_deq_k12,
++                else => return false,
++            };
++            var da: cuda.Args = .{};
++            da.add(w.trellis);
++            da.add(@as(c_longlong, @intCast(st[0])));
++            da.add(@as(c_longlong, @intCast(st[1])));
++            da.add(w.suh);
++            da.add(w.svh);
++            da.add(kit.mx_w_fp8.ptr);
++            da.add(kit.mx_w_sc.ptr);
++            da.add(@as(c_int, @intCast(k)));
++            da.add(@as(c_int, @intCast(w.n)));
++            try cuda.launch.launch(deq_fn, .{
++                .grid = .{ .x = @intCast(w.n >> 7), .y = @intCast(k >> 7), .z = 1 },
++                .block = .{ .x = 256, .y = 1, .z = 1 },
++                .shared = mx_deq_smem,
++            }, stream, &da);
++            try plan.run(kit.mx_x_fp8.ptr + idx * fp8_each, kit.mx_x_sc.ptr + idx * sc_each, kit.mx_w_fp8.ptr, kit.mx_w_sc.ptr, outs[idx], kit.lt_ws.ptr, kit.lt_ws.len, stream.handle);
++        }
++        return true;
++    }
++
++    /// Run two BF16 cuBLASLt EXL3 parts sharing x (shared gate+up, attn K+V, GDN Q+K) with a single read of x.
++    pub fn runBf16Pair(
++        kit: *Kit,
++        stream: cuda.Stream,
++        w0: cuda.exl3.Weight,
++        w1: cuda.exl3.Weight,
++        x: u64,
++        m: usize,
++        out0: u64,
++        out1: u64,
++        o_stride0: usize,
++        o_stride1: usize,
++        out_dtype: cuda.exl3.DType,
++    ) !bool {
++        if (w0.k != w1.k or w0.k % 128 != 0 or w0.n % 128 != 0 or w1.n % 128 != 0) return false;
++        const k: usize = w0.k;
++        if (kit.getBf16Plan(m, w0.n, k, o_stride0, out_dtype) == null) return false;
++        if (kit.getBf16Plan(m, w1.n, k, o_stride1, out_dtype) == null) return false;
++        const x_each = m * k * 2;
++        try ensureBuf(kit.d, stream, &kit.mx_x_fp8, 2 * x_each);
++        try ensureBuf(kit.d, stream, &kit.mx_w_fp8, @max(w0.n, w1.n) * k * 2);
++        {
++            var ra: cuda.Args = .{};
++            ra.add(x);
++            ra.add(w0.suh);
++            ra.add(w1.suh);
++            ra.add(kit.mx_x_fp8.ptr);
++            ra.add(kit.mx_x_fp8.ptr + x_each);
++            ra.add(@as(c_int, @intCast(m)));
++            ra.add(@as(c_int, @intCast(k)));
++            try cuda.launch.launch(kit.fn_bf16_rot_in_2, .{
++                .grid = .{ .x = @intCast(k >> 7), .y = @intCast((m + 7) / 8), .z = 1 },
++                .block = .{ .x = 256, .y = 1, .z = 1 },
++            }, stream, &ra);
++        }
++        const ws = [2]cuda.exl3.Weight{ w0, w1 };
++        const outs = [2]u64{ out0, out1 };
++        const strides = [2]usize{ o_stride0, o_stride1 };
++        inline for (0..2) |idx| {
++            const w = ws[idx];
++            const plan = kit.getBf16Plan(m, w.n, k, strides[idx], out_dtype) orelse return false;
++            const st = bdense.strides(k, w.halves);
++            const deq_bf = switch (w.halves) {
++                10 => kit.fn_deq_bf16_k10,
++                12 => kit.fn_deq_bf16_k12,
++                else => return false,
++            };
++            var da: cuda.Args = .{};
++            da.add(w.trellis);
++            da.add(@as(c_longlong, @intCast(st[0])));
++            da.add(@as(c_longlong, @intCast(st[1])));
++            da.add(w.svh);
++            da.add(kit.mx_w_fp8.ptr);
++            da.add(@as(c_int, @intCast(k)));
++            try cuda.launch.launch(deq_bf, .{
++                .grid = .{ .x = @intCast(w.n >> 7), .y = @intCast(k >> 7), .z = 1 },
++                .block = .{ .x = 256, .y = 1, .z = 1 },
++                .shared = mx_deq_smem,
++            }, stream, &da);
++            try plan.run(1.0, kit.mx_w_fp8.ptr, kit.mx_x_fp8.ptr + idx * x_each, 0.0, outs[idx], kit.lt_ws.ptr, kit.lt_ws.len, stream.handle);
++        }
++        return true;
++    }
++
+     fn ensurePfXh(kit: *Kit, need: usize) !void {
+         if (kit.pf_xh.len >= need) return;
+         const buf = try cuda.DeviceBuffer.alloc(kit.d, need);
+@@ -1245,6 +1457,9 @@ pub const Kit = struct {
+         const wu = pu.exl3.?;
+         if (m >= 384 and (wg.halves == 12 or wg.halves == 10) and (wu.halves == 12 or wu.halves == 10) and pg.lanes and pu.lanes) {
+             if (kit.mx_enabled and pg.k % 128 == 0) {
++                if (pg.n < 4096 and pg.k < 4096 and pu.n < 4096 and pu.k < 4096) {
++                    if (try kit.runBf16Pair(stream, wg, wu, x, m, out_g, out_u, pg.n, pu.n, .bf16)) return;
++                }
+                 if (!(try kit.runMxfp8Part(stream, wg, x, m, out_g, pg.n, .bf16, true, true))) try kit.runPfd(stream, wg, x, m, out_g, pg.n, .bf16);
+                 if (!(try kit.runMxfp8Part(stream, wu, x, m, out_u, pu.n, .bf16, true, true))) try kit.runPfd(stream, wu, x, m, out_u, pu.n, .bf16);
+                 return;
+@@ -1657,8 +1872,9 @@ pub const Kit = struct {
+                 da.add(@as(c_int, @intCast(rows)));
+                 da.add(@as(c_int, @intCast(slots)));
+             }
++            const cb_shift: u3 = if (rows > 10240) 0 else if (rows > 5120) 1 else 2;
+             try cuda.launch.launch(if (s64) kit.fn_pf_dn_mxfp8_coop_s64 else kit.fn_pf_dn_mxfp8_coop_f32, .{
+-                .grid = if (s64) .{ .x = @intCast(nx * 4), .y = @intCast(l.dims / 512), .z = 1 } else .{ .x = @intCast(l.dims / 128), .y = @intCast(nx), .z = 1 },
++                .grid = if (s64) .{ .x = @intCast(nx << cb_shift), .y = @intCast((l.dims / 128) >> cb_shift), .z = 1 } else .{ .x = @intCast(l.dims / 128), .y = @intCast(nx), .z = 1 },
+                 .block = .{ .x = 512, .y = 1, .z = 1 },
+                 .shared = pf_coop_dn_smem,
+             }, stream, &da);
+@@ -1924,7 +2140,7 @@ pub const Kit = struct {
+                 var members: u64 = undefined;
+                 var std_mode: c_int = 0;
+ 
+-                const use_sk1 = !planned and !use_fused_group and rows >= 32;
++                const use_sk1 = !planned and !use_fused_group and rows >= 16;
+                 const dec_tile: usize = 16;
+ 
+                 if (use_fused_group) {
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index 3c75dc9bf3..4cf492471e 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -210,7 +210,7 @@ pub const Glue = struct {
+         try g.f.chunks_one.allowDynamicShared(oneSmem());
+         try g.f.fused.allowDynamicShared(oneSmem());
+         try g.f.chunks_ahead_paged.allowDynamicShared(chunkSmem(2));
+-        try g.f.chunks_lanes.allowDynamicShared(chunkSmem(2));
++        try g.f.chunks_lanes.allowDynamicShared(oneSmem());
+         try g.f.chunks_one_paged.allowDynamicShared(oneSmem());
+         try g.f.fused_paged.allowDynamicShared(oneSmem());
+         try g.f.fused_g8.allowDynamicShared(g8Smem());
+@@ -391,7 +391,7 @@ pub const Glue = struct {
+         ints(&a, &.{ wt.q_heads, kv, group, 512, wt.nch });
+         a.add(@as(f32, 0.0625));
+         ints(&a, &.{ wt.index_idw, 1 });
+-        try go(g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, chunkSmem(2), &a);
++        try go(g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, oneSmem(), &a);
+     }
+ 
+     /// attnMerge (sparse) over the round's rows.
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 051b6dfd0c..5aa45cf93a 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -100,6 +100,9 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     errdefer if (own.vision) |v| v.deinit();
+     // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)
+     _ = try own.engine.reserve(@max(@min(o.context, own.engine.chunk), if (o.slide) @as(usize, @import("cuda_train.zig").pack_rows) else 0));
++    if (own.engine.batch_k.exl3) |xkit| {
++        if (own.engine.chunk >= 2048) try xkit.preallocPrefill(own.stream, @min(o.context, own.engine.chunk), own.engine.widths.slots());
++    }
+     // --drafter: DFlash2 beside the head, a stream's round drafting with either; TF_FLASHNEXT_DRAFTS=0: DFlash2 alone
+     const paired = dflash != null and try @import("sys").environment.read(?usize, "TF_FLASHNEXT_DRAFTS", null) != @as(?usize, 0);
+     if (dflash) |c| try @import("cuda_dflash_open.zig").attach(own, gpa, driver, c, paired);
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index 47c564091c..462a5aebcc 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -38,6 +38,19 @@ pub fn argmax(raw: []const u8) u32 {
+     }
+     return @intCast(at);
+ }
++/// `n` uninitialized device buffers (for KV/index caches always written before read, matching `clearSeq`).
++pub fn allocs(gpa: std.mem.Allocator, driver: *cuda.Driver, n: usize, len: usize) ![]cuda.DeviceBuffer {
++    const Plain = struct {
++        driver: *cuda.Driver,
++        len: usize,
++        fn make(p: @This()) !cuda.DeviceBuffer {
++            return cuda.DeviceBuffer.alloc(p.driver, p.len);
++        }
++        fn fill(_: @This(), _: *cuda.DeviceBuffer) !void {}
++    };
++    return made(cuda.DeviceBuffer, gpa, n, Plain{ .driver = driver, .len = len });
++}
++
+ /// `n` zeroed buffers, the fill on the compute stream: a legacy-stream memset returns before it lands.
+ pub fn zeros(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, n: usize, len: usize) ![]cuda.DeviceBuffer {
+     const Zeroed = struct {
+@@ -333,10 +346,10 @@ pub const Engine = struct {
+         seq.logits = try e.gpa.alloc(u8, vocab * 2);
+         seq.conv = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.convBytes(e.heads));
+         seq.state = try zeros(e.gpa, e.driver, e.stream.*, linear_n, sizes.stateBytes(e.heads));
+-        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytes(cap, e.heads));
+-        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.kvBytes(cap, e.heads));
+-        seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.indexBytes(cap));
+-        seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try zeros(e.gpa, e.driver, e.stream.*, attn_n, pooledBytes(cap));
++        seq.kc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .key) else try allocs(e.gpa, e.driver, attn_n, sizes.kvBytes(cap, e.heads));
++        seq.vc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .value) else try allocs(e.gpa, e.driver, attn_n, sizes.kvBytes(cap, e.heads));
++        seq.ikc = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .index) else try allocs(e.gpa, e.driver, attn_n, sizes.indexBytes(cap));
++        seq.pooled = if (seq.paged) |*p| try p.views(e.gpa, e.driver, .pooled) else try allocs(e.gpa, e.driver, attn_n, pooledBytes(cap));
+         seq.tail = try cuda.DeviceBuffer.alloc(e.driver, ple_tail_n * wide * 2);
+         try seq.tail.fill8(0, e.stream.handle);
+         return seq;
+diff --git a/zig/src/families/flashnext/cuda_sequence_completion_test.zig b/zig/src/families/flashnext/cuda_sequence_completion_test.zig
+index 6e708c9186..b41b860c86 100644
+--- a/zig/src/families/flashnext/cuda_sequence_completion_test.zig
++++ b/zig/src/families/flashnext/cuda_sequence_completion_test.zig
+@@ -113,7 +113,7 @@ test "Flash Next completion: allocation refusals drain fills before every constr
+ 
+ test "Flash Next completion: failed asynchronous fill and an interrupted prefill both drain before release" {
+     if (@import("cuda").kernels.flashnext_shape != .flash) return error.SkipZigTest; // a Flash fixture
+-    for ([_]usize{ 1, 37, 73, 121 }) |fail_fill| {
++    for ([_]usize{ 1, 37, 72, 73 }) |fail_fill| {
+         var d = Fake.init(0, fail_fill);
+         var stream: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(326) };
+         var e: prompt.Engine = undefined;
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index e6b99eecc3..3325017c96 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -284,7 +284,7 @@ pub fn readoutDecodeFused(k: *const Kernels, stream: cuda.Stream, s: *Scratch, h
+     for ([_]u64{ h, pss, hc_w.scale.ptr, down.codes, down.scales, act, inj }) |v| a.add(v);
+     for ([_]usize{ n, down.n, down.k, dims, dims / 256, low, hc_w.has_inj }) |v| a.add(cint(v));
+     a.add(eps);
+-    if (n >= 64 and down.npad % 64 == 0) {
++    if (n >= 33 and down.npad % 64 == 0) {
+         try cuda.launch.launch(k.tiles.hcn_dec_down_n64, .{
+             .grid = .{ .x = @intCast(cdiv(n, 32) * cdiv(down.n, 64)), .y = 1, .z = 4 },
+             .block = .{ .x = 256 },
+@@ -301,7 +301,7 @@ pub fn readoutDecodeFused(k: *const Kernels, stream: cuda.Stream, s: *Scratch, h
+             .pdl = pdl,
+         }, stream, &a);
+     }
+-    const use_up3 = n > 96 and up.prescale_ok;
++    const use_up3 = n > 48 and up.prescale_ok;
+     const fu = if (use_up3) k.tiles.hcn_dec_up3[@intFromBool(low == 320)] else k.tiles.hcn_dec_up[idx][@intFromBool(low == 320)];
+     const mt = if (use_up3) @as(usize, 3) else tk.hcn_dec_up_mt[idx];
+     var b: cuda.Args = .{};
+-- 
+2.56.0
+

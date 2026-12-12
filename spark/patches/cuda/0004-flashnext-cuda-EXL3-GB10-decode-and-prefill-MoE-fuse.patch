@@ -1,0 +1,1453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:48:59 +0700
+Subject: [PATCH] flashnext(cuda): EXL3 GB10 decode and prefill MoE (fused
+ ld_epi, s64 reduction, topkPlanR8, pfdense_k10)
+
+- Decode MoE (flashnext_exl3_moe.cu): add 16B uint4 PD=2 grouped gate/up
+  and down kernels with fused FP32 SwiGLU (__fmul_rn before fwht128 for
+  bit-exactness) and direct SMEM->y down epilogue (zero global Z), 8-warp
+  routed-only BF16->(xg,xu) rotation (fn_x3_rot_in_2), and fused group+rot
+  fallback (fn_x3_group_rot).
+- Decode routing: enable tf_route_topk_plan_r8 fusion for EXL3 n<=8
+  single-rank decode and parallel router.route for n>8.
+- Prefill MoE s64 reduction: add fn_x3_s64_init and 2-CTA/SM BM=64 1-load
+  shuffle down kernel fn_x3_pf_dn_s64 using deterministic 2^14 fixed-point
+  packed 2x32-bit reduction, unlocking fn_hcn_mxfp8_wb_down_moe_s64_bm32.
+- Prefill dense: enable exl3_block_pfdense_k10 for 5-bit MTP projections
+  and 1-shot tmp slicing for BF16 stitched projections.
+---
+ zig/build/cuda_kernels.zig                    |   2 +
+ zig/kernels/cuda/flashnext_exl3_moe.cu        | 633 ++++++++++++++++++
+ zig/src/cuda/kernels.zig                      |   2 +
+ zig/src/families/flashnext/cuda_exl3.zig      | 521 ++++++++++++--
+ .../families/flashnext/cuda_moe_native.zig    |  24 +-
+ 5 files changed, 1122 insertions(+), 60 deletions(-)
+ create mode 100644 zig/kernels/cuda/flashnext_exl3_moe.cu
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 7efbaca587..bbfbf62677 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -219,8 +219,10 @@ pub const kernels = [_]Kernel{
+     .{ .name = "exl3_block_x3seg", .src = "exl3_block/x3seg", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+     .{ .name = "exl3_block_dense3", .src = "exl3_block/dense3", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+     .{ .name = "exl3_block_lin2", .src = "exl3_block/lin2", .min_sm = 90, .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
++    .{ .name = "exl3_block_pfdense_k10", .src = "exl3_block/pfdense_k10", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+     .{ .name = "exl3_block_pfdense_k12", .src = "exl3_block/pfdense_k12", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+     .{ .name = "exl3_block_pfdense_k16", .src = "exl3_block/pfdense_k16", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
++    .{ .name = "flashnext_exl3_moe", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+     // TFQ3 dense 3/4/5-bit 2D-AffineCoset + FWHT-128.
+     .{ .name = "tfq3", .flags = &.{ "-O3", "--use_fast_math" }, .min_sm = 80 },
+     // TFQ3 routed MoE 3/4/5-bit HeatAlloc kernels.
+diff --git a/zig/kernels/cuda/flashnext_exl3_moe.cu b/zig/kernels/cuda/flashnext_exl3_moe.cu
+new file mode 100644
+index 0000000000..bbb7da8700
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_exl3_moe.cu
+@@ -0,0 +1,633 @@
++// FlashNext EXL3 (K2=8, mul1) routed MoE kernels for GB10 (sm_121).
++// Bit-exact to exl3_experts / exl3_prompt:
++//   - fn_x3_rot_in_2:      8-warp fused BF16 -> (xg, xu) over routed slots only
++//   - fn_x3_group_rot:     1-launch fused group (E<=256, R<=8) + fn_x3_rot_in_2 (fallback when !planned)
++//   - fn_x3ld_epi_gu:      16B uint4 PD=2 grouped K2=8 gate+up + fused FP32 SwiGLU epilogue -> xd
++//   - fn_x3ld_epi_dn:      16B uint4 PD=2 grouped K2=8 down + fused SMEM->y epilogue (zero global Z)
++//   - fn_x3_s64_init:      pack shared expert FP32 output -> deterministic 2^14 fixed-point s64 layout
++//   - fn_x3_pf_gu:         2-CTA/SM BM=64 K2=8 prefill gate+up (1-load shuffle decode) -> xd
++//   - fn_x3_pf_dn_f32:     2-CTA/SM BM=64 K2=8 prefill down (1-load shuffle decode) -> s.y FP32
++//   - fn_x3_pf_dn_s64:     2-CTA/SM BM=64 K2=8 prefill down (1-load shuffle decode) -> red_add_p32x2 s64
++
++#include <cuda_fp16.h>
++#include <cuda_bf16.h>
++#include <cstdint>
++
++#include "exl3_block/experts_grouped.cuh"
++#include "common/cp_async.cuh"
++#include "common/qmm_frag.cuh"
++#include "common/fp_pairs.cuh"
++
++namespace fn_x3 {
++
++using tf_exl3::fwht128;
++using tf_exl3::HAD_SCALE;
++using tf_exl3x::cb_pair;
++using tf_exl3x::decode_tile;
++using tf_exl3x::Fmt;
++using tf_exl3x::LaneMap;
++using tf_exl3x::mma16816;
++using tf_common::cp16z;
++using tf_common::cp_commit;
++using tf_common::cp_wait;
++using qmm_frag::ldmatrix4;
++
++constexpr int MUL1 = 2;
++
++__device__ __forceinline__ void load4_bf16(const __nv_bfloat16* p, float (&v)[4]) {
++    const uint2 u = *reinterpret_cast<const uint2*>(p);
++    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
++    const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
++    v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
++}
++
++__device__ __forceinline__ void load4_f16(const half* p, float (&v)[4]) {
++    const uint2 u = *reinterpret_cast<const uint2*>(p);
++    const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
++    const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
++    v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
++}
++
++__device__ __forceinline__ void store4_f16(half* p, const float (&v)[4]) {
++    half2 a = __halves2half2(__float2half_rn(v[0]), __float2half_rn(v[1]));
++    half2 b = __halves2half2(__float2half_rn(v[2]), __float2half_rn(v[3]));
++    uint2 u;
++    u.x = *reinterpret_cast<uint32_t*>(&a);
++    u.y = *reinterpret_cast<uint32_t*>(&b);
++    *reinterpret_cast<uint2*>(p) = u;
++}
++
++// ---- 1. Routed MoE input rotation (single read of BF16 x -> xg, xu) ----
++
++__device__ __forceinline__ void rot_one_routed(const __nv_bfloat16* __restrict__ x, int x_stride,
++                                               const int* __restrict__ pick, const half* __restrict__ suh0,
++                                               const half* __restrict__ suh1, half* __restrict__ out0,
++                                               half* __restrict__ out1, int K, int slots, int topk, int E,
++                                               int item, int items, int lane) {
++    if (item >= items) return;
++    const int KB = K >> 7;
++    const int rp = item / KB, blk = item % KB;
++    const int r = rp / topk, s = rp % topk;
++    const int p = r * slots + s;
++    const int e = pick[p];
++    if (e < 0 || e >= E) return;
++    const int k = blk * 128 + 4 * lane;
++    float xv[4];
++    load4_bf16(x + (size_t)r * x_stride + k, xv);
++#pragma unroll
++    for (int m = 0; m < 2; ++m) {
++        float sc[4], v[4];
++        load4_f16((m ? suh1 : suh0) + (size_t)e * K + k, sc);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] = xv[j] * sc[j];
++        fwht128(v, lane);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
++        store4_f16((m ? out1 : out0) + (size_t)p * K + k, v);
++    }
++}
++
++// ---- 2. x3ld (16B uint4 PD=2, K2=8, NT=8, W=4) + fused gateup / SMEM->y down epilogue ----
++
++__device__ __forceinline__ uint4 ldg_v4(const uint32_t* p) {
++    return tf_common::ld_nc(reinterpret_cast<const uint4*>(p));
++}
++
++__device__ __forceinline__ uint32_t ldg_pair(const half* x, bool ok) {
++    uint32_t v = 0u;
++    if (ok) asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"(x));
++    return v;
++}
++
++__device__ __forceinline__ void ld_tiles_k8_pd2(const uint32_t* __restrict__ T, int NTILES, int kt0, int nkt, int nt0,
++                                                const half* __restrict__ X, int K, const int* rows_sh, uint32_t* stage,
++                                                int lane, float (&acc)[8][2][4]) {
++    constexpr int K2 = 8, NT = 8, PD = 2;
++    constexpr int TW = 32;  // 4 * K2
++    constexpr int NV = 2;   // (NT * TW + 127) / 128 = 2
++    const int g = lane >> 2, t = lane & 3;
++    const size_t kstride = (size_t)NTILES * TW;
++    const uint32_t* tp = T + ((size_t)kt0 * NTILES + nt0) * TW;
++
++    uint4 ring[PD][NV];
++    auto issue_w = [&](int d, int s) {
++        const uint32_t* src = tp + (size_t)s * kstride;
++        ring[d][0] = ldg_v4(src + 4 * lane);
++        ring[d][1] = ldg_v4(src + 128 + 4 * lane);
++    };
++    issue_w(0, 0);
++    issue_w(1, 1);
++
++    __syncthreads();  // rows_sh
++    const int r0 = rows_sh[g], r1 = rows_sh[g + 8];
++    const half* x0 = X + (size_t)(r0 < 0 ? 0 : r0) * K + 2 * t;
++    const half* x1 = X + (size_t)(r1 < 0 ? 0 : r1) * K + 2 * t;
++    uint32_t a_ring[PD][4];
++    auto issue_a = [&](int d, int s) {
++        const int k = (kt0 + s) * 16;
++        a_ring[d][0] = ldg_pair(x0 + k, r0 >= 0);
++        a_ring[d][1] = ldg_pair(x1 + k, r1 >= 0);
++        a_ring[d][2] = ldg_pair(x0 + k + 8, r0 >= 0);
++        a_ring[d][3] = ldg_pair(x1 + k + 8, r1 >= 0);
++    };
++    issue_a(0, 0);
++    issue_a(1, 1);
++
++    const LaneMap<K2> map(lane);
++    for (int kb = 0; kb < nkt; kb += PD) {
++#pragma unroll
++        for (int d = 0; d < PD; ++d) {
++            const int s = kb + d;
++            const bool more = s + PD < nkt;
++            __syncwarp();
++            *reinterpret_cast<uint4*>(stage + 4 * lane) = ring[d][0];
++            *reinterpret_cast<uint4*>(stage + 128 + 4 * lane) = ring[d][1];
++            if (more) issue_w(d, s + PD);
++            __syncwarp();
++            uint32_t w[NT][1];
++#pragma unroll
++            for (int i = 0; i < NT; ++i) w[i][0] = stage[i * 32 + lane];
++            uint32_t a[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) a[j] = a_ring[d][j];
++            if (more) issue_a(d, s + PD);
++#pragma unroll
++            for (int i = 0; i < NT; ++i) {
++                uint32_t b0[2], b1[2];
++                decode_tile<MUL1, K2>(w[i], map, lane, b0, b1);
++                mma16816(acc[i][0], a, b0);
++                mma16816(acc[i][1], a, b1);
++            }
++        }
++    }
++    __syncwarp();
++}
++
++struct LdEpiArgs {
++    const half* X0;
++    const half* X1;
++    const int64_t* TP0;
++    const int64_t* TP1;
++    const int* uids;      // std_mode=0: [nexp]; std_mode=1: [nexp, 3] (e, first, cnt)
++    const int* ucount;    // [1]
++    const int* members;   // std_mode=0: [nexp, maxm] row*32+slot; std_mode=1: flat p
++    float* Z;             // gateup: [2 * SK * P * N]; down: unused
++    const int* pick;      // [P]
++    const half* sv0;      // gateup: svh_g [E, N]; down: svh_d [E, N]
++    const half* sv1;      // gateup: svh_u [E, N]
++    const half* sd;       // gateup: suh_d [E, N]
++    half* xd;             // gateup: [P, N]
++    float* y;             // down: [P, N]
++    int* ticket;          // gateup: [nexp * MT * (N/128)], zeroed & self-reset
++    int K, N, P, SK, maxm, slots, E, std_mode;
++};
++
++template <int MODE>
++__device__ __forceinline__ void ld_epi_body(const LdEpiArgs& a) {
++    constexpr int W = 4, NT = 8;
++    const int u = blockIdx.x;
++    const int MT = a.std_mode ? 1 : (a.maxm + 15) / 16;
++    const int mtile = blockIdx.z % MT;
++    const int split = (blockIdx.z / MT) % a.SK;
++    const int mat = blockIdx.z / MT / a.SK;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++
++    const int cnt = __ldcg(a.ucount);
++    if (u >= cnt) return;
++    int e, first_row;
++    __shared__ int rows_sh[16];
++    __shared__ int last_sh;
++    __shared__ __align__(16) float red[W][16][NT * 16];
++
++    if (a.std_mode) {
++        e = __ldcg(a.uids + 3 * u);
++        if (e < 0 || e >= a.E) return;
++        const int first = __ldcg(a.uids + 3 * u + 1);
++        const int mcnt = __ldcg(a.uids + 3 * u + 2);
++        if (mcnt <= 0) return;
++        if (threadIdx.x < 16) rows_sh[threadIdx.x] = (int)threadIdx.x < mcnt ? __ldcg(a.members + first + threadIdx.x) : -1;
++    } else {
++        e = __ldcg(a.uids + u);
++        first_row = __ldcg(a.members + u * a.maxm + mtile * 16);
++        if (first_row < 0) return;
++        if (threadIdx.x < 16) {
++            const int m = mtile * 16 + threadIdx.x;
++            const int code = m < a.maxm ? __ldcg(a.members + u * a.maxm + m) : -1;
++            rows_sh[threadIdx.x] = code >= 0 ? (code >> 5) * a.slots + (code & 31) : -1;
++        }
++    }
++
++    const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? a.TP1[e] : a.TP0[e]);
++    const half* X = mat ? a.X1 : a.X0;
++    const int KT = a.K >> 4, NTILES = a.N >> 4;
++    const int per_split = KT / a.SK, per_warp = per_split / W;
++    const int kt0 = split * per_split + warp * per_warp;
++    const int nt0 = blockIdx.y * NT;
++    uint32_t* stage = reinterpret_cast<uint32_t*>(&red[warp][0][0]);
++
++    float acc[NT][2][4];
++#pragma unroll
++    for (int i = 0; i < NT; ++i)
++#pragma unroll
++        for (int h = 0; h < 2; ++h)
++#pragma unroll
++            for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
++
++    ld_tiles_k8_pd2(T, NTILES, kt0, per_warp, nt0, X, a.K, rows_sh, stage, lane, acc);
++
++    const int g = lane >> 2, t = lane & 3;
++#pragma unroll
++    for (int i = 0; i < NT; ++i)
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int col = i * 16 + h * 8 + 2 * t;
++            red[warp][g][col] = acc[i][h][0];
++            red[warp][g][col + 1] = acc[i][h][1];
++            red[warp][g + 8][col] = acc[i][h][2];
++            red[warp][g + 8][col + 1] = acc[i][h][3];
++        }
++    __syncthreads();
++
++    if constexpr (MODE == 0) {
++        for (int idx = threadIdx.x; idx < 16 * NT * 16; idx += W * 32) {
++            const int row = idx >> 7, col = idx & 127;
++            const int r = rows_sh[row];
++            if (r < 0) continue;
++            float s = red[0][row][col] + red[1][row][col] + red[2][row][col] + red[3][row][col];
++            a.Z[(((size_t)mat * a.SK + split) * a.P + r) * a.N + nt0 * 16 + col] = s;
++        }
++        __threadfence();
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            int* tk = a.ticket + ((size_t)u * MT + mtile) * gridDim.y + blockIdx.y;
++            const int arrivals = gridDim.z / MT;
++            const int last = atomicAdd(tk, 1) == arrivals - 1;
++            if (last) *tk = 0;
++            last_sh = last;
++        }
++        __syncthreads();
++        if (!last_sh) return;
++        __threadfence();
++        const int n = blockIdx.y * 128 + 4 * lane;
++        for (int row = warp; row < 16; row += W) {
++            const int p = rows_sh[row];
++            if (p < 0) continue;
++            const int ep = a.pick[p];
++            if (ep < 0 || ep >= a.E) continue;
++            float gv[4], uv[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                float sg = 0.f, su = 0.f;
++                for (int s = 0; s < a.SK; ++s) {
++                    sg += __ldcg(a.Z + ((size_t)(0 * a.SK + s) * a.P + p) * a.N + n + j);
++                    su += __ldcg(a.Z + ((size_t)(1 * a.SK + s) * a.P + p) * a.N + n + j);
++                }
++                gv[j] = sg;
++                uv[j] = su;
++            }
++            fwht128(gv, lane);
++            fwht128(uv, lane);
++            float sv_g[4], sv_u[4], su_d[4], v[4];
++            load4_f16(a.sv0 + (size_t)ep * a.N + n, sv_g);
++            load4_f16(a.sv1 + (size_t)ep * a.N + n, sv_u);
++            load4_f16(a.sd + (size_t)ep * a.N + n, su_d);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float gg = gv[j] * HAD_SCALE * sv_g[j];
++                const float uu = uv[j] * HAD_SCALE * sv_u[j];
++                const float act = gg / (1.f + expf(-gg)) * uu;
++                v[j] = __fmul_rn(act, su_d[j]);
++            }
++            fwht128(v, lane);
++#pragma unroll
++            for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
++            store4_f16(a.xd + (size_t)p * a.N + n, v);
++        }
++    } else {
++        // MODE == 1: down directly from SMEM into s.y[p, N] (SK == 1, zero global Z, zero ticket)
++        const int n = blockIdx.y * 128 + 4 * lane;
++        for (int row = warp; row < 16; row += W) {
++            const int p = rows_sh[row];
++            if (p < 0) continue;
++            const int ep = a.pick[p];
++            if (ep < 0 || ep >= a.E) continue;
++            float v[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                v[j] = red[0][row][4 * lane + j] + red[1][row][4 * lane + j] +
++                       red[2][row][4 * lane + j] + red[3][row][4 * lane + j];
++            }
++            fwht128(v, lane);
++            float sv_d[4];
++            load4_f16(a.sv0 + (size_t)ep * a.N + n, sv_d);
++            float4 o;
++            o.x = v[0] * HAD_SCALE * sv_d[0];
++            o.y = v[1] * HAD_SCALE * sv_d[1];
++            o.z = v[2] * HAD_SCALE * sv_d[2];
++            o.w = v[3] * HAD_SCALE * sv_d[3];
++            *reinterpret_cast<float4*>(a.y + (size_t)p * a.N + n) = o;
++        }
++    }
++}
++
++// ---- 3. 2-CTA/SM BM=64 K2=8 prefill MoE (1-load shuffle decode + optional s64 reduction) ----
++
++// Fast 4-bit (K2=8, MUL1) W^T A-fragment decode: 1 SMEM read + 1 warp shuffle + 1 32-bit funnelshift.
++__device__ __forceinline__ void decode_a_k8(const uint32_t* tile, int lane, uint32_t (&a)[4]) {
++    const uint32_t w = tile[lane];
++    const uint32_t p = __shfl_sync(0xffffffffu, w, (lane + 31) & 31);
++    const uint32_t s = __funnelshift_r(w, p, 20);
++    const uint32_t st0 = (s >> 8) & 0xffffu;
++    const uint32_t st1 = (s >> 4) & 0xffffu;
++    const uint32_t st2 = s & 0xffffu;
++    const uint32_t st3 = w >> 16;
++    const uint32_t st4 = (w >> 12) & 0xffffu;
++    const uint32_t st5 = (w >> 8) & 0xffffu;
++    const uint32_t st6 = (w >> 4) & 0xffffu;
++    const uint32_t st7 = w & 0xffffu;
++    a[0] = cb_pair<MUL1>(st0, st1);
++    a[1] = cb_pair<MUL1>(st4, st5);
++    a[2] = cb_pair<MUL1>(st2, st3);
++    a[3] = cb_pair<MUL1>(st6, st7);
++}
++
++constexpr int TPM = 64, TNW = 8, TMT = 2, TNB = 8, TT = 256, TPH = 32;
++constexpr int TBK = 32, TKT = 2, TSTAGES = 3, TXS = 40;
++constexpr int TW_K8 = 32, PIECES_K8 = 8, TWORDS_K8 = 16 * TKT * TW_K8;
++constexpr int GU_ES = 132, DN_ES = 260;
++
++template <int XR>
++constexpr int pf_stage_halves() { return XR * TXS + 2 * TWORDS_K8; }
++
++template <int MATS>
++constexpr int pf_smem_bytes() {
++    constexpr int XR = MATS == 2 ? 2 * TPM : TPM;
++    constexpr int main_b = TSTAGES * pf_stage_halves<XR>() * 2;
++    constexpr int epi_b = MATS == 2 ? 2 * TPH * GU_ES * 4 : TPH * DN_ES * 4;
++    return main_b > epi_b ? main_b : epi_b;
++}
++
++template <int MATS>
++__device__ __forceinline__ void pf_tile(int q, int cb, int& mat, int& nt) {
++    mat = MATS == 2 ? (q >> 3) : 0;
++    nt = MATS == 2 ? (cb * 8 + (q & 7)) : (cb * 16 + q);
++}
++
++template <int MATS>
++__device__ __forceinline__ void pf_tmain_k8(const half* __restrict__ X0, const half* __restrict__ X1,
++                                            const uint64_t* __restrict__ tp0, const uint64_t* __restrict__ tp1,
++                                            const int* rows_sh, int cnt, int e, int K, int NTILES, int cb,
++                                            half* stage, float (&acc)[TMT][TNB][4]) {
++    constexpr int XR = MATS == 2 ? 2 * TPM : TPM;
++    constexpr int SH = pf_stage_halves<XR>();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    int mat, nt_unused;
++    pf_tile<MATS>(warp * TMT, cb, mat, nt_unused);
++    const int chunks = K / TBK;
++    const uint32_t* T0 = reinterpret_cast<const uint32_t*>(tp0[e]);
++    const uint32_t* T1 = reinterpret_cast<const uint32_t*>(tp1[e]);
++    const int nblocks = (cnt + 15) >> 4;
++#pragma unroll
++    for (int i = 0; i < TMT; ++i)
++#pragma unroll
++        for (int j = 0; j < TNB; ++j)
++#pragma unroll
++            for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
++
++    auto load = [&](int chunk) {
++        half* dst = stage + (size_t)(chunk % TSTAGES) * SH;
++        const int k0 = chunk * TBK;
++        for (int idx = threadIdx.x; idx < XR * (TBK / 8); idx += TT) {
++            const int m = idx / (TPM * (TBK / 8)), rem = idx % (TPM * (TBK / 8));
++            const int i = rem / (TBK / 8), j = rem % (TBK / 8);
++            if (i >= nblocks * 16) continue;
++            const int r = rows_sh[i];
++            const half* src = (m ? X1 : X0) + (size_t)(r < 0 ? 0 : r) * K + k0 + j * 8;
++            cp16z(dst + ((size_t)m * TPM + i) * TXS + j * 8, src, r >= 0);
++        }
++        uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS);
++        for (int idx = threadIdx.x; idx < 16 * TKT * PIECES_K8; idx += TT) {
++            const int q = idx / (TKT * PIECES_K8), kk = (idx / PIECES_K8) % TKT, part = idx % PIECES_K8;
++            int wm, nt;
++            pf_tile<MATS>(q, cb, wm, nt);
++            const uint32_t* src = (wm ? T1 : T0) + (((size_t)chunk * TKT + kk) * NTILES + nt) * TW_K8 + part * 4;
++            cp16z(wdst + ((size_t)q * TKT + kk) * TW_K8 + part * 4, src, true);
++        }
++    };
++#pragma unroll
++    for (int c = 0; c < TSTAGES - 1; ++c) {
++        if (c < chunks) load(c);
++        cp_commit();
++    }
++    for (int c = 0; c < chunks; ++c) {
++        cp_wait<TSTAGES - 2>();
++        __syncthreads();
++        if (c + TSTAGES - 1 < chunks) load(c + TSTAGES - 1);
++        cp_commit();
++        const half* base = stage + (size_t)(c % TSTAGES) * SH;
++        const half* xs = base + (size_t)(XR == TPM ? 0 : mat) * TPM * TXS;
++        const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + (size_t)XR * TXS);
++#pragma unroll
++        for (int kk = 0; kk < TKT; ++kk) {
++            uint32_t a[TMT][4];
++#pragma unroll
++            for (int i = 0; i < TMT; ++i) {
++                decode_a_k8(ws + ((size_t)(warp * TMT + i) * TKT + kk) * TW_K8, lane, a[i]);
++            }
++#pragma unroll
++            for (int jb = 0; jb < TPM / 16; ++jb) {
++                if (jb < nblocks) {
++                    uint32_t r[4];
++                    const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
++                    ldmatrix4(r, xs + (size_t)row * TXS + kk * 16 + ((lane >> 3) & 1) * 8);
++                    const uint32_t bl[2] = {r[0], r[1]}, bh[2] = {r[2], r[3]};
++#pragma unroll
++                    for (int i = 0; i < TMT; ++i) {
++                        mma16816(acc[i][2 * jb], a[i], bl);
++                        mma16816(acc[i][2 * jb + 1], a[i], bh);
++                    }
++                }
++            }
++        }
++    }
++    cp_wait<0>();
++    __syncthreads();
++}
++
++__device__ __forceinline__ void pf_tspill(float* E, int ES, int col0, const float (&acc)[TMT][TNB][4], int hf) {
++    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++#pragma unroll
++    for (int i = 0; i < TMT; ++i)
++#pragma unroll
++        for (int q = 0; q < TPM / 16; ++q) {
++            const int nb = hf * (TPM / 16) + q;
++            const int tok = q * 8 + 2 * t, col = col0 + i * 16 + g;
++            E[(size_t)tok * ES + col] = acc[i][nb][0];
++            E[(size_t)(tok + 1) * ES + col] = acc[i][nb][1];
++            E[(size_t)tok * ES + col + 8] = acc[i][nb][2];
++            E[(size_t)(tok + 1) * ES + col + 8] = acc[i][nb][3];
++        }
++}
++
++template <bool S64>
++__device__ __forceinline__ void pf_down_body(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++                                             const int* __restrict__ items, const int* __restrict__ counts,
++                                             const int* __restrict__ members, const half* __restrict__ svh_d,
++                                             void* __restrict__ y_ptr, const float* __restrict__ wts,
++                                             int K, int D, int skip, int M, int slots) {
++    __shared__ __align__(16) unsigned char smem_raw[pf_smem_bytes<1>()];
++    __shared__ int rows_sh[TPM];
++    const int cb = blockIdx.x, item = blockIdx.y;
++    if (item >= counts[0]) return;
++    const int e = items[3 * item];
++    if (e == skip) return;
++    const int first = items[3 * item + 1], cnt = items[3 * item + 2];
++    if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
++    __syncthreads();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    float acc[TMT][TNB][4];
++    pf_tmain_k8<1>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, reinterpret_cast<half*>(smem_raw), acc);
++    float* Ed = reinterpret_cast<float*>(smem_raw);
++    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
++        if (hf) __syncthreads();
++        pf_tspill(Ed, DN_ES, warp * TMT * 16, acc, hf);
++        __syncthreads();
++        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
++            const int p = rows_sh[hf * TPH + i];
++            const int row = S64 ? (p / slots) : 0;
++            const float wt = S64 ? __ldg(wts + p) : 0.f;
++#pragma unroll
++            for (int blk = 0; blk < 2; ++blk) {
++                const int dg = cb * 2 + blk;
++                const int n = dg * 128 + 4 * lane;
++                float v[4];
++                *reinterpret_cast<float4*>(v) = *reinterpret_cast<const float4*>(Ed + (size_t)i * DN_ES + blk * 128 + 4 * lane);
++                fwht128(v, lane);
++                float sv[4];
++                load4_f16(svh_d + (size_t)e * D + n, sv);
++                const float o0 = v[0] * HAD_SCALE * sv[0];
++                const float o1 = v[1] * HAD_SCALE * sv[1];
++                const float o2 = v[2] * HAD_SCALE * sv[2];
++                const float o3 = v[3] * HAD_SCALE * sv[3];
++                if constexpr (S64) {
++                    const uint64_t pol = tf_common::l2_evict_last();
++                    uint64_t* dst = reinterpret_cast<uint64_t*>(y_ptr) + ((size_t)dg * M + row) * 64 + 2 * lane;
++                    tf_common::red_add_p32x2_ev(dst + 0, o0, o1, wt, pol);
++                    tf_common::red_add_p32x2_ev(dst + 1, o2, o3, wt, pol);
++                } else {
++                    *reinterpret_cast<float4*>(reinterpret_cast<float*>(y_ptr) + (size_t)p * D + n) = make_float4(o0, o1, o2, o3);
++                }
++            }
++        }
++    }
++}
++
++}  // namespace fn_x3
++
++// ---- Kernel entry points ----
++
++extern "C" __global__ void __launch_bounds__(256)
++fn_x3_rot_in_2(const __nv_bfloat16* __restrict__ x, int x_stride, const int* __restrict__ pick,
++               const half* __restrict__ suh0, const half* __restrict__ suh1,
++               half* __restrict__ out0, half* __restrict__ out1,
++               int K, int slots, int topk, int E, int items) {
++    const int item = blockIdx.x * 8 + (threadIdx.x >> 5);
++    const int lane = threadIdx.x & 31;
++    fn_x3::rot_one_routed(x, x_stride, pick, suh0, suh1, out0, out1, K, slots, topk, E, item, items, lane);
++}
++
++// Fused group (block 0, R <= 8, slots <= 10, E <= 256) + rot_in_2 (blocks 1..).
++extern "C" __global__ void __launch_bounds__(256)
++fn_x3_group_rot(const __nv_bfloat16* __restrict__ x, int x_stride, const int* __restrict__ pick,
++                const half* __restrict__ suh0, const half* __restrict__ suh1,
++                half* __restrict__ out0, half* __restrict__ out1,
++                int* __restrict__ uids, int* __restrict__ ucount, int* __restrict__ members,
++                int R, int K, int slots, int topk, int E, int maxm, int items) {
++    if (blockIdx.x == 0) {
++        __shared__ int sh_pick[320];
++        __shared__ int warp_tot[8];
++        const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++        const int n = R * slots;
++        for (int i = tid; i < n; i += 256) sh_pick[i] = pick[i];
++        __syncthreads();
++        const int e = tid;
++        int c = 0;
++        if (e < E) {
++            for (int i = 0; i < n; ++i) c += (sh_pick[i] == e);
++        }
++        const int used = c > 0 ? 1 : 0;
++        int inc = used;
++#pragma unroll
++        for (int o = 1; o < 32; o <<= 1) {
++            int v = __shfl_up_sync(0xffffffffu, inc, o);
++            if (lane >= o) inc += v;
++        }
++        if (lane == 31) warp_tot[warp] = inc;
++        __syncthreads();
++        if (warp == 0) {
++            int v = lane < 8 ? warp_tot[lane] : 0;
++            int s = v;
++#pragma unroll
++            for (int o = 1; o < 8; o <<= 1) {
++                int q = __shfl_up_sync(0xffffffffu, s, o);
++                if (lane >= o) s += q;
++            }
++            if (lane < 8) warp_tot[lane] = s - v;
++            if (lane == 7) ucount[0] = s;
++        }
++        __syncthreads();
++        if (used) {
++            const int place = warp_tot[warp] + inc - 1;
++            uids[place] = e;
++            int j = 0;
++            for (int i = 0; i < n && j < maxm; ++i) {
++                if (sh_pick[i] == e) members[place * maxm + j++] = (i / slots) * 32 + (i % slots);
++            }
++            for (; j < maxm; ++j) members[place * maxm + j] = -1;
++        }
++        return;
++    }
++    const int item = (blockIdx.x - 1) * 8 + (threadIdx.x >> 5);
++    const int lane = threadIdx.x & 31;
++    fn_x3::rot_one_routed(x, x_stride, pick, suh0, suh1, out0, out1, K, slots, topk, E, item, items, lane);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 3) fn_x3ld_epi_gu(const fn_x3::LdEpiArgs a) {
++    fn_x3::ld_epi_body<0>(a);
++}
++
++extern "C" __global__ void __launch_bounds__(128, 3) fn_x3ld_epi_dn(const fn_x3::LdEpiArgs a) {
++    fn_x3::ld_epi_body<1>(a);
++}
++
++// Pack shared expert FP32 output [M, D] * wts[row * slots + (slots - 1)] into s64 layout uint64_t[D/128][M][64].
++extern "C" __global__ void __launch_bounds__(256)
++fn_x3_s64_init(const float* __restrict__ shared_out, const float* __restrict__ wts,
++               uint64_t* __restrict__ y_s64, int M, int D, int slots) {
++    const int n64 = D >> 1;
++    const size_t total = (size_t)M * n64;
++    for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t)gridDim.x * blockDim.x) {
++        const int row = (int)(idx / n64);
++        const int col2 = (int)(idx - (size_t)row * n64);
++        const int dg = col2 >> 6;
++        const int c64 = col2 & 63;
++        const float wt = __ldg(wts + (size_t)row * slots + (slots - 1));
++        const float2 v = *reinterpret_cast<const float2*>(shared_out + (size_t)row * D + 2 * col2);
++        tf_common::store_p32x2_ev(y_s64 + ((size_t)dg * M + row) * 64 + c64, v.x, v.y, wt, tf_common::l2_evict_last());
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2)
++fn_x3_pf_dn_f32(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++                const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++                const half* __restrict__ svh_d, float* __restrict__ y, int K, int D, int skip) {
++    fn_x3::pf_down_body<false>(Xd, Td, items, counts, members, svh_d, y, nullptr, K, D, skip, 0, 0);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2)
++fn_x3_pf_dn_s64(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++                const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
++                const half* __restrict__ svh_d, uint64_t* __restrict__ y_s64, const float* __restrict__ wts,
++                int K, int D, int skip, int M, int slots) {
++    fn_x3::pf_down_body<true>(Xd, Td, items, counts, members, svh_d, y_s64, wts, K, D, skip, M, slots);
++}
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index b97571754e..094df38c11 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -255,5 +255,7 @@ pub const exl3_block_linear: []const u8 = if (available) &Blob("fatbin_exl3_bloc
+ pub const exl3_block_x3seg: []const u8 = if (available) &Blob("fatbin_exl3_block_x3seg").bytes else &.{};
+ pub const exl3_block_dense3: []const u8 = if (available) &Blob("fatbin_exl3_block_dense3").bytes else &.{};
+ pub const exl3_block_lin2: []const u8 = if (available) &Blob("fatbin_exl3_block_lin2").bytes else &.{};
++pub const exl3_block_pfdense_k10: []const u8 = if (available) &Blob("fatbin_exl3_block_pfdense_k10").bytes else &.{};
+ pub const exl3_block_pfdense_k12: []const u8 = if (available) &Blob("fatbin_exl3_block_pfdense_k12").bytes else &.{};
+ pub const exl3_block_pfdense_k16: []const u8 = if (available) &Blob("fatbin_exl3_block_pfdense_k16").bytes else &.{};
++pub const flashnext_exl3_moe: []const u8 = if (available) &Blob("fatbin_flashnext_exl3_moe").bytes else &.{};
+diff --git a/zig/src/families/flashnext/cuda_exl3.zig b/zig/src/families/flashnext/cuda_exl3.zig
+index fb75f67cb5..fc01da44df 100644
+--- a/zig/src/families/flashnext/cuda_exl3.zig
++++ b/zig/src/families/flashnext/cuda_exl3.zig
+@@ -61,11 +61,43 @@ fn pfdSymbol(comptime k2: u32, comptime lanes: bool, comptime cfg: usize) [:0]co
+     return std.fmt.comptimePrint("_ZN9dsv41_pfd10pfd_kernelILi{d}ELb{d}ENS_3CfgILi{d}ELi{d}ELi{d}ELi{d}ELi{d}EEEEEvNS_4ArgsE", .{ k2, @intFromBool(lanes), c[0], c[1], c[2], c[3], c[4] });
+ }
+ 
++const LdEpiArgs = extern struct {
++    X0: u64 = 0,
++    X1: u64 = 0,
++    TP0: u64 = 0,
++    TP1: u64 = 0,
++    uids: u64 = 0,
++    ucount: u64 = 0,
++    members: u64 = 0,
++    Z: u64 = 0,
++    pick: u64 = 0,
++    sv0: u64 = 0,
++    sv1: u64 = 0,
++    sd: u64 = 0,
++    xd: u64 = 0,
++    y: u64 = 0,
++    ticket: u64 = 0,
++    K: c_int = 0,
++    N: c_int = 0,
++    P: c_int = 0,
++    SK: c_int = 0,
++    maxm: c_int = 0,
++    slots: c_int = 0,
++    E: c_int = 0,
++    std_mode: c_int = 0,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(LdEpiArgs) == 152);
++}
++
+ fn pfdHeuristic(k: usize, n: usize, k2: u32, m: usize, sms: usize) [2]usize {
+     const nb = n / 128;
+     var best: ?usize = null;
+     var best_eff: f64 = -1.0;
+-    for ([_]usize{ 0, 3, 6 }) |cfg| {
++    // Never fall back to BM=32 (cfg 6) when m >= 128: it reads weights 4x more often on tail chunks.
++    const cands: []const usize = if (m >= 128) &.{ 0, 3 } else &.{ 0, 3, 6 };
++    for (cands) |cfg| {
+         if (k % (16 * pfd_cfgs[cfg][3]) != 0) continue;
+         const bm = pfd_cfgs[cfg][0];
+         const blocks: usize = if (2 * (pfdSmem(cfg, k2) + 1024) <= 102400) 2 else 1;
+@@ -228,20 +260,29 @@ pub const OwnedProj = struct {
+                     try kit.runLanesBlock(stream, self, l_idx[0..l_cnt], x + r0 * self.k * 2, bm, out + r0 * self.n * elem, out_dtype);
+                 }
+             } else {
+-                // Prefill (m > 128): use pfdense_k12 directly into strided out for 6-bit parts,
++                // Prefill (m > 128): fuse multi-part dense rotation (single x read) and dispatch pfdense for 5/6-bit parts,
+                 // else chunked dense3/lanes2 in <=32-row blocks.
++                var pfd_idx: [max_parts]usize = undefined;
++                var pfd_cnt: usize = 0;
+                 var non_pfd: [max_parts]usize = undefined;
+                 var non_pfd_cnt: usize = 0;
+                 for (l_idx[0..l_cnt]) |pi| {
+                     const p = self.parts[pi];
+                     const w = p.exl3.?;
+-                    if (w.halves == 12) {
+-                        try kit.runPfd12(stream, w, x, m, out + p.off * elem, self.n, out_dtype);
++                    if (w.halves == 12 or w.halves == 10) {
++                        pfd_idx[pfd_cnt] = pi;
++                        pfd_cnt += 1;
+                     } else {
+                         non_pfd[non_pfd_cnt] = pi;
+                         non_pfd_cnt += 1;
+                     }
+                 }
++                if (pfd_cnt > 0) {
++                    for (pfd_idx[0..pfd_cnt]) |pi| {
++                        const p = self.parts[pi];
++                        try kit.runPfd(stream, p.exl3.?, x, m, out + p.off * elem, self.n, out_dtype);
++                    }
++                }
+                 if (non_pfd_cnt > 0) {
+                     var r0: usize = 0;
+                     while (r0 < m) : (r0 += 32) {
+@@ -281,13 +322,14 @@ pub const OwnedProj = struct {
+             return;
+         }
+         const unit_scale: usize = if (out_dtype == .f32) 2 else 1;
+-        var r0: usize = 0;
+-        while (r0 < m) : (r0 += tmp_rows) {
+-            const bm = @min(tmp_rows, m - r0);
+-            const xr = x + r0 * self.k * 2;
+-            for (self.parts[0..self.len]) |p| {
+-                if (p.lanes and p.exl3 != null) continue;
+-                if (p.n > tmp_cols) return error.UnexpectedTensor;
++        for (self.parts[0..self.len]) |p| {
++            if (p.lanes and p.exl3 != null) continue;
++            if (p.n > tmp_cols) return error.UnexpectedTensor;
++            const step: usize = @max(@as(usize, 1), @min(m, kit.tmp.len / (p.n * elem)));
++            var r0: usize = 0;
++            while (r0 < m) : (r0 += step) {
++                const bm = @min(step, m - r0);
++                const xr = x + r0 * self.k * 2;
+                 if (p.exl3) |w| {
+                     try kit.dense.decode(stream, w, xr, .bf16, bm, kit.tmp.ptr, out_dtype);
+                 } else if (p.bf16) |nw| {
+@@ -607,17 +649,28 @@ pub fn loadMixed(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *wt.Store,
+ pub const Kit = struct {
+     gpa: std.mem.Allocator,
+     d: *const cuda.Driver,
++    sms: usize = 48,
+     dense: cuda.exl3.Dense,
+     experts: cuda.exl3_experts.Experts,
+     mod_linear: cuda.Module,
+     mod_x3seg: cuda.Module,
+     mod_dense3: cuda.Module,
+     mod_lin2: ?cuda.Module = null,
++    mod_pfd10: cuda.Module,
+     mod_pfd12: cuda.Module,
+     mod_pfd16: cuda.Module,
++    mod_fn_moe: cuda.Module,
+     bdense_fns: bdense.Functions,
++    pfd10: [pfd_cfgs.len]cuda.Function,
+     pfd12: [pfd_cfgs.len]cuda.Function,
+     pfd16: [pfd_cfgs.len]cuda.Function,
++    fn_rot_in_2: cuda.Function,
++    fn_group_rot: cuda.Function,
++    fn_x3ld_gu: cuda.Function,
++    fn_x3ld_dn: cuda.Function,
++    fn_s64_init: cuda.Function,
++    fn_pf_dn_f32: cuda.Function,
++    fn_pf_dn_s64: cuda.Function,
+     seg_xh: cuda.DeviceBuffer,
+     seg_z: cuda.DeviceBuffer,
+     seg_cnt: cuda.DeviceBuffer,
+@@ -626,6 +679,7 @@ pub const Kit = struct {
+     tmp: cuda.DeviceBuffer,
+     decode_buf: ?cuda.DeviceBuffer = null,
+     decode_cap: usize = 0,
++    decode_ticket: cuda.DeviceBuffer,
+     prompt_buf: ?cuda.DeviceBuffer = null,
+     prompt_cap: usize = 0,
+     prompt_shared: bool = false,
+@@ -635,6 +689,12 @@ pub const Kit = struct {
+         errdefer gpa.destroy(kit);
+         kit.gpa = gpa;
+         kit.d = d;
++        var sms_i: c_int = 48;
++        var dev: cuda.abi.Device = 0;
++        if (d.api.cuCtxGetDevice(&dev) == 0) {
++            _ = d.api.cuDeviceGetAttribute(&sms_i, .multiprocessor_count, dev);
++        }
++        kit.sms = @intCast(@max(sms_i, 1));
+         kit.dense = try cuda.exl3.Dense.load(d);
+         errdefer kit.dense.unload();
+         kit.experts = try cuda.exl3_experts.Experts.load(d);
+@@ -645,10 +705,14 @@ pub const Kit = struct {
+         errdefer kit.mod_x3seg.unload();
+         kit.mod_dense3 = try cuda.Module.load(d, cuda.kernels.exl3_block_dense3);
+         errdefer kit.mod_dense3.unload();
++        kit.mod_pfd10 = try cuda.Module.load(d, cuda.kernels.exl3_block_pfdense_k10);
++        errdefer kit.mod_pfd10.unload();
+         kit.mod_pfd12 = try cuda.Module.load(d, cuda.kernels.exl3_block_pfdense_k12);
+         errdefer kit.mod_pfd12.unload();
+         kit.mod_pfd16 = try cuda.Module.load(d, cuda.kernels.exl3_block_pfdense_k16);
+         errdefer kit.mod_pfd16.unload();
++        kit.mod_fn_moe = try cuda.Module.load(d, cuda.kernels.flashnext_exl3_moe);
++        errdefer kit.mod_fn_moe.unload();
+         kit.bdense_fns = try bdense.Functions.resolve(kit.mod_linear, kit.mod_x3seg, kit.mod_dense3);
+         kit.mod_lin2 = null;
+         if (cuda.kernels.exl3_block_lin2.len > 0) {
+@@ -659,11 +723,21 @@ pub const Kit = struct {
+         }
+         errdefer if (kit.mod_lin2) |*m2| m2.unload();
+         inline for (0..pfd_cfgs.len) |cfg| {
++            kit.pfd10[cfg] = try kit.mod_pfd10.function(pfdSymbol(10, true, cfg));
++            try kit.pfd10[cfg].allowDynamicShared(pfdSmem(cfg, 10));
+             kit.pfd12[cfg] = try kit.mod_pfd12.function(pfdSymbol(12, true, cfg));
+             try kit.pfd12[cfg].allowDynamicShared(pfdSmem(cfg, 12));
+             kit.pfd16[cfg] = try kit.mod_pfd16.function(pfdSymbol(16, false, cfg));
+             try kit.pfd16[cfg].allowDynamicShared(pfdSmem(cfg, 16));
+         }
++        kit.fn_rot_in_2 = try kit.mod_fn_moe.function("fn_x3_rot_in_2");
++        kit.fn_group_rot = try kit.mod_fn_moe.function("fn_x3_group_rot");
++        kit.fn_x3ld_gu = try kit.mod_fn_moe.function("fn_x3ld_epi_gu");
++        kit.fn_x3ld_dn = try kit.mod_fn_moe.function("fn_x3ld_epi_dn");
++        kit.fn_s64_init = try kit.mod_fn_moe.function("fn_x3_s64_init");
++        kit.fn_pf_dn_f32 = try kit.mod_fn_moe.function("fn_x3_pf_dn_f32");
++        kit.fn_pf_dn_s64 = try kit.mod_fn_moe.function("fn_x3_pf_dn_s64");
++
+         kit.seg_xh = try cuda.DeviceBuffer.alloc(d, 4 * 1024 * 1024);
+         errdefer kit.seg_xh.free();
+         kit.seg_z = try cuda.DeviceBuffer.alloc(d, 16 * 1024 * 1024);
+@@ -678,6 +752,9 @@ pub const Kit = struct {
+         errdefer kit.tmp.free();
+         kit.decode_buf = null;
+         kit.decode_cap = 0;
++        kit.decode_ticket = try cuda.DeviceBuffer.alloc(d, 4096 * 4);
++        errdefer kit.decode_ticket.free();
++        try kit.decode_ticket.fill8(0, stream.handle);
+         kit.prompt_buf = null;
+         kit.prompt_cap = 0;
+         kit.prompt_shared = false;
+@@ -709,6 +786,7 @@ pub const Kit = struct {
+ 
+     pub fn deinit(kit: *Kit) void {
+         if (kit.prompt_buf) |*b| b.free();
++        kit.decode_ticket.free();
+         if (kit.decode_buf) |*b| b.free();
+         kit.tmp.free();
+         kit.pf_xh.free();
+@@ -716,8 +794,10 @@ pub const Kit = struct {
+         kit.seg_z.free();
+         kit.seg_xh.free();
+         if (kit.mod_lin2) |*m2| m2.unload();
++        kit.mod_fn_moe.unload();
+         kit.mod_pfd16.unload();
+         kit.mod_pfd12.unload();
++        kit.mod_pfd10.unload();
+         kit.mod_dense3.unload();
+         kit.mod_x3seg.unload();
+         kit.mod_linear.unload();
+@@ -808,9 +888,9 @@ pub const Kit = struct {
+         const pu = u.parts[0];
+         const wg = pg.exl3.?;
+         const wu = pu.exl3.?;
+-        if (m > 128 and wg.halves == 12 and wu.halves == 12 and pg.lanes and pu.lanes) {
+-            try kit.runPfd12(stream, wg, x, m, out_g, pg.n, .bf16);
+-            try kit.runPfd12(stream, wu, x, m, out_u, pu.n, .bf16);
++        if (m > 128 and (wg.halves == 12 or wg.halves == 10) and (wu.halves == 12 or wu.halves == 10) and pg.lanes and pu.lanes) {
++            try kit.runPfd(stream, wg, x, m, out_g, pg.n, .bf16);
++            try kit.runPfd(stream, wu, x, m, out_u, pu.n, .bf16);
+             return;
+         }
+         if (pg.lanes and pu.lanes and wg.halves == wu.halves) {
+@@ -861,8 +941,8 @@ pub const Kit = struct {
+     ) !void {
+         const pd = d_proj.parts[0];
+         const wd = pd.exl3.?;
+-        if (m > 128 and wd.halves == 12 and pd.lanes) {
+-            return kit.runPfd12(stream, wd, x, m, out, o_stride, .f32);
++        if (m > 128 and (wd.halves == 12 or wd.halves == 10) and pd.lanes) {
++            return kit.runPfd(stream, wd, x, m, out, o_stride, .f32);
+         }
+         if (pd.lanes) {
+             const pl = bdense.plan(pd.k, pd.n);
+@@ -938,11 +1018,11 @@ pub const Kit = struct {
+         }
+     }
+ 
+-    pub fn runPfd12(
++    pub fn runPfdRotated(
+         kit: *Kit,
+         stream: cuda.Stream,
+         w: cuda.exl3.Weight,
+-        x: u64,
++        xh: u64,
+         m: usize,
+         out: u64,
+         o_stride: usize,
+@@ -950,14 +1030,12 @@ pub const Kit = struct {
+     ) !void {
+         const k: usize = w.k;
+         const n: usize = w.n;
+-        try kit.ensurePfXh(m * k * 2);
+-        const bops: bdense.Ops = .{ .f = &kit.bdense_fns, .s = stream };
+-        try bops.rotIn(x, .bf16, w.suh, kit.pf_xh.ptr, m, k);
+-        const pick = if (m <= 32) [2]usize{ 6, 8 } else if (m <= 64) [2]usize{ 3, 8 } else pfdHeuristic(k, n, 12, m, 48);
++        const k2 = w.halves;
++        const pick = if (m <= 32) [2]usize{ 6, 8 } else if (m <= 64) [2]usize{ 3, 8 } else pfdHeuristic(k, n, k2, m, kit.sms);
+         const cfg = pick[0];
+-        const st = bdense.strides(k, 12);
++        const st = bdense.strides(k, k2);
+         const args_struct: PfdArgs = .{
+-            .xh = kit.pf_xh.ptr,
++            .xh = xh,
+             .T = w.trellis,
+             .stride_k = st[0],
+             .stride_nb = st[1],
+@@ -972,15 +1050,51 @@ pub const Kit = struct {
+             .out_type = @backingInt(bdenseDType(out_dtype)),
+         };
+         const bm = pfd_cfgs[cfg][0];
++        const func = switch (k2) {
++            10 => kit.pfd10[cfg],
++            12 => kit.pfd12[cfg],
++            16 => kit.pfd16[cfg],
++            else => return error.UnsupportedQuantization,
++        };
+         var a: cuda.Args = .{};
+         a.add(args_struct);
+-        try cuda.launch.launch(kit.pfd12[cfg], .{
++        try cuda.launch.launch(func, .{
+             .grid = .{ .x = @intCast(((m + bm - 1) / bm) * (n >> 7)), .y = 1, .z = 1 },
+             .block = .{ .x = pfdThreads(cfg), .y = 1, .z = 1 },
+-            .shared = pfdSmem(cfg, 12),
++            .shared = pfdSmem(cfg, k2),
+         }, stream, &a);
+     }
+ 
++    pub fn runPfd(
++        kit: *Kit,
++        stream: cuda.Stream,
++        w: cuda.exl3.Weight,
++        x: u64,
++        m: usize,
++        out: u64,
++        o_stride: usize,
++        out_dtype: cuda.exl3.DType,
++    ) !void {
++        const k: usize = w.k;
++        try kit.ensurePfXh(m * k * 2);
++        const bops: bdense.Ops = .{ .f = &kit.bdense_fns, .s = stream };
++        try bops.rotIn(x, .bf16, w.suh, kit.pf_xh.ptr, m, k);
++        return kit.runPfdRotated(stream, w, kit.pf_xh.ptr, m, out, o_stride, out_dtype);
++    }
++
++    pub fn runPfd12(
++        kit: *Kit,
++        stream: cuda.Stream,
++        w: cuda.exl3.Weight,
++        x: u64,
++        m: usize,
++        out: u64,
++        o_stride: usize,
++        out_dtype: cuda.exl3.DType,
++    ) !void {
++        return kit.runPfd(stream, w, x, m, out, o_stride, out_dtype);
++    }
++
+     pub fn runPfd16(
+         kit: *Kit,
+         stream: cuda.Stream,
+@@ -991,37 +1105,7 @@ pub const Kit = struct {
+         o_stride: usize,
+         out_dtype: cuda.exl3.DType,
+     ) !void {
+-        const k: usize = w.k;
+-        const n: usize = w.n;
+-        try kit.ensurePfXh(m * k * 2);
+-        const bops: bdense.Ops = .{ .f = &kit.bdense_fns, .s = stream };
+-        try bops.rotIn(x, .bf16, w.suh, kit.pf_xh.ptr, m, k);
+-        const pick = if (m <= 32) [2]usize{ 6, 8 } else if (m <= 64) [2]usize{ 3, 8 } else pfdHeuristic(k, n, 16, m, 48);
+-        const cfg = pick[0];
+-        const st = bdense.strides(k, 16);
+-        const args_struct: PfdArgs = .{
+-            .xh = kit.pf_xh.ptr,
+-            .T = w.trellis,
+-            .stride_k = st[0],
+-            .stride_nb = st[1],
+-            .svh = w.svh,
+-            .bias = 0,
+-            .out = out,
+-            .o_stride = @intCast(o_stride),
+-            .M = @intCast(m),
+-            .K = @intCast(k),
+-            .N = @intCast(n),
+-            .group = @intCast(pick[1]),
+-            .out_type = @backingInt(bdenseDType(out_dtype)),
+-        };
+-        const bm = pfd_cfgs[cfg][0];
+-        var a: cuda.Args = .{};
+-        a.add(args_struct);
+-        try cuda.launch.launch(kit.pfd16[cfg], .{
+-            .grid = .{ .x = @intCast(((m + bm - 1) / bm) * (n >> 7)), .y = 1, .z = 1 },
+-            .block = .{ .x = pfdThreads(cfg), .y = 1, .z = 1 },
+-            .shared = pfdSmem(cfg, 16),
+-        }, stream, &a);
++        return kit.runPfd(stream, w, x, m, out, o_stride, out_dtype);
+     }
+ 
+     fn dummyLayer(shared_input: bool) cuda.exl3_experts.Layer {
+@@ -1072,6 +1156,118 @@ pub const Kit = struct {
+         return cuda.exl3_experts.prompt.scratch(kit.prompt_buf.?.ptr, l, rows, slots);
+     }
+ 
++    pub fn canPromptFast(kit: *const Kit, l: cuda.exl3_experts.Layer, slots: usize) bool {
++        _ = kit;
++        return l.codebook == .mul1 and l.uniform_k2 == 8 and l.dims % 256 == 0 and l.width % 128 == 0 and
++            l.act_mode == 1 and l.limit == 0 and l.gu_stride == 0 and slots >= 2 and !l.shared_input;
++    }
++
++    pub fn runS64Init(
++        kit: *const Kit,
++        stream: cuda.Stream,
++        shared_out: u64,
++        wts: u64,
++        y_s64: u64,
++        m: usize,
++        d: usize,
++        slots: usize,
++    ) !void {
++        const total = m * (d >> 1);
++        const grid = @min((total + 255) / 256, kit.sms * 16);
++        var a: cuda.Args = .{};
++        a.add(shared_out);
++        a.add(wts);
++        a.add(y_s64);
++        a.add(@as(c_int, @intCast(m)));
++        a.add(@as(c_int, @intCast(d)));
++        a.add(@as(c_int, @intCast(slots)));
++        try cuda.launch.launch(kit.fn_s64_init, .{
++            .grid = .{ .x = @intCast(grid), .y = 1, .z = 1 },
++            .block = .{ .x = 256, .y = 1, .z = 1 },
++        }, stream, &a);
++    }
++
++    pub fn runMoePromptS64(
++        kit: *Kit,
++        router: *const cuda.grouped.Router,
++        stream: cuda.Stream,
++        l: cuda.exl3_experts.Layer,
++        x: u64,
++        picks: u64,
++        wts: u64,
++        rows: usize,
++        slots: usize,
++        plan: cuda.grouped.Plan,
++        y_s64: u64,
++    ) !void {
++        const sc = try kit.ensurePrompt(l, rows, slots);
++        const pairs = rows * slots;
++        const topk = slots - 1;
++        try router.route(stream, picks, pairs, l.experts + 1, 64, plan);
++        const nx = cuda.grouped.maxItems(pairs, l.experts + 1, 64);
++
++        const rot_items = rows * topk * (l.dims >> 7);
++        var ra: cuda.Args = .{};
++        ra.add(x);
++        ra.add(@as(c_int, @intCast(l.dims)));
++        ra.add(picks);
++        ra.add(l.suh_g);
++        ra.add(l.suh_u);
++        ra.add(sc.xg);
++        ra.add(sc.xu);
++        ra.add(@as(c_int, @intCast(l.dims)));
++        ra.add(@as(c_int, @intCast(slots)));
++        ra.add(@as(c_int, @intCast(topk)));
++        ra.add(@as(c_int, @intCast(l.experts)));
++        ra.add(@as(c_int, @intCast(rot_items)));
++        try cuda.launch.launch(kit.fn_rot_in_2, .{
++            .grid = .{ .x = @intCast((rot_items + 7) / 8), .y = 1, .z = 1 },
++            .block = .{ .x = 256, .y = 1, .z = 1 },
++        }, stream, &ra);
++
++        var ga: cuda.Args = .{};
++        ga.add(sc.xg);
++        ga.add(sc.xu);
++        ga.add(l.gate);
++        ga.add(l.up);
++        ga.add(plan.items);
++        ga.add(plan.counts);
++        ga.add(plan.members);
++        ga.add(l.svh_g);
++        ga.add(l.svh_u);
++        ga.add(l.suh_d);
++        ga.add(sc.xd);
++        ga.add(@as(c_int, @intCast(l.dims)));
++        ga.add(@as(c_int, @intCast(l.width)));
++        ga.add(@as(c_int, 1)); // xdiv = 1 (!shared_input)
++        ga.add(l.limit);
++        ga.add(l.act_mode);
++        ga.add(@as(c_int, @intCast(l.experts)));
++        try cuda.launch.launch(kit.experts.prompt.gateup_mul1, .{
++            .grid = .{ .x = @intCast(l.width / 128), .y = @intCast(nx), .z = 1 },
++            .block = .{ .x = 256, .y = 1, .z = 1 },
++        }, stream, &ga);
++
++        var da: cuda.Args = .{};
++        da.add(sc.xd);
++        da.add(l.down);
++        da.add(plan.items);
++        da.add(plan.counts);
++        da.add(plan.members);
++        da.add(l.svh_d);
++        da.add(y_s64);
++        da.add(wts);
++        da.add(@as(c_int, @intCast(l.width)));
++        da.add(@as(c_int, @intCast(l.dims)));
++        da.add(@as(c_int, @intCast(l.experts)));
++        da.add(@as(c_int, @intCast(rows)));
++        da.add(@as(c_int, @intCast(slots)));
++        try cuda.launch.launch(kit.fn_pf_dn_s64, .{
++            .grid = .{ .x = @intCast(l.dims / 256), .y = @intCast(nx), .z = 1 },
++            .block = .{ .x = 256, .y = 1, .z = 1 },
++        }, stream, &da);
++    }
++
+     pub fn runMoe(
+         kit: *Kit,
+         router: *const cuda.grouped.Router,
+@@ -1084,13 +1280,224 @@ pub const Kit = struct {
+         plan: cuda.grouped.Plan,
+         y: u64,
+         is_prompt: bool,
++        planned: bool,
+     ) !void {
++        const fast_k8 = l.codebook == .mul1 and l.uniform_k2 == 8 and l.dims % 128 == 0 and l.width % 128 == 0 and
++            l.act_mode == 1 and l.limit == 0 and l.gu_stride == 0 and slots >= 2;
++        if (is_prompt and kit.canPromptFast(l, slots)) {
++            const sc = try kit.ensurePrompt(l, rows, slots);
++            const pairs = rows * slots;
++            const topk = slots - 1;
++            try router.route(stream, picks, pairs, l.experts + 1, 64, plan);
++            const nx = cuda.grouped.maxItems(pairs, l.experts + 1, 64);
++
++            const rot_items = rows * topk * (l.dims >> 7);
++            var ra: cuda.Args = .{};
++            ra.add(x);
++            ra.add(@as(c_int, @intCast(l.dims)));
++            ra.add(picks);
++            ra.add(l.suh_g);
++            ra.add(l.suh_u);
++            ra.add(sc.xg);
++            ra.add(sc.xu);
++            ra.add(@as(c_int, @intCast(l.dims)));
++            ra.add(@as(c_int, @intCast(slots)));
++            ra.add(@as(c_int, @intCast(topk)));
++            ra.add(@as(c_int, @intCast(l.experts)));
++            ra.add(@as(c_int, @intCast(rot_items)));
++            try cuda.launch.launch(kit.fn_rot_in_2, .{
++                .grid = .{ .x = @intCast((rot_items + 7) / 8), .y = 1, .z = 1 },
++                .block = .{ .x = 256, .y = 1, .z = 1 },
++            }, stream, &ra);
++
++            var ga: cuda.Args = .{};
++            ga.add(sc.xg);
++            ga.add(sc.xu);
++            ga.add(l.gate);
++            ga.add(l.up);
++            ga.add(plan.items);
++            ga.add(plan.counts);
++            ga.add(plan.members);
++            ga.add(l.svh_g);
++            ga.add(l.svh_u);
++            ga.add(l.suh_d);
++            ga.add(sc.xd);
++            ga.add(@as(c_int, @intCast(l.dims)));
++            ga.add(@as(c_int, @intCast(l.width)));
++            ga.add(@as(c_int, 1)); // xdiv = 1 (!shared_input)
++            ga.add(l.limit);
++            ga.add(l.act_mode);
++            ga.add(@as(c_int, @intCast(l.experts)));
++            try cuda.launch.launch(kit.experts.prompt.gateup_mul1, .{
++                .grid = .{ .x = @intCast(l.width / 128), .y = @intCast(nx), .z = 1 },
++                .block = .{ .x = 256, .y = 1, .z = 1 },
++            }, stream, &ga);
++
++            var da: cuda.Args = .{};
++            da.add(sc.xd);
++            da.add(l.down);
++            da.add(plan.items);
++            da.add(plan.counts);
++            da.add(plan.members);
++            da.add(l.svh_d);
++            da.add(y);
++            da.add(@as(c_int, @intCast(l.width)));
++            da.add(@as(c_int, @intCast(l.dims)));
++            da.add(@as(c_int, @intCast(l.experts)));
++            try cuda.launch.launch(kit.fn_pf_dn_f32, .{
++                .grid = .{ .x = @intCast(l.dims / 256), .y = @intCast(nx), .z = 1 },
++                .block = .{ .x = 256, .y = 1, .z = 1 },
++            }, stream, &da);
++            return;
++        }
+         if (is_prompt and cuda.exl3_experts.prompt.eligible(l)) {
+             const sc = try kit.ensurePrompt(l, rows, slots);
+             return kit.experts.prompt.run(&kit.experts, router.*, stream, l, x, l.dims, picks, rows, sc, plan, y, l.experts);
+         }
+         try kit.ensureDecode(rows, slots);
+         const sc = try cuda.exl3_experts.fusedScratch(kit.decode_buf.?.ptr, l, rows, slots);
++        if (fast_k8 and rows <= 256) {
++            const g_sk = try cuda.exl3_experts.plan(l.dims, l.width, true);
++            const d_sk = try cuda.exl3_experts.plan(l.width, l.dims, false);
++            const g_per_warp = l.dims / (16 * g_sk * 4);
++            const d_per_warp = l.width / (16 * d_sk * 4);
++            if (d_sk == 1 and g_per_warp >= 2 and g_per_warp % 2 == 0 and d_per_warp >= 2 and d_per_warp % 2 == 0) {
++                const pairs = rows * slots;
++                const topk = slots - 1;
++                const rot_items = rows * topk * (l.dims >> 7);
++                const use_fused_group = !planned and rows <= 8 and slots <= 10 and l.experts <= 256;
++                var nx: usize = undefined;
++                var mt: usize = undefined;
++                var maxm: usize = undefined;
++                var uids: u64 = undefined;
++                var ucount: u64 = undefined;
++                var members: u64 = undefined;
++                var std_mode: c_int = 0;
++
++                if (use_fused_group) {
++                    nx = @min(rows * topk, l.experts);
++                    mt = (rows + 15) / 16;
++                    maxm = rows;
++                    uids = sc.ids;
++                    ucount = sc.count;
++                    members = sc.members;
++                    std_mode = 0;
++                    var gra: cuda.Args = .{};
++                    gra.add(x);
++                    gra.add(@as(c_int, @intCast(l.dims)));
++                    gra.add(picks);
++                    gra.add(l.suh_g);
++                    gra.add(l.suh_u);
++                    gra.add(sc.xg);
++                    gra.add(sc.xu);
++                    gra.add(uids);
++                    gra.add(ucount);
++                    gra.add(members);
++                    gra.add(@as(c_int, @intCast(rows)));
++                    gra.add(@as(c_int, @intCast(l.dims)));
++                    gra.add(@as(c_int, @intCast(slots)));
++                    gra.add(@as(c_int, @intCast(topk)));
++                    gra.add(@as(c_int, @intCast(l.experts)));
++                    gra.add(@as(c_int, @intCast(maxm)));
++                    gra.add(@as(c_int, @intCast(rot_items)));
++                    try cuda.launch.launch(kit.fn_group_rot, .{
++                        .grid = .{ .x = @intCast(1 + (rot_items + 7) / 8), .y = 1, .z = 1 },
++                        .block = .{ .x = 256, .y = 1, .z = 1 },
++                    }, stream, &gra);
++                } else {
++                    if (!planned) try router.route(stream, picks, pairs, l.experts + 1, 16, plan);
++                    nx = if (planned) @min(rows * topk, l.experts) else cuda.grouped.maxItems(pairs, l.experts + 1, 16);
++                    mt = 1;
++                    maxm = 16;
++                    uids = plan.items;
++                    ucount = plan.counts;
++                    members = plan.members;
++                    std_mode = 1;
++                    var ra: cuda.Args = .{};
++                    ra.add(x);
++                    ra.add(@as(c_int, @intCast(l.dims)));
++                    ra.add(picks);
++                    ra.add(l.suh_g);
++                    ra.add(l.suh_u);
++                    ra.add(sc.xg);
++                    ra.add(sc.xu);
++                    ra.add(@as(c_int, @intCast(l.dims)));
++                    ra.add(@as(c_int, @intCast(slots)));
++                    ra.add(@as(c_int, @intCast(topk)));
++                    ra.add(@as(c_int, @intCast(l.experts)));
++                    ra.add(@as(c_int, @intCast(rot_items)));
++                    try cuda.launch.launch(kit.fn_rot_in_2, .{
++                        .grid = .{ .x = @intCast((rot_items + 7) / 8), .y = 1, .z = 1 },
++                        .block = .{ .x = 256, .y = 1, .z = 1 },
++                    }, stream, &ra);
++                }
++
++                const gu_a: LdEpiArgs = .{
++                    .X0 = sc.xg,
++                    .X1 = sc.xu,
++                    .TP0 = l.gate,
++                    .TP1 = l.up,
++                    .uids = uids,
++                    .ucount = ucount,
++                    .members = members,
++                    .Z = sc.z,
++                    .pick = picks,
++                    .sv0 = l.svh_g,
++                    .sv1 = l.svh_u,
++                    .sd = l.suh_d,
++                    .xd = sc.xd,
++                    .y = 0,
++                    .ticket = kit.decode_ticket.ptr,
++                    .K = @intCast(l.dims),
++                    .N = @intCast(l.width),
++                    .P = @intCast(pairs),
++                    .SK = @intCast(g_sk),
++                    .maxm = @intCast(maxm),
++                    .slots = @intCast(slots),
++                    .E = @intCast(l.experts),
++                    .std_mode = std_mode,
++                };
++                var ga: cuda.Args = .{};
++                ga.add(gu_a);
++                try cuda.launch.launch(kit.fn_x3ld_gu, .{
++                    .grid = .{ .x = @intCast(nx), .y = @intCast(l.width / 128), .z = @intCast(2 * g_sk * mt) },
++                    .block = .{ .x = 128, .y = 1, .z = 1 },
++                }, stream, &ga);
++
++                const dn_a: LdEpiArgs = .{
++                    .X0 = sc.xd,
++                    .X1 = sc.xd,
++                    .TP0 = l.down,
++                    .TP1 = l.down,
++                    .uids = uids,
++                    .ucount = ucount,
++                    .members = members,
++                    .Z = 0,
++                    .pick = picks,
++                    .sv0 = l.svh_d,
++                    .sv1 = 0,
++                    .sd = 0,
++                    .xd = 0,
++                    .y = y,
++                    .ticket = 0,
++                    .K = @intCast(l.width),
++                    .N = @intCast(l.dims),
++                    .P = @intCast(pairs),
++                    .SK = 1,
++                    .maxm = @intCast(maxm),
++                    .slots = @intCast(slots),
++                    .E = @intCast(l.experts),
++                    .std_mode = std_mode,
++                };
++                var da: cuda.Args = .{};
++                da.add(dn_a);
++                try cuda.launch.launch(kit.fn_x3ld_dn, .{
++                    .grid = .{ .x = @intCast(nx), .y = @intCast(l.dims / 128), .z = @intCast(mt) },
++                    .block = .{ .x = 128, .y = 1, .z = 1 },
++                }, stream, &da);
++                return;
++            }
++        }
+         try kit.experts.runWith(stream, l, x, l.dims, .bf16, picks, 0, rows, 0, sc, y, .{
+             .router = router,
+             .plan = plan,
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index 1a5ef75e6f..a8e4b68936 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -16,8 +16,8 @@ pub fn routeAndRun(self: anytype, native: *const mixed.Owned, n: usize, pairs: u
+     const s = self.s;
+     const owned = &native.experts;
+     const can_fuse = !self.hooks.prompt and n >= 1 and n <= 8 and native.world == 1 and
+-        native.exl3 == null and native.tfq5 == null and native.tfq3 == null and !@import("cuda_moe_s64.zig").eligible(self, native, n) and
+-        (owned.format == .nvfp4 or (owned.format == .fp8g and self.k.fp8_waves != null)) and
++        native.tfq5 == null and native.tfq3 == null and !@import("cuda_moe_s64.zig").eligible(self, native, n) and
++        (native.exl3 != null or owned.format == .nvfp4 or (owned.format == .fp8g and self.k.fp8_waves != null)) and
+         owned.count == experts_n and experts_n <= 256 and s.slots >= 2 and s.slots - 1 <= 8 and
+         keep.moe_ids == 0 and keep.moe_wts == 0 and @hasField(@TypeOf(self.tri), "own") and self.tri.own != null;
+     if (can_fuse) {
+@@ -40,8 +40,26 @@ fn runPlanned(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize,
+     if (native.exl3) |*el| {
+         const kit = self.k.exl3 orelse return error.UnsupportedQuantization;
+         if (native.world != 1) return error.UnsupportedQuantization;
++        const use_s64 = self.hooks.prompt and n >= 256 and self.hooks.moe_add == null and self.hooks.keep == null and
++            self.tri.writebackOwned() and dims % 128 == 0 and s.slots <= 15 and
++            kit.canPromptFast(el.layer, s.slots) and native.shared[2].exl3 != null;
++        if (use_s64) {
++            const glue = self.tri.own orelse return error.NativeGlueRequired;
++            if (native.shared[0].exl3 != null and native.shared[1].exl3 != null) {
++                try kit.runSharedGateUp(self.stream, native.shared[0].exl3.?, native.shared[1].exl3.?, s.mixed, n, s.shared_gate, s.shared_up);
++            } else {
++                try native.shared[0].exl3.?.matmul(self.k, self.stream, s.mixed, n, s.shared_gate, .bf16, s.native_part);
++                try native.shared[1].exl3.?.matmul(self.k, self.stream, s.mixed, n, s.shared_up, .bf16, s.native_part);
++            }
++            try glue.sharedSwiGLU(self.stream, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
++            try kit.runSharedDownStrided(self.stream, native.shared[2].exl3.?, s.shared_act, n, s.shared_out, dims);
++            try kit.runS64Init(self.stream, s.shared_out, s.wts, s.y, n, dims, s.slots);
++            try kit.runMoePromptS64(&self.k.router, self.stream, el.layer, s.mixed, s.picks, s.wts, n, s.slots, plan, s.y);
++            self.pending_s64 = true;
++            return;
++        }
+         const side = try shared.fork(self, native, n);
+-        try kit.runMoe(&self.k.router, self.stream, el.layer, s.mixed, s.picks, n, s.slots, plan, s.y, self.hooks.prompt);
++        try kit.runMoe(&self.k.router, self.stream, el.layer, s.mixed, s.picks, n, s.slots, plan, s.y, self.hooks.prompt, planned);
+         return shared.join(self, side, native, n);
+     }
+     if (native.tfq5) |*tl| {
+-- 
+2.56.0
+

@@ -1,0 +1,2054 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 11:30:17 +0700
+Subject: [PATCH] flashnext(cuda): EXL3 CUDA support on GB10 (dense3, x3seg,
+ lin2, pfdense, mul1 MoE, MTP/DFlash2)
+
+Wire ExLlamaV3 (EXL3, mul1 codebook; credit Turboderp/ExLlamaV3 MIT) into
+TensorFold CUDA Flash Next for NVIDIA GB10 (sm_121a):
+- Add mul1 4-bit 64-pair 3-stage cp.async tensor-core prompt MoE kernels
+  (tf_exl3_prompt_gu_mul1 / tf_exl3_prompt_down_mul1) in exl3_prompt.cuh.
+- Embed exl3_block dense3 (lanes), x3seg (multi-segment fusion with direct
+  strided output), lin2 (2-tile one-pass for M=17..32), and pfdense_k12/k16
+  prefill kernels for 6-bit dense linears and 8-bit lm_head.
+- Fuse shared expert gate/up into a single dense3 2-segment launch, write
+  shared down directly into y's shared slot, and overlap with routed EXL3 MoE.
+- Support F16 dense/HC/router/PLE weights, standalone ngram_embedding shards,
+  and GPU identity-slice head row extraction for MTP and DFlash2 64K NVFP4
+  shortlists with 100% row-count-invariant greedy token parity.
+---
+ zig/build/cuda_kernels.zig                    |    6 +
+ zig/kernels/cuda/exl3_experts.cu              |   24 +-
+ zig/kernels/cuda/exl3_prompt.cuh              |   14 +-
+ zig/src/cuda/exl3_prompt.zig                  |   20 +-
+ zig/src/cuda/kernels.zig                      |    6 +
+ zig/src/families/flashnext/cuda_batch.zig     |   16 +-
+ .../families/flashnext/cuda_batch_kernels.zig |   10 +
+ .../families/flashnext/cuda_batch_side.zig    |   19 +-
+ zig/src/families/flashnext/cuda_config.zig    |    6 +-
+ .../families/flashnext/cuda_dflash_open.zig   |   12 +-
+ .../flashnext/cuda_dflash_shortlist.zig       |   54 +
+ zig/src/families/flashnext/cuda_exl3.zig      | 1162 +++++++++++++++++
+ .../families/flashnext/cuda_mixed_experts.zig |    2 +
+ .../families/flashnext/cuda_moe_native.zig    |    9 +-
+ zig/src/families/flashnext/cuda_mtp.zig       |    9 +-
+ zig/src/families/flashnext/cuda_mtp_load.zig  |    8 +-
+ zig/src/families/flashnext/cuda_ple.zig       |   15 +-
+ .../families/flashnext/cuda_projection.zig    |    7 +
+ .../flashnext/cuda_projection_load.zig        |   10 +
+ zig/src/families/flashnext/cuda_prompt.zig    |   37 +-
+ .../families/flashnext/cuda_prompt_load.zig   |   25 +-
+ zig/src/families/flashnext/cuda_prompt_wt.zig |   29 +-
+ zig/src/families/flashnext/cuda_tiles.zig     |   10 +
+ .../families/flashnext/cuda_zero_slice.zig    |    8 +-
+ 24 files changed, 1453 insertions(+), 65 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_exl3.zig
+
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 85e64d3a2f..7efbaca587 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -215,6 +215,12 @@ pub const kernels = [_]Kernel{
+     .{ .name = "exl3_linear", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // exl3/linear.cu's device code, tensorfold_exl3_linear_v5
+     .{ .name = "exl3_experts", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // exl3/experts.cu's device code, tensorfold_exl3_experts
+     .{ .name = "exl3_candidate", .flags = &.{ "-O3", "--fmad=false", "--ftz=false" } }, // #806's EXL3 tiles: Dense's candidate
++    .{ .name = "exl3_block_linear", .src = "exl3_block/linear", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
++    .{ .name = "exl3_block_x3seg", .src = "exl3_block/x3seg", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
++    .{ .name = "exl3_block_dense3", .src = "exl3_block/dense3", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
++    .{ .name = "exl3_block_lin2", .src = "exl3_block/lin2", .min_sm = 90, .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
++    .{ .name = "exl3_block_pfdense_k12", .src = "exl3_block/pfdense_k12", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
++    .{ .name = "exl3_block_pfdense_k16", .src = "exl3_block/pfdense_k16", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+     // TFQ3 dense 3/4/5-bit 2D-AffineCoset + FWHT-128.
+     .{ .name = "tfq3", .flags = &.{ "-O3", "--use_fast_math" }, .min_sm = 80 },
+     // TFQ3 routed MoE 3/4/5-bit HeatAlloc kernels.
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index a2a440dbd1..992ae362fe 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -327,7 +327,7 @@ extern "C" __global__ void tf_exl3_prompt_rotate(const __nv_bfloat16* __restrict
+ }
+ 
+ // Gate and up of one width K2 (8: 4 bits, 6: 3 bits), the shared expert skipped before any payload read.
+-template <int K2>
++template <int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
+         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+@@ -340,8 +340,8 @@ __device__ __forceinline__ void prompt_gu(const half* __restrict__ Xg, const hal
+ 
+     __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];   // one buffer for either instantiation
+     __shared__ int rows_sh[TPM];
+-    if (xdiv > 1) tgateup<TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+-    else tgateup<2 * TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
++    if (xdiv > 1) tgateup<TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
++    else tgateup<2 * TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
+@@ -360,7 +360,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k6(const
+ }
+ 
+ // Block (256 model-width columns, item): y[row][slot][:] = the down epilogue of the item's pairs (this rank's share).
+-template <int K2>
++template <int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+         float* __restrict__ y, int K, int D, int skip) {
+@@ -376,7 +376,7 @@ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const u
+     __syncthreads();
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     float acc[TMT][TNB][4];
+-    tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
++    tmain<1, TPM, K2, CB>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
+     float* Ed = reinterpret_cast<float*>(smem_raw);
+     for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
+         if (hf) __syncthreads();
+@@ -465,3 +465,17 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_m8(cons
+         float* __restrict__ y, int K, int D, int skip, const int* __restrict__ k2) {
+     if (!other_width<8>(items, counts, k2, skip)) prompt_down<8>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);
+ }
++
++// 4-bit mul1 prompt gate/up and down (same arguments as tf_exl3_prompt_gu / tf_exl3_prompt_down).
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_mul1(const half* __restrict__ Xg, const half* __restrict__ Xu,
++        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
++        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
++        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
++    prompt_gu<8, CB_MUL1>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_mul1(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
++        float* __restrict__ y, int K, int D, int skip) {
++    prompt_down<8, CB_MUL1>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);
++}
+diff --git a/zig/kernels/cuda/exl3_prompt.cuh b/zig/kernels/cuda/exl3_prompt.cuh
+index cbbf60d12c..4ad8809540 100644
+--- a/zig/kernels/cuda/exl3_prompt.cuh
++++ b/zig/kernels/cuda/exl3_prompt.cuh
+@@ -4,14 +4,14 @@
+ #include "common/qmm_frag.cuh"
+ namespace tf_exl3_prompt {
+ using namespace tf_exl3;
+-// One mcg tile of K2 half-bits a value (8: 4 bits, 6: 3 bits) from shared memory into this lane's B fragments.
+-template <int K2>
++// One tile of K2 half-bits a value (8: 4 bits, 6: 3 bits) from shared memory into this lane's B fragments.
++template <int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void decode_tile_p(const uint32_t* tile, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+     uint32_t w[lane_words<K2>()];
+     int word, offset;
+     lane_start<K2>(lane, word, offset);
+     for (int i = 0; i < lane_words<K2>(); ++i) w[i] = tile[(word + i) % tile_words<K2>()];
+-    decode_lane<K2, CB_MCG>(w, lane, b0, b1);
++    decode_lane<K2, CB>(w, lane, b0, b1);
+ }
+ __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
+     tf_common::cp16z(dst, src, valid);
+@@ -44,7 +44,7 @@ __device__ __forceinline__ void ttile(int q, int cb, int& mat, int& nt) {
+ }
+ 
+ // Main loop: acc[i][nb] = warp tile i x members nb * 8 .. + 7 over K; XR rows a stage (TPM if X0 == X1, else 2 TPM).
+-template <int MATS, int XR, int K2>
++template <int MATS, int XR, int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* __restrict__ X1, const uint64_t* __restrict__ tp0,
+         const uint64_t* __restrict__ tp1, const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, int xdiv,
+         half* stage, float (&acc)[TMT][TNB][4]) {
+@@ -101,7 +101,7 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+ #pragma unroll
+             for (int i = 0; i < TMT; ++i) {
+                 uint32_t b0[2], b1[2];
+-                decode_tile_p<K2>(ws + ((size_t)(warp * TMT + i) * TKT + kk) * TW, lane, b0, b1);
++                decode_tile_p<K2, CB>(ws + ((size_t)(warp * TMT + i) * TKT + kk) * TW, lane, b0, b1);
+                 a[i][0] = b0[0]; a[i][1] = b1[0]; a[i][2] = b0[1]; a[i][3] = b1[1];
+             }
+ #pragma unroll
+@@ -140,7 +140,7 @@ __device__ __forceinline__ void tspill(float* E, int ES, int col0, const float (
+         }
+ }
+ 
+-template <int XR, int K2>
++template <int XR, int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half* __restrict__ Xu, const uint64_t* __restrict__ Tg,
+         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+         const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd,
+@@ -152,7 +152,7 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
+     __syncthreads();
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     float acc[TMT][TNB][4];
+-    tmain<2, XR, K2>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
++    tmain<2, XR, K2, CB>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
+     float* Eg = reinterpret_cast<float*>(smem_raw);
+     int mat, nt;
+     ttile<2>(warp * TMT, cb, mat, nt);
+diff --git a/zig/src/cuda/exl3_prompt.zig b/zig/src/cuda/exl3_prompt.zig
+index a9733bf04e..c000369365 100644
+--- a/zig/src/cuda/exl3_prompt.zig
++++ b/zig/src/cuda/exl3_prompt.zig
+@@ -30,9 +30,11 @@ fn builtMixed(mask: u32) bool {
+ }
+ pub fn eligible(l: ex.Layer) bool {
+     const w = widths(l);
+-    const gu = built(w.gu) or builtMixed(l.mixed_gu);
+-    const d = built(w.d) or builtMixed(l.mixed_d);
+-    return l.codebook == .mcg and gu and d and l.gu_stride == 0 and l.dims > 0 and l.width > 0 and l.dims % 256 == 0 and l.width % 128 == 0 and (l.act_mode == 0 or l.act_mode == 1);
++    const ok_cb = if (l.codebook == .mcg)
++        (built(w.gu) or builtMixed(l.mixed_gu)) and (built(w.d) or builtMixed(l.mixed_d))
++    else
++        l.codebook == .mul1 and w.gu == 8 and w.d == 8;
++    return ok_cb and l.gu_stride == 0 and l.dims > 0 and l.width > 0 and l.dims % 256 == 0 and l.width % 128 == 0 and (l.act_mode == 0 or l.act_mode == 1);
+ }
+ fn mul(a: usize, b: usize) !usize {
+     return std.math.mul(usize, a, b) catch error.Exl3Shape;
+@@ -78,6 +80,8 @@ pub const Kernels = struct {
+     down_k6: Function, // 3-bit down, down's arguments
+     gateup_m: [3]Function, // mixed widths at 2, 3 and 4 bits: gateup's arguments, then the per-expert widths
+     down_m: [3]Function,
++    gateup_mul1: Function, // 4-bit mul1 gate and up
++    down_mul1: Function, // 4-bit mul1 down
+     pub fn resolve(mod: Module) !Kernels {
+         return .{
+             .rotate = try mod.function("tf_exl3_prompt_rotate"),
+@@ -87,6 +91,8 @@ pub const Kernels = struct {
+             .down_k6 = try mod.function("tf_exl3_prompt_down_k6"),
+             .gateup_m = .{ try mod.function("tf_exl3_prompt_gu_m4"), try mod.function("tf_exl3_prompt_gu_m6"), try mod.function("tf_exl3_prompt_gu_m8") },
+             .down_m = .{ try mod.function("tf_exl3_prompt_down_m4"), try mod.function("tf_exl3_prompt_down_m6"), try mod.function("tf_exl3_prompt_down_m8") },
++            .gateup_mul1 = try mod.function("tf_exl3_prompt_gu_mul1"),
++            .down_mul1 = try mod.function("tf_exl3_prompt_down_mul1"),
+         };
+     }
+     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
+@@ -108,13 +114,17 @@ pub const Kernels = struct {
+         }
+         const items = grouped.maxItems(pairs, count, tile);
+         const gu = .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id };
+-        if (built(w.gu)) {
++        if (l.codebook == .mul1) {
++            try go(k.gateup_mul1, s, .{ l.width / 128, items, 1 }, 256, gu);
++        } else if (built(w.gu)) {
+             try go(if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu);
+         } else for (k.gateup_m, mixed_widths) |f, k2| { // a launch a width the layer has
+             if (l.mixed_gu & @as(u32, 1) << k2 != 0) try go(f, s, .{ l.width / 128, items, 1 }, 256, gu ++ .{l.gate_k2});
+         }
+         const dn = .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id };
+-        if (built(w.d)) {
++        if (l.codebook == .mul1) {
++            try go(k.down_mul1, s, .{ l.dims / 256, items, 1 }, 256, dn);
++        } else if (built(w.d)) {
+             try go(if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, dn);
+         } else for (k.down_m, mixed_widths) |f, k2| {
+             if (l.mixed_d & @as(u32, 1) << k2 != 0) try go(f, s, .{ l.dims / 256, items, 1 }, 256, dn ++ .{l.down_k2});
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index 5d470a1538..b97571754e 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -251,3 +251,9 @@ pub const train_attn: []const u8 = if (available) &Blob("fatbin_train_attn").byt
+ pub const flashnext_train: []const u8 = if (available) &Blob("fatbin_flashnext_train").bytes else &.{};
+ pub const attn_train: []const u8 = if (available) &Blob("fatbin_attn_train").bytes else &.{};
+ pub const qwen27_train: []const u8 = if (available) &Blob("fatbin_qwen27_train").bytes else &.{};
++pub const exl3_block_linear: []const u8 = if (available) &Blob("fatbin_exl3_block_linear").bytes else &.{};
++pub const exl3_block_x3seg: []const u8 = if (available) &Blob("fatbin_exl3_block_x3seg").bytes else &.{};
++pub const exl3_block_dense3: []const u8 = if (available) &Blob("fatbin_exl3_block_dense3").bytes else &.{};
++pub const exl3_block_lin2: []const u8 = if (available) &Blob("fatbin_exl3_block_lin2").bytes else &.{};
++pub const exl3_block_pfdense_k12: []const u8 = if (available) &Blob("fatbin_exl3_block_pfdense_k12").bytes else &.{};
++pub const exl3_block_pfdense_k16: []const u8 = if (available) &Blob("fatbin_exl3_block_pfdense_k16").bytes else &.{};
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 169fa718f6..89685436da 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -121,10 +121,16 @@ pub fn Pass(comptime Tri: type) type {
+ 
+         /// qmm.cu's arithmetic over m rows into out (bf16) or part (fp32 K slices); returns the slices (1 when folded).
+         pub fn lane(self: *Self, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
+-            if (self.bf16_branch and part == self.s.part) if (w.native) |native| {
+-                try self.k.nativeMatmul(self.stream, x, w.k, m, native, part, self.s.native_part, .bf16);
+-                return 1;
+-            };
++            if (self.bf16_branch and part == self.s.part) {
++                if (w.exl3) |xp| {
++                    try xp.matmul(self.k, self.stream, x, m, part, .bf16, self.s.native_part);
++                    return 1;
++                }
++                if (w.native) |native| {
++                    try self.k.nativeMatmul(self.stream, x, w.k, m, native, part, self.s.native_part, .bf16);
++                    return 1;
++                }
++            }
+             if (try zs.lane(self.k, self.stream, self.s, self.zero_slices, x, w, part, m, sk)) |one| return one;
+             return tiles.matmul(self.k, self.stream, x, xs, w, out, part, self.s.native_part, m, sk);
+         }
+@@ -558,7 +564,7 @@ pub fn Pass(comptime Tri: type) type {
+                 }
+                 try hc.stepAttn(self, lw.attn_hc, n, keep.attn_hc);
+                 if (self.hooks.taps.set) |t| try t.after(self, layer);
+-                self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
++                self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.isDirect());
+                 self.bf16_branch = self.zero_slices and n >= 64 and hc.wbDownEligible(self, lw.mlp_hc, n, keep.mlp_hc);
+                 if (lw.linear) try self.gdnBlock(lw, layer, wt.linearIndex(layer), keep) else try self.attnBlockKeep(lw, wt.attnIndex(layer), keep);
+                 if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index ae9c7ec1fd..eb2dbc0cc3 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -91,6 +91,8 @@ pub const Kernels = struct {
+     tfq3: ?cuda.tfq3.Kernels = null,
+     /// TFQ5 routed experts (1.5..5.0 bpw Gaussian Trellis) when serving a TFQ5 checkpoint.
+     tfq5: ?cuda.tfq5.Kernels = null,
++    /// EXL3 (mul1) dense and routed expert kernels when serving an EXL3 checkpoint.
++    exl3: ?*@import("cuda_exl3.zig").Kit = null,
+     expert_tile: ?cuda.experts_tile.Tile = null,
+     /// Register-lean <=8-row NVFP4 equal-wave decode launchers (cnt <= 8 guaranteed).
+     nvfp4_r8: ?cuda.experts_nvfp4_r8.Kernels = null,
+@@ -134,6 +136,7 @@ pub const Kernels = struct {
+         k.hc_decode_fuse = @import("cuda_batch_hc.zig").decodeOn();
+         k.tfq3 = null;
+         k.tfq5 = null;
++        k.exl3 = null;
+         k.expert_tile = null;
+         k.nvfp4_r8 = null;
+         k.fp8_waves = null;
+@@ -230,7 +233,14 @@ pub const Kernels = struct {
+         }
+     }
+ 
++    pub fn loadExl3(k: *Kernels, gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream) !void {
++        if (k.exl3 == null) {
++            k.exl3 = try @import("cuda_exl3.zig").Kit.init(gpa, d, stream);
++        }
++    }
++
+     pub fn deinit(k: *Kernels) void {
++        if (k.exl3) |x| x.deinit();
+         if (k.tfq5) |*t| t.unload();
+         if (k.tfq3) |*t| t.unload();
+         if (k.expert_tile) |*tile| tile.unload();
+diff --git a/zig/src/families/flashnext/cuda_batch_side.zig b/zig/src/families/flashnext/cuda_batch_side.zig
+index 7043f96c48..329d37ca53 100644
+--- a/zig/src/families/flashnext/cuda_batch_side.zig
++++ b/zig/src/families/flashnext/cuda_batch_side.zig
+@@ -36,8 +36,17 @@ pub const Side = struct {
+ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
+     const s = pass.s;
+     const glue = pass.tri.own orelse return error.NativeGlueRequired;
+-    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+-    try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
++    if (native.shared[0].exl3 != null and native.shared[1].exl3 != null) {
++        const kit = pass.k.exl3 orelse return error.UnsupportedQuantization;
++        try kit.runSharedGateUp(st, native.shared[0].exl3.?, native.shared[1].exl3.?, s.mixed, n, s.shared_gate, s.shared_up);
++    } else {
++        if (native.shared[0].exl3) |g| {
++            try g.matmul(pass.k, st, s.mixed, n, s.shared_gate, .bf16, s.native_part);
++        } else try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
++        if (native.shared[1].exl3) |u| {
++            try u.matmul(pass.k, st, s.mixed, n, s.shared_up, .bf16, s.native_part);
++        } else try pass.k.nativeMatmul(st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
++    }
+     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
+     try down(pass, st, s.shared_act, native, n);
+ }
+@@ -45,10 +54,14 @@ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
+ /// The whole shared down into y's slot at any eligible rows (faster than the prompt tile and scatter); else scatter.
+ pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usize) !void {
+     const s = pass.s;
++    const glue = pass.tri.own orelse return error.NativeGlueRequired;
++    if (native.shared[2].exl3) |d| {
++        const kit = pass.k.exl3 orelse return error.UnsupportedQuantization;
++        return kit.runSharedDownStrided(st, d, input, n, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
++    }
+     const w = native.shared[2].native.?;
+     if (w.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, native.shared_width, s.slots * dims))
+         return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
+-    const glue = pass.tri.own orelse return error.NativeGlueRequired;
+     try pass.k.nativeMatmul(st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
+     try glue.sharedScatter(st, s.shared_out, s.y, n, dims, s.slots);
+ }
+diff --git a/zig/src/families/flashnext/cuda_config.zig b/zig/src/families/flashnext/cuda_config.zig
+index 4ed0561631..2d161e5e87 100644
+--- a/zig/src/families/flashnext/cuda_config.zig
++++ b/zig/src/families/flashnext/cuda_config.zig
+@@ -118,7 +118,7 @@ fn geometry(text: std.json.ObjectMap) ?[]const u8 {
+     return semantics(text);
+ }
+ 
+-pub const Mode = enum { affine, modelopt, tfq3, bf16 };
++pub const Mode = enum { affine, modelopt, tfq3, bf16, exl3 };
+ 
+ fn tfq3Mismatch(text: std.json.ObjectMap, quant: ?std.json.ObjectMap) ?[]const u8 {
+     if (quant) |q| {
+@@ -236,11 +236,13 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Checked {
+     const quant = if (root.get("quantization")) |v| (if (v == .object) v.object else null) else null;
+     const is_tfq3 = @import("cuda_tfq3.zig").isTfq3(gpa, io, dir);
+     const listed = object(root, "quantization_config");
++    const is_exl3 = @import("cuda_exl3.zig").isExl3Quant(listed);
+     // no quantization block at all: the checkpoint's own BF16 weights
+-    const selected: Mode = if (is_tfq3) .tfq3 else if (quant != null) .affine else if (listed != null) .modelopt else .bf16;
++    const selected: Mode = if (is_tfq3) .tfq3 else if (quant != null) .affine else if (is_exl3) .exl3 else if (listed != null) .modelopt else .bf16;
+     var field = switch (selected) {
+         .tfq3 => tfq3Mismatch(text, quant),
+         .affine => mismatch(text, quant),
++        .exl3 => @import("cuda_exl3.zig").quantMismatch(listed.?) orelse geometry(text),
+         .modelopt => modeloptMismatch(text, listed.?),
+         .bf16 => geometry(text),
+     };
+diff --git a/zig/src/families/flashnext/cuda_dflash_open.zig b/zig/src/families/flashnext/cuda_dflash_open.zig
+index 4267da7ad1..26cff26d73 100644
+--- a/zig/src/families/flashnext/cuda_dflash_open.zig
++++ b/zig/src/families/flashnext/cuda_dflash_open.zig
+@@ -87,10 +87,18 @@ pub fn Open(comptime Cuda: type) type {
+                 break :blk try Subset.init(gpa, own.engine.driver, ht.bytes, c.vocab, c.hidden);
+             };
+             errdefer if (subset) |sub| sub.deinit();
+-            // after picom-codenv/qwen4-35b-dgx-spark-sglang (Apache-2.0): fixed 64K NVFP4 shortlist of a BF16 LM head
++            // after picom-codenv/qwen4-35b-dgx-spark-sglang (Apache-2.0): fixed 64K NVFP4 shortlist of a BF16 or EXL3 LM head
+             const shortlist: ?*Shortlist = blk: {
+                 if (subset != null or !Shortlist.enabled()) break :blk null;
+-                if (own.engine.head_q.native == null or c.vocab != @import("cuda_dflash_shortlist.zig").expected_vocab) break :blk null;
++                if (c.vocab != @import("cuda_dflash_shortlist.zig").expected_vocab) break :blk null;
++                if (own.engine.head_q.exl3 != null) {
++                    const sl_ids = try @import("cuda_dflash_shortlist.zig").unpackIds(gpa);
++                    defer gpa.free(sl_ids);
++                    const rows = try @import("cuda_exl3.zig").extractHeadRows(gpa, own.engine.driver, own.stream, &own.engine.store, sl_ids);
++                    defer gpa.free(rows);
++                    break :blk try Shortlist.initSelected(gpa, own.engine.driver, sl_ids, rows, c.hidden);
++                }
++                if (own.engine.head_q.native == null) break :blk null;
+                 const ht = own.engine.store.tensor("language_model.lm_head.weight") catch break :blk null;
+                 if (ht.dtype != .bf16) break :blk null;
+                 break :blk try Shortlist.init(gpa, own.engine.driver, ht.bytes, c.vocab, c.hidden);
+diff --git a/zig/src/families/flashnext/cuda_dflash_shortlist.zig b/zig/src/families/flashnext/cuda_dflash_shortlist.zig
+index d6ab62e904..4bdcb793a8 100644
+--- a/zig/src/families/flashnext/cuda_dflash_shortlist.zig
++++ b/zig/src/families/flashnext/cuda_dflash_shortlist.zig
+@@ -74,6 +74,60 @@ pub const Shortlist = struct {
+         return sl;
+     }
+ 
++    pub fn initSelected(gpa: std.mem.Allocator, driver: *const cuda.Driver, ids_in: []const u32, selected_bytes: []const u8, dims: usize) !*Shortlist {
++        const n = ids_in.len;
++        if (dims % 64 != 0 or selected_bytes.len != n * dims * 2) return error.UnexpectedTensor;
++        const ids = try gpa.dupe(u32, ids_in);
++        errdefer gpa.free(ids);
++
++        var amax: f32 = 0;
++        for (0..n) |r| amax = @max(amax, quant.maxAbs(selected_bytes[r * dims * 2 ..][0 .. dims * 2]));
++        const gs = quant.nvfp4GlobalScale(amax);
++
++        const raw_codes = try gpa.alloc(u8, n * (dims / 2));
++        defer gpa.free(raw_codes);
++        const raw_scales = try gpa.alloc(u8, n * (dims / 16));
++        defer gpa.free(raw_scales);
++        const Ctx = struct { src: []const u8, codes: []u8, scales: []u8, dims: usize, gs: f32 };
++        quant.parallelRows(n, Ctx{ .src = selected_bytes, .codes = raw_codes, .scales = raw_scales, .dims = dims, .gs = gs }, struct {
++            fn run(c: Ctx, r0: usize, r1: usize) void {
++                for (r0..r1) |r| {
++                    quant.quantNvfp4Row(
++                        c.src[r * c.dims * 2 ..][0 .. c.dims * 2],
++                        c.codes[r * (c.dims / 2) ..][0 .. c.dims / 2],
++                        c.scales[r * (c.dims / 16) ..][0 .. c.dims / 16],
++                        c.dims,
++                        c.gs,
++                    );
++                }
++            }
++        }.run);
++
++        const npad = cuda.nvfp4.padded(n);
++        const words = try gpa.alloc(u32, npad / 64 * (dims / 64) * 512);
++        defer gpa.free(words);
++        const scales = try gpa.alloc(u8, npad * (dims / 16));
++        defer gpa.free(scales);
++        cuda.nvfp4.packWords(words, raw_codes, n, dims);
++        cuda.nvfp4.packScales(scales, raw_scales, n, dims);
++
++        var proj = Projection.empty(driver);
++        proj.w = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(words));
++        errdefer proj.w.free();
++        proj.s = try cuda.DeviceBuffer.fromHost(driver, scales);
++        errdefer proj.s.free();
++        proj.n = n;
++        proj.k = dims;
++        proj.native = cuda.nvfp4.weight(proj.w.ptr, proj.s.ptr, gs, n, dims);
++
++        var ids_dev = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(ids));
++        errdefer ids_dev.free();
++
++        const sl = try gpa.create(Shortlist);
++        sl.* = .{ .gpa = gpa, .w = proj, .ids = ids, .ids_dev = ids_dev };
++        return sl;
++    }
++
+     pub fn deinit(sl: *Shortlist) void {
+         sl.ids_dev.free();
+         sl.w.free();
+diff --git a/zig/src/families/flashnext/cuda_exl3.zig b/zig/src/families/flashnext/cuda_exl3.zig
+new file mode 100644
+index 0000000000..c7847923f7
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_exl3.zig
+@@ -0,0 +1,1162 @@
++//! ExLlamaV3 (EXL3, mul1 codebook) support for Flash Next on CUDA: dense projections, stitched projections, and routed MoE.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const wt = @import("cuda_prompt_wt.zig");
++const projection = @import("cuda_projection.zig");
++const ops = @import("cuda_batch_ops.zig");
++const bdense = cuda.exl3.block.dense;
++const blin2 = cuda.exl3.block.lin2;
++
++const mul1_magic: u32 = 0x83DCD12D;
++const toBf16 = core.bf16_round.bits;
++
++pub const max_parts: usize = 4;
++const tmp_rows: usize = 128;
++const tmp_cols: usize = 8192;
++
++const pfd_cfgs = [_][5]u32{
++    .{ 128, 2, 4, 2, 3 },
++    .{ 128, 2, 4, 2, 4 },
++    .{ 128, 4, 2, 2, 3 },
++    .{ 64, 2, 2, 2, 4 },
++    .{ 64, 1, 4, 2, 4 },
++    .{ 128, 2, 4, 2, 2 },
++    .{ 32, 1, 4, 2, 4 },
++    .{ 256, 4, 2, 2, 3 },
++};
++
++const PfdArgs = extern struct {
++    xh: u64 = 0,
++    T: u64 = 0,
++    stride_k: i64 = 0,
++    stride_nb: i64 = 0,
++    svh: u64 = 0,
++    bias: u64 = 0,
++    out: u64 = 0,
++    o_stride: i64 = 0,
++    M: c_int = 0,
++    K: c_int = 0,
++    N: c_int = 0,
++    group: c_int = 0,
++    out_type: c_int = 0,
++};
++
++fn pfdThreads(cfg: usize) u32 {
++    return pfd_cfgs[cfg][1] * pfd_cfgs[cfg][2] * 32;
++}
++
++fn pfdSmem(cfg: usize, k2: u32) u32 {
++    const bm, const wm, _, const ks, const nst = pfd_cfgs[cfg];
++    const a_bytes = bm * (16 * ks) * 2;
++    const w_bytes = ks * 8 * (4 * k2) * 4;
++    const ring = nst * (a_bytes + w_bytes);
++    const main = ring + 2 * (ks * 8 * 32 * 16);
++    const epi = (bm / wm) * 128 * 2 * 2;
++    return @max(main, epi);
++}
++
++fn pfdSymbol(comptime k2: u32, comptime lanes: bool, comptime cfg: usize) [:0]const u8 {
++    const c = pfd_cfgs[cfg];
++    return std.fmt.comptimePrint("_ZN9dsv41_pfd10pfd_kernelILi{d}ELb{d}ENS_3CfgILi{d}ELi{d}ELi{d}ELi{d}ELi{d}EEEEEvNS_4ArgsE", .{ k2, @intFromBool(lanes), c[0], c[1], c[2], c[3], c[4] });
++}
++
++fn pfdHeuristic(k: usize, n: usize, k2: u32, m: usize, sms: usize) [2]usize {
++    const nb = n / 128;
++    var best: ?usize = null;
++    var best_eff: f64 = -1.0;
++    for ([_]usize{ 0, 3, 6 }) |cfg| {
++        if (k % (16 * pfd_cfgs[cfg][3]) != 0) continue;
++        const bm = pfd_cfgs[cfg][0];
++        const blocks: usize = if (2 * (pfdSmem(cfg, k2) + 1024) <= 102400) 2 else 1;
++        const ctas = ((m + bm - 1) / bm) * nb;
++        const slots = sms * blocks;
++        const eff = @as(f64, @floatFromInt(ctas)) / @as(f64, @floatFromInt(((ctas + slots - 1) / slots) * slots));
++        if (eff > best_eff + 0.10) {
++            best = cfg;
++            best_eff = eff;
++        }
++    }
++    return .{ best orelse 0, 8 };
++}
++
++fn lanesEligible(k: usize, n: usize, k2: u32) bool {
++    if (k % 128 != 0 or n % 128 != 0) return false;
++    if (std.mem.indexOfScalar(u32, &bdense.dense3_k2s, k2) == null) return false;
++    const g = bdense.groupSteps(k2);
++    const kt = k / 16;
++    if (kt % g != 0) return false;
++    const pl = bdense.plan(k, n);
++    const denom = pl[0] * pl[1];
++    if (denom == 0 or kt % denom != 0) return false;
++    return (kt / denom) % g == 0;
++}
++
++fn bdenseDType(dt: cuda.exl3.DType) bdense.DType {
++    return switch (dt) {
++        .f16 => .f16,
++        .bf16 => .bf16,
++        .f32 => .f32,
++    };
++}
++
++pub fn isExl3Quant(quant: ?std.json.ObjectMap) bool {
++    const q = quant orelse return false;
++    const m = q.get("quant_method") orelse return false;
++    return m == .string and std.mem.eql(u8, m.string, "exl3");
++}
++
++pub fn quantMismatch(quant: std.json.ObjectMap) ?[]const u8 {
++    const m = quant.get("quant_method") orelse return "quantization_config.quant_method";
++    if (m != .string or !std.mem.eql(u8, m.string, "exl3")) return "quantization_config.quant_method";
++    const book = quant.get("codebook") orelse return "quantization_config.codebook";
++    if (book != .string or !std.mem.eql(u8, book.string, "mul1")) return "quantization_config.codebook";
++    const ver = quant.get("version") orelse return "quantization_config.version";
++    if (ver != .string or !std.mem.startsWith(u8, ver.string, "1.")) return "quantization_config.version";
++    return null;
++}
++
++pub fn f16ToBf16Bytes(gpa: std.mem.Allocator, src: []const u8) ![]u8 {
++    if (src.len % 2 != 0) return error.UnexpectedTensor;
++    const out = try gpa.alloc(u8, src.len);
++    const n = src.len / 2;
++    for (0..n) |i| {
++        const h: f16 = @bitCast(std.mem.readInt(u16, src[2 * i ..][0..2], .little));
++        const b = toBf16(@floatCast(h));
++        std.mem.writeInt(u16, out[2 * i ..][0..2], b, .little);
++    }
++    return out;
++}
++
++pub fn loadF16Dense(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safetensors.Tensor) !wt.Q4 {
++    if (t.rank != 2 or t.dtype != .f16 or t.dim(0) == 0 or t.dim(1) == 0 or t.dim(1) % 64 != 0)
++        return error.UnexpectedTensor;
++    const bf = try f16ToBf16Bytes(gpa, t.bytes);
++    defer gpa.free(bf);
++    return projection.dense(gpa, driver, .{ .dtype = .bf16, .rank = 2, .shape = t.shape, .bytes = bf });
++}
++
++const Group = struct {
++    trellis: core.safetensors.Tensor,
++    suh: core.safetensors.Tensor,
++    svh: core.safetensors.Tensor,
++    halves: u32,
++};
++
++fn readGroup(store: *wt.Store, base: []const u8, n: usize, k: usize) !Group {
++    var buf: [512]u8 = undefined;
++    const t = try store.hold(try std.fmt.bufPrint(&buf, "{s}.trellis", .{base}));
++    if (t.dtype != .i16 or t.rank != 3 or t.dim(0) != k / 16 or t.dim(1) != n / 16 or t.dim(2) % 8 != 0)
++        return error.UnexpectedTensor;
++    const halves: usize = t.dim(2) / 8;
++    if (halves < 2 or halves > 16) return error.UnsupportedQuantization;
++    const marker = try store.hold(try std.fmt.bufPrint(&buf, "{s}.mul1", .{base}));
++    if (marker.dtype != .i32 or marker.bytes.len != 4 or std.mem.readInt(u32, marker.bytes[0..4], .little) != mul1_magic)
++        return error.UnsupportedQuantization;
++    const suh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.suh", .{base}));
++    const svh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.svh", .{base}));
++    if (!suh.is(.f16, &.{k}) or !svh.is(.f16, &.{n})) return error.UnexpectedTensor;
++    return .{ .trellis = t, .suh = suh, .svh = svh, .halves = @intCast(halves) };
++}
++
++pub const Part = struct {
++    off: usize = 0,
++    n: usize = 0,
++    k: usize = 0,
++    trellis_or_w: cuda.DeviceBuffer,
++    suh: cuda.DeviceBuffer,
++    svh: cuda.DeviceBuffer,
++    exl3: ?cuda.exl3.Weight = null,
++    bf16: ?cuda.qmmf.Weight = null,
++    lanes: bool = false,
++
++    fn empty(d: *const cuda.Driver) Part {
++        const z: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0 };
++        return .{ .trellis_or_w = z, .suh = z, .svh = z };
++    }
++
++    fn free(self: *Part) void {
++        self.trellis_or_w.free();
++        self.suh.free();
++        self.svh.free();
++    }
++};
++
++pub const OwnedProj = struct {
++    gpa: std.mem.Allocator,
++    parts: [max_parts]Part,
++    len: usize = 0,
++    n: usize = 0,
++    k: usize = 0,
++
++    pub fn free(self: *OwnedProj) void {
++        for (self.parts[0..self.len]) |*p| p.free();
++        self.gpa.destroy(self);
++    }
++
++    pub fn matmul(
++        self: *const OwnedProj,
++        k_mod: anytype,
++        stream: cuda.Stream,
++        x: u64,
++        m: usize,
++        out: u64,
++        out_dtype: cuda.exl3.DType,
++        native_part: u64,
++    ) !void {
++        const kit = k_mod.exl3 orelse return error.UnsupportedQuantization;
++        const elem: usize = if (out_dtype == .f32) 4 else 2;
++
++        // Collect lanes-layout EXL3 parts so they run fused via dense3/x3seg (decode/verify) or pfdense (prefill).
++        var l_idx: [max_parts]usize = undefined;
++        var l_cnt: usize = 0;
++        var has_other = false;
++        for (self.parts[0..self.len], 0..) |p, i| {
++            if (p.lanes and p.exl3 != null) {
++                l_idx[l_cnt] = i;
++                l_cnt += 1;
++            } else {
++                has_other = true;
++            }
++        }
++
++        if (l_cnt > 0) {
++            if (m <= 128) {
++                var r0: usize = 0;
++                while (r0 < m) : (r0 += 32) {
++                    const bm = @min(32, m - r0);
++                    try kit.runLanesBlock(stream, self, l_idx[0..l_cnt], x + r0 * self.k * 2, bm, out + r0 * self.n * elem, out_dtype);
++                }
++            } else {
++                // Prefill (m > 128): use pfdense_k12 directly into strided out for 6-bit parts,
++                // else chunked dense3/lanes2 in <=32-row blocks.
++                var non_pfd: [max_parts]usize = undefined;
++                var non_pfd_cnt: usize = 0;
++                for (l_idx[0..l_cnt]) |pi| {
++                    const p = self.parts[pi];
++                    const w = p.exl3.?;
++                    if (w.halves == 12) {
++                        try kit.runPfd12(stream, w, x, m, out + p.off * elem, self.n, out_dtype);
++                    } else {
++                        non_pfd[non_pfd_cnt] = pi;
++                        non_pfd_cnt += 1;
++                    }
++                }
++                if (non_pfd_cnt > 0) {
++                    var r0: usize = 0;
++                    while (r0 < m) : (r0 += 32) {
++                        const bm = @min(32, m - r0);
++                        try kit.runLanesBlock(stream, self, non_pfd[0..non_pfd_cnt], x + r0 * self.k * 2, bm, out + r0 * self.n * elem, out_dtype);
++                    }
++                }
++            }
++            if (!has_other) return;
++        }
++
++        if (self.len == 1) {
++            const p = self.parts[0];
++            if (p.exl3) |w| {
++                if (w.halves == 16) {
++                    if (m > 128) return kit.runPfd16(stream, w, x, m, out, self.n, out_dtype);
++                    return kit.runLinearStrips(stream, w, x, m, out, out_dtype);
++                }
++                if (m > 128) return kit.dense.prompt(stream, w, x, .bf16, m, out, out_dtype);
++                return kit.dense.decode(stream, w, x, .bf16, m, out, out_dtype);
++            }
++            if (p.bf16) |nw| {
++                return k_mod.nativeMatmul(stream, x, p.k, m, nw, out, native_part, if (out_dtype == .f32) .f32 else .bf16);
++            }
++            return error.UnsupportedQuantization;
++        }
++        if (m == 1) {
++            for (self.parts[0..self.len]) |p| {
++                if (p.lanes and p.exl3 != null) continue;
++                const dst = out + p.off * elem;
++                if (p.exl3) |w| {
++                    try kit.dense.decode(stream, w, x, .bf16, 1, dst, out_dtype);
++                } else if (p.bf16) |nw| {
++                    try k_mod.nativeMatmul(stream, x, p.k, 1, nw, dst, native_part, if (out_dtype == .f32) .f32 else .bf16);
++                } else return error.UnsupportedQuantization;
++            }
++            return;
++        }
++        const unit_scale: usize = if (out_dtype == .f32) 2 else 1;
++        var r0: usize = 0;
++        while (r0 < m) : (r0 += tmp_rows) {
++            const bm = @min(tmp_rows, m - r0);
++            const xr = x + r0 * self.k * 2;
++            for (self.parts[0..self.len]) |p| {
++                if (p.lanes and p.exl3 != null) continue;
++                if (p.n > tmp_cols) return error.UnexpectedTensor;
++                if (p.exl3) |w| {
++                    try kit.dense.decode(stream, w, xr, .bf16, bm, kit.tmp.ptr, out_dtype);
++                } else if (p.bf16) |nw| {
++                    try k_mod.nativeMatmul(stream, xr, p.k, bm, nw, kit.tmp.ptr, native_part, if (out_dtype == .f32) .f32 else .bf16);
++                } else return error.UnsupportedQuantization;
++                try ops.copyCols(
++                    k_mod,
++                    stream,
++                    kit.tmp.ptr,
++                    p.n * unit_scale,
++                    out + (r0 * self.n + p.off) * elem,
++                    self.n * unit_scale,
++                    p.n * unit_scale,
++                    bm,
++                );
++            }
++        }
++    }
++};
++
++fn uploadExl3Part(gpa: std.mem.Allocator, driver: *const cuda.Driver, store: *wt.Store, base: []const u8, off: usize, n: usize, k: usize, allow_lanes: bool) !Part {
++    if (k % 128 != 0 or n % 128 != 0) return error.UnsupportedQuantization;
++    const gr = try readGroup(store, base, n, k);
++    const use_lanes = allow_lanes and lanesEligible(k, n, gr.halves);
++    const as_strips = use_lanes or (n / 128) > 1;
++    const st = cuda.exl3.strides(k, n, gr.halves, as_strips);
++    var t_buf = blk: {
++        if (use_lanes) {
++            const strips_buf: ?[]align(16) u8 = if ((n / 128) > 1)
++                try core.exl3_prepare.strips(gpa, gr.trellis.bytes, k / 16, n / 16, @as(usize, gr.halves) * 8)
++            else
++                null;
++            defer if (strips_buf) |sb| gpa.free(sb);
++            const src = if (strips_buf) |sb| @as([]const u8, sb) else gr.trellis.bytes;
++            const packed_lanes = try core.exl3_prepare.lanes(gpa, src, k / 16, gr.halves);
++            defer gpa.free(packed_lanes);
++            break :blk try cuda.DeviceBuffer.fromHost(driver, packed_lanes);
++        }
++        if (!as_strips) break :blk try cuda.DeviceBuffer.fromHost(driver, gr.trellis.bytes);
++        const packed_strips = try core.exl3_prepare.strips(gpa, gr.trellis.bytes, k / 16, n / 16, @as(usize, gr.halves) * 8);
++        defer gpa.free(packed_strips);
++        break :blk try cuda.DeviceBuffer.fromHost(driver, packed_strips);
++    };
++    errdefer t_buf.free();
++    var su_buf = try cuda.DeviceBuffer.fromHost(driver, gr.suh.bytes);
++    errdefer su_buf.free();
++    var sv_buf = try cuda.DeviceBuffer.fromHost(driver, gr.svh.bytes);
++    errdefer sv_buf.free();
++    const w: cuda.exl3.Weight = .{
++        .trellis = t_buf.ptr,
++        .suh = su_buf.ptr,
++        .svh = sv_buf.ptr,
++        .k = @intCast(k),
++        .n = @intCast(n),
++        .halves = gr.halves,
++        .codebook = .mul1,
++        .stride_k = st.k,
++        .stride_nb = st.nb,
++    };
++    if (!use_lanes and cuda.exl3.variantIndex(w.halves, w.codebook, cuda.exl3.planOf(w).wk) == null)
++        return error.UnsupportedQuantization;
++    return .{
++        .off = off,
++        .n = n,
++        .k = k,
++        .trellis_or_w = t_buf,
++        .suh = su_buf,
++        .svh = sv_buf,
++        .exl3 = w,
++        .lanes = use_lanes,
++    };
++}
++
++pub fn loadSingle(gpa: std.mem.Allocator, driver: *const cuda.Driver, store: *wt.Store, prefix: []const u8, n: usize, k: usize) !wt.Q4 {
++    const owned = try gpa.create(OwnedProj);
++    errdefer gpa.destroy(owned);
++    owned.* = .{ .gpa = gpa, .parts = @splat(Part.empty(driver)), .len = 0, .n = n, .k = k };
++    errdefer for (owned.parts[0..owned.len]) |*p| p.free();
++    owned.parts[0] = try uploadExl3Part(gpa, driver, store, prefix, 0, n, k, true);
++    owned.len = 1;
++    var q = wt.Q4.empty(driver);
++    q.n = n;
++    q.k = k;
++    q.exl3 = owned;
++    return q;
++}
++
++pub fn loadStitched(gpa: std.mem.Allocator, driver: *const cuda.Driver, store: *wt.Store, prefix: []const u8, names: []const []const u8, total_n: usize, k: usize) !wt.Q4 {
++    const owned = try gpa.create(OwnedProj);
++    errdefer gpa.destroy(owned);
++    owned.* = .{ .gpa = gpa, .parts = @splat(Part.empty(driver)), .len = 0, .n = total_n, .k = k };
++    errdefer for (owned.parts[0..owned.len]) |*p| p.free();
++
++    var buf: [512]u8 = undefined;
++    var off: usize = 0;
++    var bf_rows: std.ArrayList(u8) = .empty;
++    defer bf_rows.deinit(gpa);
++    var bf_off: usize = 0;
++    var bf_n: usize = 0;
++
++    const flushBf = struct {
++        fn run(a: std.mem.Allocator, drv: *const cuda.Driver, out_proj: *OwnedProj, bytes: *std.ArrayList(u8), part_off: usize, part_n: usize, part_k: usize) !void {
++            if (part_n == 0) return;
++            if (out_proj.len >= max_parts) return error.UnexpectedTensor;
++            var p = try projection.dense(a, drv, .{ .dtype = .bf16, .rank = 2, .shape = .{ part_n, part_k, 1, 1, 1 }, .bytes = bytes.items });
++            errdefer p.free();
++            out_proj.parts[out_proj.len] = .{
++                .off = part_off,
++                .n = part_n,
++                .k = part_k,
++                .trellis_or_w = p.w,
++                .suh = p.s,
++                .svh = p.b,
++                .bf16 = p.native,
++            };
++            out_proj.len += 1;
++            bytes.clearRetainingCapacity();
++        }
++    }.run;
++
++    for (names) |name| {
++        const base = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, name });
++        var tbuf: [512]u8 = undefined;
++        if (store.has(try std.fmt.bufPrint(&tbuf, "{s}.trellis", .{base}))) {
++            try flushBf(gpa, driver, owned, &bf_rows, bf_off, bf_n, k);
++            bf_n = 0;
++            if (owned.len >= max_parts) return error.UnexpectedTensor;
++            const tr = try store.hold(try std.fmt.bufPrint(&tbuf, "{s}.trellis", .{base}));
++            if (tr.rank != 3 or tr.dim(0) != k / 16) return error.UnexpectedTensor;
++            const pn = tr.dim(1) * 16;
++            owned.parts[owned.len] = try uploadExl3Part(gpa, driver, store, base, off, pn, k, true);
++            owned.len += 1;
++            off += pn;
++        } else {
++            const w = try store.hold(try std.fmt.bufPrint(&tbuf, "{s}.weight", .{base}));
++            if (w.rank != 2 or w.dim(1) != k) return error.UnexpectedTensor;
++            const pn = w.dim(0);
++            if (bf_n == 0) bf_off = off;
++            if (w.dtype == .bf16) {
++                try bf_rows.appendSlice(gpa, w.bytes);
++            } else if (w.dtype == .f16) {
++                const conv = try f16ToBf16Bytes(gpa, w.bytes);
++                defer gpa.free(conv);
++                try bf_rows.appendSlice(gpa, conv);
++            } else return error.UnsupportedQuantization;
++            bf_n += pn;
++            off += pn;
++        }
++    }
++    try flushBf(gpa, driver, owned, &bf_rows, bf_off, bf_n, k);
++    if (off != total_n) return error.UnexpectedTensor;
++
++    var q = wt.Q4.empty(driver);
++    q.n = total_n;
++    q.k = k;
++    q.exl3 = owned;
++    return q;
++}
++
++pub const OwnedMoe = struct {
++    layer: cuda.exl3_experts.Layer,
++    words: [3]cuda.DeviceBuffer,
++    ptrs: [3]cuda.DeviceBuffer,
++    k2: [3]cuda.DeviceBuffer,
++    suh: [3]cuda.DeviceBuffer,
++    svh: [3]cuda.DeviceBuffer,
++
++    pub fn free(self: *OwnedMoe) void {
++        for (0..3) |i| {
++            self.svh[i].free();
++            self.suh[i].free();
++            self.k2[i].free();
++            self.ptrs[i].free();
++            self.words[i].free();
++        }
++    }
++};
++
++pub fn loadMixed(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *wt.Store, prefix: []const u8) !@import("cuda_mixed_experts.zig").Owned {
++    const count = wt.experts_n;
++    const d = wt.dims;
++    const inter = wt.moe_w;
++    const mods = [3][]const u8{ "gate_proj", "up_proj", "down_proj" };
++
++    const z: cuda.DeviceBuffer = .{ .d = driver, .ptr = 0, .len = 0 };
++    var moe: OwnedMoe = .{
++        .layer = undefined,
++        .words = @splat(z),
++        .ptrs = @splat(z),
++        .k2 = @splat(z),
++        .suh = @splat(z),
++        .svh = @splat(z),
++    };
++    errdefer moe.free();
++
++    var uniform_k2: [3]u32 = .{ 0, 0, 0 };
++    var shared_input = true;
++    var first_suh: ?[]u8 = null;
++    defer if (first_suh) |s| gpa.free(s);
++
++    var buf: [256]u8 = undefined;
++    for (mods, 0..) |mod, m| {
++        const down = m == 2;
++        const n = if (down) d else inter;
++        const k = if (down) inter else d;
++        var tr: std.ArrayList(u8) = .empty;
++        defer tr.deinit(gpa);
++        var su: std.ArrayList(u8) = .empty;
++        defer su.deinit(gpa);
++        var sv: std.ArrayList(u8) = .empty;
++        defer sv.deinit(gpa);
++        const at = try gpa.alloc(usize, count);
++        defer gpa.free(at);
++        const widths = try gpa.alloc(i32, count);
++        defer gpa.free(widths);
++
++        var uni: u32 = 0;
++        var same_w = true;
++        for (0..count) |e| {
++            const base = try std.fmt.bufPrint(&buf, "{s}.experts.{d}.{s}", .{ prefix, e, mod });
++            const gr = try readGroup(store, base, n, k);
++            at[e] = tr.items.len;
++            widths[e] = @intCast(gr.halves);
++            if (e == 0) {
++                uni = gr.halves;
++                try tr.ensureTotalCapacity(gpa, count * gr.trellis.bytes.len);
++                try su.ensureTotalCapacity(gpa, count * gr.suh.bytes.len);
++                try sv.ensureTotalCapacity(gpa, count * gr.svh.bytes.len);
++            } else if (gr.halves != uni) {
++                same_w = false;
++            }
++            if (!down) {
++                if (first_suh) |fs| {
++                    if (!std.mem.eql(u8, fs, gr.suh.bytes)) shared_input = false;
++                } else {
++                    first_suh = try gpa.dupe(u8, gr.suh.bytes);
++                }
++            }
++            try tr.appendSlice(gpa, gr.trellis.bytes);
++            try su.appendSlice(gpa, gr.suh.bytes);
++            try sv.appendSlice(gpa, gr.svh.bytes);
++        }
++        uniform_k2[m] = if (same_w) uni else 0;
++        moe.words[m] = try cuda.DeviceBuffer.fromHost(driver, tr.items);
++        const table = try gpa.alloc(u64, count);
++        defer gpa.free(table);
++        for (table, at) |*tp, off| tp.* = moe.words[m].ptr + off;
++        moe.ptrs[m] = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(table));
++        moe.k2[m] = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(widths));
++        moe.suh[m] = try cuda.DeviceBuffer.fromHost(driver, su.items);
++        moe.svh[m] = try cuda.DeviceBuffer.fromHost(driver, sv.items);
++    }
++    store.release();
++
++    const uni_gu: u32 = if (uniform_k2[0] != 0 and uniform_k2[0] == uniform_k2[1]) uniform_k2[0] else 0;
++    const uni_all: u32 = if (uni_gu != 0 and uni_gu == uniform_k2[2]) uni_gu else 0;
++    moe.layer = .{
++        .gate = moe.ptrs[0].ptr,
++        .up = moe.ptrs[1].ptr,
++        .down = moe.ptrs[2].ptr,
++        .gate_k2 = moe.k2[0].ptr,
++        .up_k2 = moe.k2[1].ptr,
++        .down_k2 = moe.k2[2].ptr,
++        .suh_g = moe.suh[0].ptr,
++        .suh_u = moe.suh[1].ptr,
++        .svh_g = moe.svh[0].ptr,
++        .svh_u = moe.svh[1].ptr,
++        .suh_d = moe.suh[2].ptr,
++        .svh_d = moe.svh[2].ptr,
++        .experts = count,
++        .dims = d,
++        .width = inter,
++        .codebook = .mul1,
++        .uniform_k2 = uni_all,
++        .uniform_k2_gu = uni_gu,
++        .uniform_k2_d = uniform_k2[2],
++        .shared_input = shared_input,
++        .limit = 0,
++        .act_mode = 1, // Qwen4 SwiGLU in fp32
++    };
++
++    var shared: [3]wt.Q4 = @splat(wt.Q4.empty(driver));
++    errdefer for (&shared) |*p| p.free();
++    const gtr = try store.hold(try std.fmt.bufPrint(&buf, "{s}.shared_expert.gate_proj.trellis", .{prefix}));
++    if (gtr.rank != 3 or gtr.dim(0) != d / 16) return error.UnexpectedTensor;
++    const sw = gtr.dim(1) * 16;
++    if (!@import("cuda_widths.zig").sharedSupported(sw)) return error.UnexpectedTensor;
++    for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }, 0..) |name, i| {
++        const n = if (i == 2) d else sw;
++        const k = if (i == 2) sw else d;
++        const key = try std.fmt.bufPrint(&buf, "{s}.shared_expert.{s}", .{ prefix, name });
++        shared[i] = try loadSingle(gpa, driver, store, key, n, k);
++    }
++
++    const empty_routed: @import("cuda_modelopt_experts.zig").Owned = .{
++        .up = z,
++        .down = z,
++        .up_scale = z,
++        .down_scale = z,
++        .width = inter,
++        .dims = d,
++        .count = count,
++        .first = 0,
++        .format = .nvfp4,
++    };
++    return .{
++        .experts = empty_routed,
++        .exl3 = moe,
++        .shared = shared,
++        .rank = 0,
++        .world = 1,
++        .split_shared = false,
++        .shared_width = sw,
++    };
++}
++
++pub const Kit = struct {
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    dense: cuda.exl3.Dense,
++    experts: cuda.exl3_experts.Experts,
++    mod_linear: cuda.Module,
++    mod_x3seg: cuda.Module,
++    mod_dense3: cuda.Module,
++    mod_lin2: ?cuda.Module = null,
++    mod_pfd12: cuda.Module,
++    mod_pfd16: cuda.Module,
++    bdense_fns: bdense.Functions,
++    pfd12: [pfd_cfgs.len]cuda.Function,
++    pfd16: [pfd_cfgs.len]cuda.Function,
++    seg_xh: cuda.DeviceBuffer,
++    seg_z: cuda.DeviceBuffer,
++    seg_cnt: cuda.DeviceBuffer,
++    pf_xh: cuda.DeviceBuffer,
++    pdl: bool = true,
++    tmp: cuda.DeviceBuffer,
++    decode_buf: ?cuda.DeviceBuffer = null,
++    decode_cap: usize = 0,
++    prompt_buf: ?cuda.DeviceBuffer = null,
++    prompt_cap: usize = 0,
++    prompt_shared: bool = false,
++
++    pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream) !*Kit {
++        const kit = try gpa.create(Kit);
++        errdefer gpa.destroy(kit);
++        kit.gpa = gpa;
++        kit.d = d;
++        kit.dense = try cuda.exl3.Dense.load(d);
++        errdefer kit.dense.unload();
++        kit.experts = try cuda.exl3_experts.Experts.load(d);
++        errdefer kit.experts.unload();
++        kit.mod_linear = try cuda.Module.load(d, cuda.kernels.exl3_block_linear);
++        errdefer kit.mod_linear.unload();
++        kit.mod_x3seg = try cuda.Module.load(d, cuda.kernels.exl3_block_x3seg);
++        errdefer kit.mod_x3seg.unload();
++        kit.mod_dense3 = try cuda.Module.load(d, cuda.kernels.exl3_block_dense3);
++        errdefer kit.mod_dense3.unload();
++        kit.mod_pfd12 = try cuda.Module.load(d, cuda.kernels.exl3_block_pfdense_k12);
++        errdefer kit.mod_pfd12.unload();
++        kit.mod_pfd16 = try cuda.Module.load(d, cuda.kernels.exl3_block_pfdense_k16);
++        errdefer kit.mod_pfd16.unload();
++        kit.bdense_fns = try bdense.Functions.resolve(kit.mod_linear, kit.mod_x3seg, kit.mod_dense3);
++        kit.mod_lin2 = null;
++        if (cuda.kernels.exl3_block_lin2.len > 0) {
++            if (cuda.Module.load(d, cuda.kernels.exl3_block_lin2)) |m2| {
++                kit.mod_lin2 = m2;
++                kit.bdense_fns.lin2 = try blin2.Lin2.resolve(m2, .{ .lanes = true, .linear = true, .cluster = false });
++            } else |_| {}
++        }
++        errdefer if (kit.mod_lin2) |*m2| m2.unload();
++        inline for (0..pfd_cfgs.len) |cfg| {
++            kit.pfd12[cfg] = try kit.mod_pfd12.function(pfdSymbol(12, true, cfg));
++            try kit.pfd12[cfg].allowDynamicShared(pfdSmem(cfg, 12));
++            kit.pfd16[cfg] = try kit.mod_pfd16.function(pfdSymbol(16, false, cfg));
++            try kit.pfd16[cfg].allowDynamicShared(pfdSmem(cfg, 16));
++        }
++        kit.seg_xh = try cuda.DeviceBuffer.alloc(d, 4 * 1024 * 1024);
++        errdefer kit.seg_xh.free();
++        kit.seg_z = try cuda.DeviceBuffer.alloc(d, 16 * 1024 * 1024);
++        errdefer kit.seg_z.free();
++        kit.seg_cnt = try cuda.DeviceBuffer.alloc(d, 128 * 1024);
++        errdefer kit.seg_cnt.free();
++        try kit.seg_cnt.fill8(0, stream.handle);
++        kit.pf_xh = try cuda.DeviceBuffer.alloc(d, 256 * wt.out_k * 2);
++        errdefer kit.pf_xh.free();
++        kit.pdl = kit.dense.lin.pdl;
++        kit.tmp = try cuda.DeviceBuffer.alloc(d, tmp_rows * tmp_cols * 4);
++        errdefer kit.tmp.free();
++        kit.decode_buf = null;
++        kit.decode_cap = 0;
++        kit.prompt_buf = null;
++        kit.prompt_cap = 0;
++        kit.prompt_shared = false;
++
++        // Pre-reserve dense scratch for widest EXL3 shapes so CUDA graph capture never allocates.
++        const shapes = [_][3]u32{
++            .{ wt.dims, wt.vocab, 16 },
++            .{ wt.dims, 8192, 12 },
++            .{ wt.out_k, wt.dims, 12 },
++            .{ wt.moe_w, wt.dims, 12 },
++        };
++        for (shapes) |sh| {
++            const st = cuda.exl3.strides(sh[0], sh[1], sh[2], true);
++            try kit.dense.reserve(stream, .{
++                .trellis = 0,
++                .suh = 0,
++                .svh = 0,
++                .k = sh[0],
++                .n = sh[1],
++                .halves = sh[2],
++                .codebook = .mul1,
++                .stride_k = st.k,
++                .stride_nb = st.nb,
++            });
++        }
++        try kit.ensureDecode(256, wt.slots);
++        return kit;
++    }
++
++    pub fn deinit(kit: *Kit) void {
++        if (kit.prompt_buf) |*b| b.free();
++        if (kit.decode_buf) |*b| b.free();
++        kit.tmp.free();
++        kit.pf_xh.free();
++        kit.seg_cnt.free();
++        kit.seg_z.free();
++        kit.seg_xh.free();
++        if (kit.mod_lin2) |*m2| m2.unload();
++        kit.mod_pfd16.unload();
++        kit.mod_pfd12.unload();
++        kit.mod_dense3.unload();
++        kit.mod_x3seg.unload();
++        kit.mod_linear.unload();
++        kit.experts.unload();
++        kit.dense.unload();
++        kit.gpa.destroy(kit);
++    }
++
++    fn ensurePfXh(kit: *Kit, need: usize) !void {
++        if (kit.pf_xh.len >= need) return;
++        const buf = try cuda.DeviceBuffer.alloc(kit.d, need);
++        kit.pf_xh.free();
++        kit.pf_xh = buf;
++    }
++
++    pub fn runLanesBlock(
++        kit: *Kit,
++        stream: cuda.Stream,
++        proj: *const OwnedProj,
++        indices: []const usize,
++        x: u64,
++        m: usize,
++        out: u64,
++        out_dtype: cuda.exl3.DType,
++    ) !void {
++        var segs: [max_parts]bdense.Seg = undefined;
++        var rot_ins: [max_parts]bdense.RotIn = undefined;
++        var bufs: [max_parts]bdense.SegBufs = undefined;
++        var has_wk8 = false;
++        for (indices, 0..) |pi, i| {
++            const p = proj.parts[pi];
++            const w = p.exl3.?;
++            const pl = bdense.plan(p.k, p.n);
++            if (pl[1] == 8) has_wk8 = true;
++            segs[i] = .{
++                .k = p.k,
++                .n = p.n,
++                .k2 = w.halves,
++                .sk = pl[0],
++                .wk = pl[1],
++                .out = 0,
++                .col = p.off,
++            };
++            rot_ins[i] = .{ .x = x, .ld = proj.k, .dtype = .bf16, .suh = w.suh };
++            bufs[i] = .{ .T = w.trellis, .svh = w.svh, .y = out, .ld = proj.n };
++        }
++        if (has_wk8) {
++            for (segs[0..indices.len]) |*s| {
++                if (s.wk == 4 and s.sk >= 2) {
++                    const nsk = s.sk / 2;
++                    const kt = s.k / 16;
++                    const g = bdense.groupSteps(s.k2);
++                    if (kt % (nsk * 8) == 0 and (kt / (nsk * 8)) % g == 0) {
++                        s.sk = nsk;
++                        s.wk = 8;
++                    }
++                }
++            }
++        }
++        const lay = try bdense.layout(segs[0..indices.len], m);
++        if (lay.xh_total * 2 > kit.seg_xh.len or lay.z_total * 4 > kit.seg_z.len or lay.c_total * 4 > kit.seg_cnt.len)
++            return error.Exl3Scratch;
++        const bops: bdense.Ops = .{ .f = &kit.bdense_fns, .s = stream };
++        const rt = bdense.rotTable(lay, segs[0..indices.len], rot_ins[0..indices.len], 0, kit.seg_xh.ptr, 0);
++        // x3seg's seg_rot_in calls pdl_trigger() before writing xh and dense3 calls pdl_trigger() before writing y,
++        // so launching them with PDL races with Flash Next kernels (matches deepseek_v41/block.zig's pdl=false).
++        try bops.segRotIn(rt, m, false);
++        const ydt = bdenseDType(out_dtype);
++        for (lay.launches[0..lay.n_launches]) |l| {
++            const lt = bdense.linTable(lay, l, segs[0..indices.len], bufs[0..indices.len], ydt, kit.seg_xh.ptr, kit.seg_z.ptr, kit.seg_cnt.ptr);
++            const minb: u32 = if (l.wk == 8) 1 else 3;
++            try bops.lanesLinear(lt, ydt, m, l, minb, false);
++        }
++    }
++
++    /// Run shared expert gate and up (two separate single-part EXL3 projections sharing input x) in ONE dense3 launch.
++    pub fn runSharedGateUp(
++        kit: *Kit,
++        stream: cuda.Stream,
++        g: *const OwnedProj,
++        u: *const OwnedProj,
++        x: u64,
++        m: usize,
++        out_g: u64,
++        out_u: u64,
++    ) !void {
++        const pg = g.parts[0];
++        const pu = u.parts[0];
++        const wg = pg.exl3.?;
++        const wu = pu.exl3.?;
++        if (m > 128 and wg.halves == 12 and wu.halves == 12 and pg.lanes and pu.lanes) {
++            try kit.runPfd12(stream, wg, x, m, out_g, pg.n, .bf16);
++            try kit.runPfd12(stream, wu, x, m, out_u, pu.n, .bf16);
++            return;
++        }
++        if (pg.lanes and pu.lanes and wg.halves == wu.halves) {
++            const plg = bdense.plan(pg.k, pg.n);
++            const plu = bdense.plan(pu.k, pu.n);
++            const segs = [2]bdense.Seg{
++                .{ .k = pg.k, .n = pg.n, .k2 = wg.halves, .sk = plg[0], .wk = plg[1], .out = 0, .col = 0 },
++                .{ .k = pu.k, .n = pu.n, .k2 = wu.halves, .sk = plu[0], .wk = plu[1], .out = 1, .col = 0 },
++            };
++            const bops: bdense.Ops = .{ .f = &kit.bdense_fns, .s = stream };
++            var r0: usize = 0;
++            while (r0 < m) : (r0 += 32) {
++                const bm = @min(32, m - r0);
++                const xr = x + r0 * pg.k * 2;
++                const rot_ins = [2]bdense.RotIn{
++                    .{ .x = xr, .ld = pg.k, .dtype = .bf16, .suh = wg.suh },
++                    .{ .x = xr, .ld = pu.k, .dtype = .bf16, .suh = wu.suh },
++                };
++                const bufs = [2]bdense.SegBufs{
++                    .{ .T = wg.trellis, .svh = wg.svh, .y = out_g + r0 * pg.n * 2, .ld = pg.n },
++                    .{ .T = wu.trellis, .svh = wu.svh, .y = out_u + r0 * pu.n * 2, .ld = pu.n },
++                };
++                const lay = try bdense.layout(&segs, bm);
++                if (lay.xh_total * 2 > kit.seg_xh.len or lay.z_total * 4 > kit.seg_z.len or lay.c_total * 4 > kit.seg_cnt.len)
++                    return error.Exl3Scratch;
++                const rt = bdense.rotTable(lay, &segs, &rot_ins, 0, kit.seg_xh.ptr, 0);
++                try bops.segRotIn(rt, bm, false);
++                for (lay.launches[0..lay.n_launches]) |l| {
++                    const lt = bdense.linTable(lay, l, &segs, &bufs, .bf16, kit.seg_xh.ptr, kit.seg_z.ptr, kit.seg_cnt.ptr);
++                    const minb: u32 = if (l.wk == 8) 1 else 3;
++                    try bops.lanesLinear(lt, .bf16, bm, l, minb, false);
++                }
++            }
++            return;
++        }
++        return error.UnsupportedQuantization;
++    }
++
++    /// Run shared expert down directly into strided FP32 output (e.g. y's shared slot, avoiding sharedScatter).
++    pub fn runSharedDownStrided(
++        kit: *Kit,
++        stream: cuda.Stream,
++        d_proj: *const OwnedProj,
++        x: u64,
++        m: usize,
++        out: u64,
++        o_stride: usize,
++    ) !void {
++        const pd = d_proj.parts[0];
++        const wd = pd.exl3.?;
++        if (m > 128 and wd.halves == 12 and pd.lanes) {
++            return kit.runPfd12(stream, wd, x, m, out, o_stride, .f32);
++        }
++        if (pd.lanes) {
++            const pl = bdense.plan(pd.k, pd.n);
++            const segs = [1]bdense.Seg{
++                .{ .k = pd.k, .n = pd.n, .k2 = wd.halves, .sk = pl[0], .wk = pl[1], .out = 0, .col = 0 },
++            };
++            const bops: bdense.Ops = .{ .f = &kit.bdense_fns, .s = stream };
++            var r0: usize = 0;
++            while (r0 < m) : (r0 += 32) {
++                const bm = @min(32, m - r0);
++                const rot_ins = [1]bdense.RotIn{
++                    .{ .x = x + r0 * pd.k * 2, .ld = pd.k, .dtype = .bf16, .suh = wd.suh },
++                };
++                const bufs = [1]bdense.SegBufs{
++                    .{ .T = wd.trellis, .svh = wd.svh, .y = out + r0 * o_stride * 4, .ld = o_stride },
++                };
++                const lay = try bdense.layout(&segs, bm);
++                if (lay.xh_total * 2 > kit.seg_xh.len or lay.z_total * 4 > kit.seg_z.len or lay.c_total * 4 > kit.seg_cnt.len)
++                    return error.Exl3Scratch;
++                const rt = bdense.rotTable(lay, &segs, &rot_ins, 0, kit.seg_xh.ptr, 0);
++                try bops.segRotIn(rt, bm, false);
++                for (lay.launches[0..lay.n_launches]) |l| {
++                    const lt = bdense.linTable(lay, l, &segs, &bufs, .f32, kit.seg_xh.ptr, kit.seg_z.ptr, kit.seg_cnt.ptr);
++                    const minb: u32 = if (l.wk == 8) 1 else 3;
++                    try bops.lanesLinear(lt, .f32, bm, l, minb, false);
++                }
++            }
++            return;
++        }
++        return error.UnsupportedQuantization;
++    }
++
++    /// Run an 8-bit strips projection (e.g. lm_head) in <=32-row blocks via exl3_block_linear + lin2 (bit-exact across m=1..128).
++    pub fn runLinearStrips(
++        kit: *Kit,
++        stream: cuda.Stream,
++        w: cuda.exl3.Weight,
++        x: u64,
++        m: usize,
++        out: u64,
++        out_dtype: cuda.exl3.DType,
++    ) !void {
++        const k: usize = w.k;
++        const n: usize = w.n;
++        const elem: usize = if (out_dtype == .f32) 4 else 2;
++        const pl = bdense.plan(k, n);
++        const st = bdense.strides(k, w.halves);
++        const bops: bdense.Ops = .{ .f = &kit.bdense_fns, .s = stream };
++        const ydt = bdenseDType(out_dtype);
++        var r0: usize = 0;
++        while (r0 < m) : (r0 += 32) {
++            const bm = @min(32, m - r0);
++            try bops.rotIn(x + r0 * k * 2, .bf16, w.suh, kit.seg_xh.ptr, bm, k);
++            try bops.linear(
++                kit.seg_xh.ptr,
++                w.trellis,
++                st[0],
++                st[1],
++                w.svh,
++                0,
++                out + r0 * n * elem,
++                ydt,
++                if (pl[0] > 1) kit.seg_z.ptr else 0,
++                kit.seg_cnt.ptr,
++                bm,
++                k,
++                n,
++                w.halves,
++                pl[0],
++                pl[1],
++                0,
++            );
++        }
++    }
++
++    pub fn runPfd12(
++        kit: *Kit,
++        stream: cuda.Stream,
++        w: cuda.exl3.Weight,
++        x: u64,
++        m: usize,
++        out: u64,
++        o_stride: usize,
++        out_dtype: cuda.exl3.DType,
++    ) !void {
++        const k: usize = w.k;
++        const n: usize = w.n;
++        try kit.ensurePfXh(m * k * 2);
++        const bops: bdense.Ops = .{ .f = &kit.bdense_fns, .s = stream };
++        try bops.rotIn(x, .bf16, w.suh, kit.pf_xh.ptr, m, k);
++        const pick = if (m <= 32) [2]usize{ 6, 8 } else if (m <= 64) [2]usize{ 3, 8 } else pfdHeuristic(k, n, 12, m, 48);
++        const cfg = pick[0];
++        const st = bdense.strides(k, 12);
++        const args_struct: PfdArgs = .{
++            .xh = kit.pf_xh.ptr,
++            .T = w.trellis,
++            .stride_k = st[0],
++            .stride_nb = st[1],
++            .svh = w.svh,
++            .bias = 0,
++            .out = out,
++            .o_stride = @intCast(o_stride),
++            .M = @intCast(m),
++            .K = @intCast(k),
++            .N = @intCast(n),
++            .group = @intCast(pick[1]),
++            .out_type = @backingInt(bdenseDType(out_dtype)),
++        };
++        const bm = pfd_cfgs[cfg][0];
++        var a: cuda.Args = .{};
++        a.add(args_struct);
++        try cuda.launch.launch(kit.pfd12[cfg], .{
++            .grid = .{ .x = @intCast(((m + bm - 1) / bm) * (n >> 7)), .y = 1, .z = 1 },
++            .block = .{ .x = pfdThreads(cfg), .y = 1, .z = 1 },
++            .shared = pfdSmem(cfg, 12),
++        }, stream, &a);
++    }
++
++    pub fn runPfd16(
++        kit: *Kit,
++        stream: cuda.Stream,
++        w: cuda.exl3.Weight,
++        x: u64,
++        m: usize,
++        out: u64,
++        o_stride: usize,
++        out_dtype: cuda.exl3.DType,
++    ) !void {
++        const k: usize = w.k;
++        const n: usize = w.n;
++        try kit.ensurePfXh(m * k * 2);
++        const bops: bdense.Ops = .{ .f = &kit.bdense_fns, .s = stream };
++        try bops.rotIn(x, .bf16, w.suh, kit.pf_xh.ptr, m, k);
++        const pick = if (m <= 32) [2]usize{ 6, 8 } else if (m <= 64) [2]usize{ 3, 8 } else pfdHeuristic(k, n, 16, m, 48);
++        const cfg = pick[0];
++        const st = bdense.strides(k, 16);
++        const args_struct: PfdArgs = .{
++            .xh = kit.pf_xh.ptr,
++            .T = w.trellis,
++            .stride_k = st[0],
++            .stride_nb = st[1],
++            .svh = w.svh,
++            .bias = 0,
++            .out = out,
++            .o_stride = @intCast(o_stride),
++            .M = @intCast(m),
++            .K = @intCast(k),
++            .N = @intCast(n),
++            .group = @intCast(pick[1]),
++            .out_type = @backingInt(bdenseDType(out_dtype)),
++        };
++        const bm = pfd_cfgs[cfg][0];
++        var a: cuda.Args = .{};
++        a.add(args_struct);
++        try cuda.launch.launch(kit.pfd16[cfg], .{
++            .grid = .{ .x = @intCast(((m + bm - 1) / bm) * (n >> 7)), .y = 1, .z = 1 },
++            .block = .{ .x = pfdThreads(cfg), .y = 1, .z = 1 },
++            .shared = pfdSmem(cfg, 16),
++        }, stream, &a);
++    }
++
++    fn dummyLayer(shared_input: bool) cuda.exl3_experts.Layer {
++        return .{
++            .gate = 0,
++            .up = 0,
++            .down = 0,
++            .gate_k2 = 0,
++            .up_k2 = 0,
++            .down_k2 = 0,
++            .suh_g = 0,
++            .suh_u = 0,
++            .svh_g = 0,
++            .svh_u = 0,
++            .suh_d = 0,
++            .svh_d = 0,
++            .experts = wt.experts_n,
++            .dims = wt.dims,
++            .width = wt.moe_w,
++            .codebook = .mul1,
++            .uniform_k2 = 8,
++            .uniform_k2_gu = 8,
++            .uniform_k2_d = 8,
++            .shared_input = shared_input,
++            .act_mode = 1,
++        };
++    }
++
++    pub fn ensureDecode(kit: *Kit, rows: usize, slots: usize) !void {
++        const cap = @max(rows, 256);
++        if (kit.decode_buf != null and kit.decode_cap >= cap) return;
++        const bytes = try cuda.exl3_experts.fusedBytes(dummyLayer(false), cap, slots);
++        const buf = try cuda.DeviceBuffer.alloc(kit.d, bytes);
++        if (kit.decode_buf) |*old| old.free();
++        kit.decode_buf = buf;
++        kit.decode_cap = cap;
++    }
++
++    pub fn ensurePrompt(kit: *Kit, l: cuda.exl3_experts.Layer, rows: usize, slots: usize) !cuda.exl3_experts.prompt.Scratch {
++        const need = try cuda.exl3_experts.prompt.bytes(l, rows, slots);
++        if (kit.prompt_buf == null or kit.prompt_buf.?.len < need) {
++            const buf = try cuda.DeviceBuffer.alloc(kit.d, need);
++            if (kit.prompt_buf) |*old| old.free();
++            kit.prompt_buf = buf;
++            kit.prompt_cap = rows;
++            kit.prompt_shared = l.shared_input;
++        }
++        return cuda.exl3_experts.prompt.scratch(kit.prompt_buf.?.ptr, l, rows, slots);
++    }
++
++    pub fn runMoe(
++        kit: *Kit,
++        router: *const cuda.grouped.Router,
++        stream: cuda.Stream,
++        l: cuda.exl3_experts.Layer,
++        x: u64,
++        picks: u64,
++        rows: usize,
++        slots: usize,
++        plan: cuda.grouped.Plan,
++        y: u64,
++        is_prompt: bool,
++    ) !void {
++        if (is_prompt and cuda.exl3_experts.prompt.eligible(l)) {
++            const sc = try kit.ensurePrompt(l, rows, slots);
++            return kit.experts.prompt.run(&kit.experts, router.*, stream, l, x, l.dims, picks, rows, sc, plan, y, l.experts);
++        }
++        try kit.ensureDecode(rows, slots);
++        const sc = try cuda.exl3_experts.fusedScratch(kit.decode_buf.?.ptr, l, rows, slots);
++        try kit.experts.runWith(stream, l, x, l.dims, .bf16, picks, 0, rows, 0, sc, y, .{
++            .router = router,
++            .plan = plan,
++            .tile = 16,
++        });
++    }
++};
++
++/// Dequantize selected vocabulary rows `ids` from an EXL3 lm_head into contiguous BF16 [ids.len, dims] host bytes
++/// using the exact EXL3 linear kernel on 128-row slices of the identity matrix.
++pub fn extractHeadRows(
++    gpa: std.mem.Allocator,
++    driver: *const cuda.Driver,
++    stream: cuda.Stream,
++    store: *wt.Store,
++    ids: []const u32,
++) ![]u8 {
++    const k = wt.dims;
++    const n = wt.vocab;
++    var part = try uploadExl3Part(gpa, driver, store, "language_model.lm_head", 0, n, k, false);
++    defer part.free();
++    store.release();
++    const w = part.exl3.?;
++
++    var dense = try cuda.exl3.Dense.load(driver);
++    defer dense.unload();
++    try dense.reserve(stream, w);
++
++    const blk_rows: usize = 128;
++    const id_host = try gpa.alloc(u16, blk_rows * k);
++    defer gpa.free(id_host);
++    var id_dev = try cuda.DeviceBuffer.alloc(driver, blk_rows * k * 2);
++    defer id_dev.free();
++    var out_dev = try cuda.DeviceBuffer.alloc(driver, blk_rows * n * 2);
++    defer out_dev.free();
++    const out_host = try gpa.alloc(u16, blk_rows * n);
++    defer gpa.free(out_host);
++
++    const raw = try gpa.alloc(u8, ids.len * k * 2);
++    errdefer gpa.free(raw);
++
++    var k0: usize = 0;
++    while (k0 < k) : (k0 += blk_rows) {
++        @memset(id_host, 0);
++        for (0..blk_rows) |r| id_host[r * k + (k0 + r)] = 0x3F80; // bf16 1.0
++        try id_dev.upload(0, std.mem.sliceAsBytes(id_host));
++        try dense.decode(stream, w, id_dev.ptr, .bf16, blk_rows, out_dev.ptr, .bf16);
++        try stream.synchronize();
++        try out_dev.download(0, std.mem.sliceAsBytes(out_host));
++        for (ids, 0..) |tok, ri| {
++            const base = (ri * k + k0) * 2;
++            for (0..blk_rows) |dk| std.mem.writeInt(u16, raw[base + dk * 2 ..][0..2], out_host[dk * n + tok], .little);
++        }
++    }
++    return raw;
++}
++
++/// Dequantize all `vocab` rows of an EXL3 lm_head into host BF16 bytes (for Shortlist.init).
++pub fn extractFullHead(
++    gpa: std.mem.Allocator,
++    driver: *const cuda.Driver,
++    stream: cuda.Stream,
++    store: *wt.Store,
++) ![]u8 {
++    const ids = try gpa.alloc(u32, wt.vocab);
++    defer gpa.free(ids);
++    for (ids, 0..) |*v, i| v.* = @intCast(i);
++    return extractHeadRows(gpa, driver, stream, store, ids);
++}
+diff --git a/zig/src/families/flashnext/cuda_mixed_experts.zig b/zig/src/families/flashnext/cuda_mixed_experts.zig
+index b650688f25..3219f95559 100644
+--- a/zig/src/families/flashnext/cuda_mixed_experts.zig
++++ b/zig/src/families/flashnext/cuda_mixed_experts.zig
+@@ -12,6 +12,7 @@ pub const Owned = struct {
+     tfq4_tables: ?cuda.tfq4.UploadedTables = null,
+     tfq5: ?cuda.tfq5.OwnedMoeLayer = null,
+     tfq5_tables: ?cuda.tfq5.UploadedTables = null,
++    exl3: ?@import("cuda_exl3.zig").OwnedMoe = null,
+     shared: [3]wt.Q4,
+     rank: usize,
+     world: usize,
+@@ -20,6 +21,7 @@ pub const Owned = struct {
+     shared_width: usize = wt.moe_w,
+ 
+     pub fn free(self: *Owned) void {
++        if (self.exl3) |*x| x.free();
+         if (self.tfq5) |*t| t.deinit();
+         if (self.tfq5_tables) |*t| t.deinit();
+         if (self.tfq3) |*t| t.deinit();
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index 7cf5588f97..1a5ef75e6f 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -16,7 +16,7 @@ pub fn routeAndRun(self: anytype, native: *const mixed.Owned, n: usize, pairs: u
+     const s = self.s;
+     const owned = &native.experts;
+     const can_fuse = !self.hooks.prompt and n >= 1 and n <= 8 and native.world == 1 and
+-        native.tfq5 == null and native.tfq3 == null and !@import("cuda_moe_s64.zig").eligible(self, native, n) and
++        native.exl3 == null and native.tfq5 == null and native.tfq3 == null and !@import("cuda_moe_s64.zig").eligible(self, native, n) and
+         (owned.format == .nvfp4 or (owned.format == .fp8g and self.k.fp8_waves != null)) and
+         owned.count == experts_n and experts_n <= 256 and s.slots >= 2 and s.slots - 1 <= 8 and
+         keep.moe_ids == 0 and keep.moe_wts == 0 and @hasField(@TypeOf(self.tri), "own") and self.tri.own != null;
+@@ -37,6 +37,13 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
+ 
+ fn runPlanned(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan, planned: bool) !void {
+     const s = self.s;
++    if (native.exl3) |*el| {
++        const kit = self.k.exl3 orelse return error.UnsupportedQuantization;
++        if (native.world != 1) return error.UnsupportedQuantization;
++        const side = try shared.fork(self, native, n);
++        try kit.runMoe(&self.k.router, self.stream, el.layer, s.mixed, s.picks, n, s.slots, plan, s.y, self.hooks.prompt);
++        return shared.join(self, side, native, n);
++    }
+     if (native.tfq5) |*tl| {
+         const tk = if (self.k.tfq5) |*t| t else return error.UnsupportedQuantization;
+         const owned = &native.experts;
+diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
+index 8f26a74b3e..5e90fe7aa2 100644
+--- a/zig/src/families/flashnext/cuda_mtp.zig
++++ b/zig/src/families/flashnext/cuda_mtp.zig
+@@ -319,13 +319,16 @@ pub const Head = struct {
+         defer gpa.free(ids);
+         const head_load = @import("cuda_mtp_load.zig");
+         const role = try head_load.mode();
+-        const head_t = try store.tensor("language_model.lm_head.weight");
+-        const dense_head = head_t.dtype == .bf16 or (head_t.dtype == .u32 and head_t.rank == 2 and head_t.dim(1) == dims / 4);
++        const exl3_head = store.has("language_model.lm_head.trellis");
++        const dense_head = exl3_head or blk: {
++            const head_t = try store.tensor("language_model.lm_head.weight");
++            break :blk head_t.dtype == .bf16 or (head_t.dtype == .u32 and head_t.rank == 2 and head_t.dim(1) == dims / 4);
++        };
+         h.artifact = try proposal.legacy.artifact(gpa, ids, .{ .vocab = vocab, .hidden = dims, .format = if (dense_head) "bf16" else "affine4", .group = if (dense_head) 0 else 32, .scale_recipe = if (dense_head) @tagName(role) else "stored affine4 group32" });
+         errdefer h.artifact.deinit();
+         h.ids = h.artifact.ids();
+         h.service = try lanes.proposal_head.Service.legacy(gpa, &h.artifact);
+-        h.draft = try head_load.draft(gpa, driver, &store, &h.artifact, role);
++        h.draft = try head_load.draft(gpa, driver, stream.*, &store, &h.artifact, role);
+         errdefer h.draft.free();
+         h.kernels = try Draws.init(gpa, driver, batch_on, h.ids.len);
+         return h;
+diff --git a/zig/src/families/flashnext/cuda_mtp_load.zig b/zig/src/families/flashnext/cuda_mtp_load.zig
+index de2b1844f4..6767c58fa6 100644
+--- a/zig/src/families/flashnext/cuda_mtp_load.zig
++++ b/zig/src/families/flashnext/cuda_mtp_load.zig
+@@ -23,9 +23,15 @@ pub fn mode() !Mode {
+     return @fromBackingInt(@intCast(try environment.read(u1, name, @backingInt(default_mode))));
+ }
+ 
+-pub fn draft(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, artifact: *const core.proposal_vocab.Artifact, role: Mode) !wt.Q4 {
++pub fn draft(a: std.mem.Allocator, d: *cuda.Driver, stream: cuda.Stream, store: *wt.Store, artifact: *const core.proposal_vocab.Artifact, role: Mode) !wt.Q4 {
+     const ids = artifact.ids();
+     const affine = role == .affine4;
++    if (store.has("language_model.lm_head.trellis")) {
++        const rows = try @import("cuda_exl3.zig").extractHeadRows(a, d, stream, store, ids);
++        defer a.free(rows);
++        if (affine) return quantized(a, d, rows, ids.len);
++        return projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ ids.len, wt.dims, 1, 1, 1 }, .bytes = rows });
++    }
+     const tensor = try store.tensor("language_model.lm_head.weight");
+     if (tensor.dtype == .bf16) {
+         if (!tensor.is(.bf16, &.{ wt.vocab, wt.dims })) return error.UnexpectedTensor;
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+index 54592b13d1..a3e0b7a84d 100644
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -377,8 +377,15 @@ pub const Ngram = struct {
+         defer parsed.deinit();
+         const wm = try core.safetensors.index.weightMap(parsed.value);
+         const first = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+-        const modelopt = wm.contains(first);
+-        g.format = if (modelopt) try ple_fp8.format(gpa, io, model_dir, wm, first) else .mlx;
++        const standalone_name = "ngram_embedding.safetensors";
++        const standalone_path = try std.fs.path.join(gpa, &.{ model_dir, standalone_name });
++        defer gpa.free(standalone_path);
++        const standalone = !wm.contains(first) and blk: {
++            std.Io.Dir.cwd().access(io, standalone_path, .{}) catch break :blk false;
++            break :blk true;
++        };
++        const modelopt = wm.contains(first) or standalone;
++        g.format = if (standalone) .bf16 else if (modelopt) try ple_fp8.format(gpa, io, model_dir, wm, first) else .mlx;
+         if (modelopt) {
+             const k = try @import("sys").environment.read(?u32, "TF_FLASHNEXT_PLE_IO", null);
+             // the registry's words in Mode's order: mmap, pread, direct
+@@ -395,7 +402,9 @@ pub const Ngram = struct {
+         var key: [180]u8 = undefined;
+         for (0..g.hash.shards) |shard| {
+             var nested = false;
+-            const mapped = if (wm.get(try partNameFor(&key, shard, false, "weight", modelopt))) |v|
++            const mapped = if (standalone)
++                standalone_name
++            else if (wm.get(try partNameFor(&key, shard, false, "weight", modelopt))) |v|
+                 v.string
+             else blk: {
+                 nested = true;
+diff --git a/zig/src/families/flashnext/cuda_projection.zig b/zig/src/families/flashnext/cuda_projection.zig
+index 8c13cc2166..e1c029e843 100644
+--- a/zig/src/families/flashnext/cuda_projection.zig
++++ b/zig/src/families/flashnext/cuda_projection.zig
+@@ -10,8 +10,15 @@ pub const Projection = struct {
+     n: usize,
+     k: usize,
+     native: ?cuda.qmmf.Weight = null,
++    exl3: ?*@import("cuda_exl3.zig").OwnedProj = null,
++
++    pub fn isDirect(self: Projection) bool {
++        return self.native != null or self.exl3 != null;
++    }
+ 
+     pub fn free(self: *Projection) void {
++        if (self.exl3) |p| p.free();
++        self.exl3 = null;
+         self.w.free();
+         self.s.free();
+         self.b.free();
+diff --git a/zig/src/families/flashnext/cuda_projection_load.zig b/zig/src/families/flashnext/cuda_projection_load.zig
+index 3be9dd684d..19e39ba32a 100644
+--- a/zig/src/families/flashnext/cuda_projection_load.zig
++++ b/zig/src/families/flashnext/cuda_projection_load.zig
+@@ -72,12 +72,19 @@ fn uploadMicro(a: std.mem.Allocator, d: *const cuda.Driver, value: Micro) !wt.Q4
+ 
+ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, n: usize, k: usize) !wt.Q4 {
+     var buf: [512]u8 = undefined;
++    if (store.has(try std.fmt.bufPrint(&buf, "{s}.trellis", .{prefix}))) {
++        return @import("cuda_exl3.zig").loadSingle(a, d, store, prefix, n, k);
++    }
+     const t = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}));
+     switch (t.dtype) {
+         .bf16 => {
+             if (!t.is(.bf16, &.{ n, k })) return error.UnexpectedTensor;
+             return projection.dense(a, d, t);
+         },
++        .f16 => {
++            if (!t.is(.f16, &.{ n, k })) return error.UnexpectedTensor;
++            return @import("cuda_exl3.zig").loadF16Dense(a, d, t);
++        },
+         .f8_e4m3 => {
+             var value = try readMicro(a, store, prefix);
+             defer value.deinit(a);
+@@ -100,6 +107,9 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
+ pub fn loadStitched(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []const u8, names: []const []const u8, n: usize, k: usize) !wt.Q4 {
+     if (names.len == 0) return error.UnexpectedTensor;
+     var buf: [512]u8 = undefined;
++    if (store.has(try std.fmt.bufPrint(&buf, "{s}{s}.trellis", .{ prefix, names[0] }))) {
++        return @import("cuda_exl3.zig").loadStitched(a, d, store, prefix, names, n, k);
++    }
+     const first = try store.tensor(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, names[0] }));
+     if (first.dtype == .f8_e4m3) {
+         var value = try readStitched(a, store, prefix, names);
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index b3c432c625..ea504fca95 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -166,23 +166,29 @@ pub const Engine = struct {
+         e.eos = try ple.eosOf(gpa, io, e.model_dir);
+         e.mixer = try loadHc(gpa, driver, &e.store, "language_model.model.hyper_connection_mixer", false);
+         errdefer e.mixer.free();
+-        const head_tensor = try e.store.tensor("language_model.lm_head.weight");
+-        if (head_tensor.dtype == .bf16) {
+-            if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
+-            e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor);
+-            if (@import("cuda_head_screen.zig").on() and !try @import("cuda_head.zig").enabled()) e.head_screen = try @import("cuda_head_screen.zig").Screen.init(gpa, driver, head_tensor.bytes);
+-        } else if (head_tensor.dtype == .u32 and head_tensor.rank == 2 and head_tensor.dim(1) == dims / 4) {
++        const is_exl3_head = e.store.has("language_model.lm_head.trellis");
++        if (is_exl3_head) {
+             if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
+-            e.head_q = try @import("cuda_tfq3.zig").loadMlx8Dense(gpa, driver, &e.store, "language_model.lm_head", vocab, dims);
++            e.head_q = try @import("cuda_exl3.zig").loadSingle(gpa, driver, &e.store, "language_model.lm_head", vocab, dims);
+         } else {
+-            if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
+-            var buf: [80]u8 = undefined;
+-            const head_w = try join3(gpa, &e.store, &buf, "language_model.lm_head", "");
+-            defer gpa.free(head_w.w);
+-            defer gpa.free(head_w.s);
+-            defer gpa.free(head_w.b);
+-            if (head_w.w.len != vocab * (dims / 8) * 4) return error.UnexpectedTensor;
+-            e.head_q = try uploadQ4(gpa, driver, head_w.w, head_w.s, head_w.b, vocab, dims / 8);
++            const head_tensor = try e.store.tensor("language_model.lm_head.weight");
++            if (head_tensor.dtype == .bf16) {
++                if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
++                e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor);
++                if (@import("cuda_head_screen.zig").on() and !try @import("cuda_head.zig").enabled()) e.head_screen = try @import("cuda_head_screen.zig").Screen.init(gpa, driver, head_tensor.bytes);
++            } else if (head_tensor.dtype == .u32 and head_tensor.rank == 2 and head_tensor.dim(1) == dims / 4) {
++                if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
++                e.head_q = try @import("cuda_tfq3.zig").loadMlx8Dense(gpa, driver, &e.store, "language_model.lm_head", vocab, dims);
++            } else {
++                if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
++                var buf: [80]u8 = undefined;
++                const head_w = try join3(gpa, &e.store, &buf, "language_model.lm_head", "");
++                defer gpa.free(head_w.w);
++                defer gpa.free(head_w.s);
++                defer gpa.free(head_w.b);
++                if (head_w.w.len != vocab * (dims / 8) * 4) return error.UnexpectedTensor;
++                e.head_q = try uploadQ4(gpa, driver, head_w.w, head_w.s, head_w.b, vocab, dims / 8);
++            }
+         }
+         errdefer e.head_q.free();
+         errdefer if (e.head_screen) |sc| sc.deinit(gpa);
+@@ -218,6 +224,7 @@ pub const Engine = struct {
+         e.batch_k = try batch.Kernels.load(driver);
+         errdefer e.batch_k.deinit();
+         if (@import("cuda_tfq3.zig").isTfq3(gpa, io, e.model_dir)) try e.batch_k.loadTfq3(driver);
++        if ((@import("cuda_config.zig").mode(gpa, io, e.model_dir) catch .bf16) == .exl3) try e.batch_k.loadExl3(gpa, driver, stream.*);
+         e.batch_k.native_lane.fuse_split_n = fuse_split_n;
+         e.batch_s = null;
+         e.keep_rows = 0; // gpa.create skips the declared default: reserve sizes hc_part from it
+diff --git a/zig/src/families/flashnext/cuda_prompt_load.zig b/zig/src/families/flashnext/cuda_prompt_load.zig
+index 8425e4f9c9..67c570a4ea 100644
+--- a/zig/src/families/flashnext/cuda_prompt_load.zig
++++ b/zig/src/families/flashnext/cuda_prompt_load.zig
+@@ -294,10 +294,13 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+     @memcpy(mlp_buf[0..mlp.len], mlp);
+     const mlp_root = mlp_buf[0..mlp.len];
+     const gate = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.gate.weight", .{mlp_root}));
+-    if (!gate.is(.bf16, &.{ experts_n, dims })) return error.UnexpectedTensor;
+-    const gate_copy = try gpa.alloc(u8, gate.bytes.len);
++    const gate_copy = if (gate.is(.bf16, &.{ experts_n, dims }))
++        try gpa.dupe(u8, gate.bytes)
++    else if (gate.is(.f16, &.{ experts_n, dims }))
++        try @import("cuda_exl3.zig").f16ToBf16Bytes(gpa, gate.bytes)
++    else
++        return error.UnexpectedTensor;
+     defer gpa.free(gate_copy);
+-    @memcpy(gate_copy, gate.bytes);
+     const router = try gpa.alloc(u16, (experts_n + 1) * dims);
+     defer gpa.free(router);
+     @memcpy(std.mem.sliceAsBytes(router[0 .. experts_n * dims]), gate_copy);
+@@ -305,6 +308,11 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+     if (sg_tensor.dtype == .bf16) {
+         if (!sg_tensor.is(.bf16, &.{ 1, dims }) or sg_tensor.bytes.len != dims * 2) return error.UnexpectedTensor;
+         @memcpy(std.mem.sliceAsBytes(router[experts_n * dims ..]), sg_tensor.bytes);
++    } else if (sg_tensor.dtype == .f16) {
++        if (!sg_tensor.is(.f16, &.{ 1, dims }) or sg_tensor.bytes.len != dims * 2) return error.UnexpectedTensor;
++        const sg_bf = try @import("cuda_exl3.zig").f16ToBf16Bytes(gpa, sg_tensor.bytes);
++        defer gpa.free(sg_bf);
++        @memcpy(std.mem.sliceAsBytes(router[experts_n * dims ..]), sg_bf);
+     } else {
+         const sg = try join3(gpa, store, &buf, mlp_root, ".shared_expert_gate");
+         defer gpa.free(sg.w);
+@@ -419,7 +427,13 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+         nc_b = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(nc));
+         const conv = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.conv1d.weight", .{pp}));
+         if (conv.bytes.len != wide * 4 * 2) return error.UnexpectedTensor;
+-        pcw_b = try cuda.DeviceBuffer.fromHost(driver, conv.bytes);
++        if (conv.dtype == .f16) {
++            const conv_bf = try @import("cuda_exl3.zig").f16ToBf16Bytes(gpa, conv.bytes);
++            defer gpa.free(conv_bf);
++            pcw_b = try cuda.DeviceBuffer.fromHost(driver, conv_bf);
++        } else {
++            pcw_b = try cuda.DeviceBuffer.fromHost(driver, conv.bytes);
++        }
+     }
+ 
+     var native_experts: ?mixed.Owned = null;
+@@ -431,6 +445,9 @@ fn loadLayerAtRank(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.S
+     if (@import("cuda_tfq3.zig").layerFile(gpa, store.io, store.dir, root)) |tffpw_path| {
+         defer gpa.free(tffpw_path);
+         native_experts = try @import("cuda_tfq3.zig").loadMixedRank(gpa, driver, store, mlp_root, tffpw_path, try @import("cuda_tfq3.zig").expectedLayer(root), world, rank, cut != null);
++    } else if (store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.trellis", .{mlp_root}))) {
++        if (world != 1 or rank != 0) return error.UnsupportedQuantization;
++        native_experts = try @import("cuda_exl3.zig").loadMixed(gpa, driver, store, mlp_root);
+     } else if (store.has(try std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.weight", .{mlp_root})) or store.has(try std.fmt.bufPrint(&buf, "{s}.experts.gate_up_proj", .{mlp_root}))) {
+         native_experts = try mixed.load(gpa, driver, store, mlp_root, world, rank, cut != null);
+     } else {
+diff --git a/zig/src/families/flashnext/cuda_prompt_wt.zig b/zig/src/families/flashnext/cuda_prompt_wt.zig
+index d3b977c971..40c6086c01 100644
+--- a/zig/src/families/flashnext/cuda_prompt_wt.zig
++++ b/zig/src/families/flashnext/cuda_prompt_wt.zig
+@@ -441,6 +441,8 @@ pub fn asF32(gpa: std.mem.Allocator, t: Tensor) ![]f32 {
+         for (out, 0..) |*o, i| o.* = @bitCast(std.mem.readInt(u32, t.bytes[4 * i ..][0..4], .little));
+     } else if (t.dtype == .bf16 and t.bytes.len == out.len * 2) {
+         for (out, 0..) |*o, i| o.* = promote(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little));
++    } else if (t.dtype == .f16 and t.bytes.len == out.len * 2) {
++        for (out, 0..) |*o, i| o.* = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little))));
+     } else return error.UnexpectedTensor;
+     return out;
+ }
+@@ -485,7 +487,7 @@ pub fn loadHc(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *Store, prefi
+     var buf: [180]u8 = undefined;
+     const down_name = try std.fmt.bufPrint(&buf, "{s}.input_mix_weight_down.weight", .{prefix});
+     const down_tensor = try store.tensor(down_name);
+-    if (down_tensor.dtype == .bf16) return loadDenseHc(gpa, driver, store, prefix, inject);
++    if (down_tensor.dtype == .bf16 or down_tensor.dtype == .f16) return loadDenseHc(gpa, driver, store, prefix, inject);
+     if (down_tensor.dtype == .u32 and down_tensor.rank == 2 and down_tensor.dim(1) == wide / 4) return @import("cuda_tfq3.zig").loadMlx8Hc(gpa, driver, store, prefix, inject);
+     const down = try join3(gpa, store, &buf, prefix, ".input_mix_weight_down");
+     defer gpa.free(down.w);
+@@ -537,26 +539,39 @@ pub fn loadHc(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *Store, prefi
+     return .{ .scale = scale_b, .down = down_q, .up = up_q, .n_down = n, .has_inj = @intFromBool(inject) };
+ }
+ 
++fn copyBf16OrF16(dst: []u8, t: Tensor, rows: usize, cols: usize) !void {
++    if (t.rank != 2 or t.dim(0) != rows or t.dim(1) != cols or t.bytes.len != rows * cols * 2)
++        return error.UnexpectedTensor;
++    if (t.dtype == .bf16) {
++        @memcpy(dst, t.bytes);
++    } else if (t.dtype == .f16) {
++        for (0..rows * cols) |i| {
++            const h: f16 = @bitCast(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little));
++            std.mem.writeInt(u16, dst[2 * i ..][0..2], toBf16(@floatCast(h)), .little);
++        }
++    } else return error.UnexpectedTensor;
++}
++
+ fn loadDenseHc(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *Store, prefix: []const u8, inject: bool) !HcW {
+     var buf: [200]u8 = undefined;
+     const n = low + if (inject) streams else @as(usize, 0);
+     const data = try gpa.alloc(u8, n * wide * 2);
+     defer gpa.free(data);
+     const down = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.input_mix_weight_down.weight", .{prefix}));
+-    if (!down.is(.bf16, &.{ low, wide }) or down.bytes.len != low * wide * 2) return error.UnexpectedTensor;
+-    @memcpy(data[0..down.bytes.len], down.bytes);
++    try copyBf16OrF16(data[0 .. low * wide * 2], down, low, wide);
+     if (inject) {
+         const inj = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.block_inject_weight.weight", .{prefix}));
+-        if (!inj.is(.bf16, &.{ streams, wide }) or inj.bytes.len != streams * wide * 2) return error.UnexpectedTensor;
+-        @memcpy(data[low * wide * 2 ..], inj.bytes);
++        try copyBf16OrF16(data[low * wide * 2 ..], inj, streams, wide);
+     }
+     const hcw = @import("cuda_hc_weights.zig");
+     const m = hcw.mode();
+     var dq = try hcw.project(gpa, driver, m, data, n, wide);
+     errdefer dq.free();
+     const up = try store.tensor(try std.fmt.bufPrint(&buf, "{s}.input_mix_weight_up.weight", .{prefix}));
+-    if (!up.is(.bf16, &.{ wide, low }) or up.bytes.len != wide * low * 2) return error.UnexpectedTensor;
+-    var uq = try hcw.project(gpa, driver, m, up.bytes, wide, low);
++    const up_bytes = try gpa.alloc(u8, wide * low * 2);
++    defer gpa.free(up_bytes);
++    try copyBf16OrF16(up_bytes, up, wide, low);
++    var uq = try hcw.project(gpa, driver, m, up_bytes, wide, low);
+     errdefer uq.free();
+     const gamma = try store.normScale(gpa, try store.tensor(try std.fmt.bufPrint(&buf, "{s}.hc_norm.weight", .{prefix})));
+     defer gpa.free(gamma);
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index 3f2fcfabcb..8931b2c35c 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -34,6 +34,16 @@ fn sweepOf(m: usize, bm: usize, k: usize) usize {
+ 
+ /// x [m, k] times w: the native lane, the 16-row lane tile, or from 64 rows the prompt tile (folded with K slices).
+ pub fn matmul(k: *const Kernels, stream: cuda.Stream, x: u64, xs: u64, w: Q4, out: u64, part: u64, native_part: u64, m: usize, sk: usize) !usize {
++    if (w.exl3) |xp| {
++        if (sk == 1) {
++            try xp.matmul(k, stream, x, m, out, .bf16, native_part);
++            return 1;
++        }
++        try xp.matmul(k, stream, x, m, part, .f32, native_part);
++        const bytes = m * w.n * 4;
++        try stream.d.check(stream.d.api.cuMemsetD8Async(part + bytes, 0, bytes, stream.handle), "cuMemsetD8Async");
++        return 2;
++    }
+     if (w.native) |native| {
+         if (sk == 1) {
+             try k.nativeMatmul(stream, x, w.k, m, native, out, native_part, .bf16);
+diff --git a/zig/src/families/flashnext/cuda_zero_slice.zig b/zig/src/families/flashnext/cuda_zero_slice.zig
+index 17e91dc66f..4b3ed736f0 100644
+--- a/zig/src/families/flashnext/cuda_zero_slice.zig
++++ b/zig/src/families/flashnext/cuda_zero_slice.zig
+@@ -13,9 +13,13 @@ pub fn spends(native: bool, sk: usize, m: usize, n: usize, cap: usize) bool {
+ /// Pass.lane into s.part: spends the zero slice as it must; `zero` and native: one slice, no clears (1), else null.
+ pub fn lane(k: *const parts.Kernels, stream: cuda.Stream, s: *parts.Scratch, zero: bool, x: u64, w: wt.Q4, part: u64, m: usize, sk: usize) !?usize {
+     if (part != s.part) return null;
+-    if (spends(w.native != null, sk, m, w.n, s.cap)) s.part_zero = false;
+-    const native = w.native orelse return null;
++    if (spends(w.isDirect(), sk, m, w.n, s.cap)) s.part_zero = false;
+     if (!zero or sk == 1) return null;
++    if (w.exl3) |xp| {
++        try xp.matmul(k, stream, x, m, part, .f32, s.native_part);
++        return 1;
++    }
++    const native = w.native orelse return null;
+     try k.nativeMatmul(stream, x, w.k, m, native, part, s.native_part, .f32);
+     return 1;
+ }
+-- 
+2.56.0
+
