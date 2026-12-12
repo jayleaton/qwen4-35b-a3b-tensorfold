@@ -17,7 +17,7 @@ exact upstream TensorFold commit, engine patches, model weights (by SHA-256), bu
 | Hardware | Folder | Quant | Default Serve | Headline Speed | Quality (KL vs HF BF16) | Status |
 | --- | --- | --- | --- | --- | --- | --- |
 | **AMD Radeon AI PRO R9700 (32 GB)** | [`r9700/`](r9700/) | EXL3 4.36 bpw (`v3`) | DFlash2 (`128K` ctx, vision, xgrammar); `400K` on NVMe KV | **434.0** code / **690.1** edit / **682** x16 distinct / **13.68K** 8K PF | `0.0191` / `96.20%` top-1 | **Ready** |
-| **Apple Silicon (Metal, M5 Ultra 96 GiB)** | [`mac/`](mac/) | EXL3 4.08 bpw | Auto: DFlash2 + MTP-4 (`32K` ctx, vision); `--drafter-bits 8` Q8 DFlash2; `400K` on NVMe KV (experimental) | **364.8** DFlash2 Q8 / **348.4** auto / **788.3** C=8 auto / **1,291.8** C=32 / **13,541** 8K PF | `0.02355` / `95.54%` top-1 | **Ready** |
+| **Apple Silicon (Metal, M5 Ultra 96 GiB)** | [`mac/`](mac/) | EXL3 4.08 bpw | Auto: DFlash2 + MTP-4 (`32K` ctx, vision); `--drafter-bits 8` Q8 DFlash2; `400K` on NVMe KV (experimental) | **371.4** DFlash2 Q8 / **358.6** auto / **798.6** C=8 auto / **1,384.6** C=32 / **14,301** 8K PF | `0.02358` / `95.61%` top-1 | **Ready** |
 | **NVIDIA DGX Spark (GB10)** | `spark/` | Mixed FP8/NVFP4 | — | — | — | In progress |
 
 ---
@@ -68,29 +68,30 @@ See [`r9700/README.md`](r9700/README.md) for Ubuntu 24.04/26.04 ROCm/HIP prerequ
 ## Apple Silicon (Metal) — [`mac/`](mac/)
 
 Measured on an Apple M5 Ultra (64-core GPU, 96 GiB unified memory) serving
-[`jayleaton/Qwen4-35B-A3B-EXL3`](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3) (4.08 bpw, RC9 engine,
-`patches/metal` 0001-0029, tree `5eafd0d1240c`) standalone or through
+[`jayleaton/Qwen4-35B-A3B-EXL3`](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3) (4.08 bpw, RC13 engine,
+`patches/metal` 0001-0033, tree `34dbdde028c8`) standalone or through
 [LocalRouter](https://github.com/jayleaton/localrouter), with auto speculative decoding by default (the DFlash2 drafter
 plus `--mtp-drafts 4`; `--drafter-bits 8` for Q8 DFlash2; `--mtp-drafts 3` alone without the unlicensed drafter).
 
 ### Measured Stats (`mac/`)
 
-| Metric | RC6 | RC9 (shipped) |
+| Metric | RC9 | RC13 (shipped) |
 | --- | ---: | ---: |
-| Prefill — cold 8K / 16K / 32K-token prompt (33 GB RAM) | 10,833 / – / 10,750 tok/s | **13,541 / 13,388 / 13,365 tok/s** |
-| First token — fresh 128K / 400K needle prompt (400K profile experimental)¹ | 13.3 / 42.25 s | **10.43 / 32.76 s** |
-| Decode — 1 stream, `splashx1` code (640 tok, 4-run median): DFlash2 Q8 / Q4 / auto | – | **364.8** (peak **365.8**) / **362.2** / **348.4 tok/s** |
-| Decode — 1 stream, 4-prompt median, auto (default), code / chat | 277.5 / 176.4 tok/s | **333.0 / 195.7 tok/s** |
-| Decode — 1 stream, 4-prompt median, DFlash2 Q4, code / chat | – | **343.2 / 202.5 tok/s** |
-| Decode — 1 stream, 4-prompt median, `--mtp-drafts 3` (no drafter), code / chat¹ | 214.4 / 175.1 tok/s | **234.6 / 187.1 tok/s** |
-| Decode — 1 stream, 4-prompt median, plain, code / chat | 127.7 / 127.4 tok/s | **143.0 / 142.5 tok/s** |
-| Decode — total over 8 streams, plain / DFlash2 Q4 / auto (code) | 540.3 / – / 532.8 tok/s | **621.4 / 704.9 / 788.3 tok/s** (peak **803.0**) |
-| Decode — total over 32 streams, plain / DFlash2 Q4 / auto (code, 55–60 GB footprint) | – | **1,291.8 / 1,267.2 / 1,232.4 tok/s** |
-| Quality — KL / top-1 vs HF BF16 (internal 8×2048 set) | 0.02435 / 95.57% | **0.02355 / 95.54%** |
-| Correctness & parity — `dfgate` 18/18, SHA-256 vs RC8, contract tests | PASS | **PASS** (18/18, 21/21 SHA-256 exact, 564/564 tests) |
+| Prefill — cold 8K / 16K / 32K-token prompt (33 GB RAM) | 13,541 / 13,388 / 13,365 tok/s | **14,301 / 14,173 / 14,102 tok/s** |
+| Prefill — long-ctx 64K DFlash2 (`8K longdoc` TTFT vs RC11) | – | **13,530 tok/s** (`13,526` RC12, `+49.4%`; `-23.5%` to `-24.0%` TTFT) |
+| First token — fresh 128K / 400K needle prompt (400K profile experimental)¹ | 10.43 / 32.76 s | **10.43 / 32.76 s** |
+| Decode — 1 stream, `splashx1` code (640 tok, 4-run median): DFlash2 Q8 / Q4 / auto | 364.8 (peak 365.8) / 362.2 / 348.4 tok/s | **371.4** (peak **373.2**) / **370.3** / **358.6 tok/s** |
+| Decode — 1 stream, 4-prompt median, auto (default), code / chat | 333.0 / 195.7 tok/s | **342.0 / 199.6 tok/s** |
+| Decode — 1 stream, 4-prompt median, DFlash2 Q4, code / chat | 343.2 / 202.5 tok/s | **348.4 / 208.5 tok/s** |
+| Decode — 1 stream, 4-prompt median, `--mtp-drafts 3` (no drafter), code / chat¹ | 234.6 / 187.1 tok/s | **234.6 / 187.1 tok/s** |
+| Decode — 1 stream, 4-prompt median, plain, code / chat | 143.0 / 142.5 tok/s | **147.9 / 147.3 tok/s** (`~92%+` cold DRAM floor) |
+| Decode — total over 8 streams, plain / DFlash2 Q4 / auto (code) | 621.4 / 704.9 / 788.3 tok/s (peak 803.0) | **638.0 / 733.0 / 798.6 tok/s** (peak **813.5**) |
+| Decode — total over 32 streams, plain / DFlash2 Q4 / auto (code, 55–60 GB) | 1,291.8 / 1,267.2 / 1,232.4 tok/s | **1,384.6 / 1,347.4 / 1,312.5 tok/s** (`splashc` **1,015.3**) |
+| Quality — KL / top-1 vs HF BF16 (internal 8×2048 set) | 0.02355 / 95.54% | **0.02358 / 95.61%** |
+| Correctness & parity — `dfgate` 18/18, SHA-256 vs RC8, Zig test suites | PASS (18/18, 21/21) | **PASS** (18/18, 21/21 + 6/6 + 8/8 SHA-256 exact, 7/7 suites) |
 | OpenCode soak | post-release (RC4: 705/705) | post-release (RC4: **705/705** over 66.6 minutes) |
 
-¹ Measured on the unified RC8+NAX prefill gate (`patches/metal` 0001-0028); RC9 (`0029`) inherits the same prefill, KV, vision, cancel, and MTP-only paths unchanged and re-gated KL, `dfgate` 18/18 (all 6 modes including Q8 drafter), cold 8K/16K/32K prefill, and 21/21 SHA-256 exact parity vs RC8.
+¹ Measured on the unified RC8+NAX prefill gate (`patches/metal` 0001-0028); RC13 (`0030–0033`) re-gated KL (`0.02358` / `95.61%`), `dfgate` 18/18 (all 6 modes including Q8 drafter), cold 8K/16K/32K and 64K prefill, 21/21 SHA-256 exact parity vs RC8 (`+6/6` 32K/64K, `+8/8` diverse), 7/7 Zig test suites, and 0 new `lean_check.py` warnings. On 64 GPU cores, `splashx1` DFlash2 Q8 (**371.4** median, **373.2** peak) beats the 80-core `m5u-moe-splash` 371.3 peak, and plain x1 (**147.9 / 147.3**) hits `~92%+` of practical single-row floor against the measured `1,148.0 GB/s` cold DRAM roofline.
 
 ### Quick Start (`mac/`)
 
