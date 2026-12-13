@@ -16,7 +16,7 @@ exact upstream TensorFold commit, engine patches, model weights (by SHA-256), bu
 
 | Hardware | Folder | Quant | Default Serve | Headline Speed | Quality (KL vs HF BF16) | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| **AMD Radeon AI PRO R9700 (32 GB)** | [`r9700/`](r9700/) | EXL3 4.36 bpw (`v3`) | DFlash2 (`128K` ctx, vision, xgrammar); `400K` on NVMe KV | **434.0** code / **690.1** edit / **682** x16 distinct / **13.68K** 8K PF | `0.0191` / `96.20%` top-1 | **Ready** |
+| **AMD Radeon AI PRO R9700 (32 GB)** | [`r9700/`](r9700/) | EXL3 4.36 bpw (`v3`) & EXL3-INT8 4.0 bpw | DFlash2 (`128K` ctx, vision, xgrammar); `400K` on NVMe KV | **493.7** code / **777.4** edit / **1,184.1** C=48 / **13.80K** 8K PF (`v3`); **626.5** code / **942.7** edit / **1,380.7** C=63 (`EXL3-INT8`) | `0.0191` (`v3`) / `0.0281` (`INT8`) | **Ready** |
 | **Apple Silicon (Metal, M5 Ultra 96 GiB)** | [`mac/`](mac/) | EXL3 4.08 bpw | Auto: DFlash2 + MTP-4 (`32K` ctx, vision); `--drafter-bits 8` Q8 DFlash2; `400K` on NVMe KV (experimental) | **371.4** DFlash2 Q8 / **358.6** auto / **798.6** C=8 auto / **1,384.6** C=32 / **14,301** 8K PF | `0.02358` / `95.61%` top-1 | **Ready** |
 | **NVIDIA DGX Spark (GB10)** | [`spark/`](spark/) | EXL3 4.08 bpw (`v2`) | Option B: DFlash2 + MTP (`64K` ctx, xgrammar); `400K+` on NVMe KV | **227.5** code / **224.0** code2 / **71.81** plain / **7.31K** 8K & **7.57K** 32K PF / **1,644** C=32 | `0.02193` (`0/16,384` misses) | **Ready** |
 
@@ -30,24 +30,25 @@ DFlash2 speculative decoding by default (`--mtp-drafts 3` available with no extr
 
 ### Measured Stats (`r9700/`)
 
-Release rc3o (`patches/hip` 0001-0019, tree `3e915a0a09b2`), stock card; rc3m is the previous release. One-stream
-drafted and plain rows are medians of 3 runs (min-max in brackets); see [`r9700/receipts/r9700x1/bench-receipt.json`](r9700/receipts/r9700x1/bench-receipt.json)
-for the full recorded batch. The same binary also natively serves `EXL3-INT8` (`mul24`) checkpoints (**484.3** stock →
-**505.45–507.46 tok/s** tuned DFlash2 code on `kusuriya-labs` 4.0 bpw; see [`r9700/README.md`](r9700/README.md#optional-tuning--exl3-int8-4bpw-highlights)).
+Wave 4 (`patches/hip` 0001–0020, tree `34fd73e4e787`, bundling Wave 2 + Wave 3 + Wave 4), paired A/B on a stock 300 W
+card (`0 mV`, `1259 MHz MCLK`); `rc3o` (`0001–0019`) is the previous release. See
+[`r9700/receipts/r9700x1/bench-receipt.json`](r9700/receipts/r9700x1/bench-receipt.json) for the full recorded receipt.
+The same binary natively serves both `EXL3 4.36 bpw v3` and `EXL3-INT8` (`mul24 0x00DCD12D`) checkpoints.
 
-| Metric | rc3m | rc3o (shipped) |
+| Metric (stock 300 W R9700) | rc3o | Wave 4 (shipped) |
 | --- | ---: | ---: |
-| Decode — code, 1 stream, DFlash2 (default) | 404.4 tok/s | **434.0 tok/s** (433.7-434.8) |
-| Decode — edit, 1 stream, DFlash2 (default) | 614.5 tok/s | **690.1 tok/s** (688.3-692.9) |
-| Decode — code / edit, 1 stream, `--mtp-drafts 3` | 227.6 / 459.5 tok/s | **235.0 / 487.6 tok/s** (234.7-235.0 / 486.6-488.5) |
-| Decode — plain (no drafts), 1 stream | 146.2 tok/s | **146.3 tok/s** (139.7-146.7) |
-| Decode — 16 concurrent streams, same / distinct prompts (total, plain) | 1,008 / 623 tok/s | **1,022** (1,004 code / 1,039 chat) / **682 tok/s** |
-| Prefill — 8K / 32K-token prompt | 12.97K / 12.71K tok/s | **13.68K / 13.44K tok/s** |
-| Long context — 400K-token prompt, KV on NVMe (`recipe serve long`) | 6,396 prefill / 253.6 decode | **7,036 tok/s** prefill (warm; 6,395 cold), **285.6-289.2 tok/s** decode |
-| Quality — KL / top-1 vs HF BF16 | 0.0191 / 96.20% | **0.0191 / 96.20%** |
-| Parity | | Drafts == plain, x1 == x16/x32, run-to-run identical, `0` GPU faults |
+| `EXL3-INT8` — solo DFlash2 (`code / chat / edit / json / long`) | 484.3 / 244.5 / 729.6 / – / 304.5 | **626.5 / 271.5 / 942.7 / 397.9 / 366.4 tok/s** |
+| `EXL3-INT8` — solo plain `C=1` (`code / chat / edit / json / long`) | 167.7 (code) | **191.7 / 192.6 / 191.7 / 191.9 / 178.4 tok/s** |
+| `EXL3-INT8` — concurrent `C=8` / `C=32` (`agg_dec` / `agg_wall`) | – | **682.9 / 553.9** (`C=8`), **1,155.3 / 852.1 tok/s** (`C=32`) |
+| `EXL3-INT8` — concurrent `C=63` `agg_dec` (`-2.22 GiB` lazy `StreamBuf`) | – | **1,380.7 tok/s** (`95%` DRAM roof MoE, `89%` FP32 GDN) |
+| `4.36bpw-v3` — solo DFlash2 (`code / edit / chat / json / long`) | 434.0 / 690.1 / 219.3 / 273.4 / 272.3 | **493.7 / 777.4 / 219.9 / 319.3 / 350.5 tok/s** |
+| `4.36bpw-v3` — solo plain `C=1` (`code / chat / edit / json / long`) | 146.3 / 146.8 / 146.2 / 146.4 / 139.8 | **154.9 / 155.0 / 154.5 / 155.7 / 146.3 tok/s** |
+| `4.36bpw-v3` — concurrent plain `C=32` / `C=48` (`agg_dec` / `agg_wall`) | 1,057.7 / 922.7 (`C=32`) | **1,073.0** (`C=32`), **1,184.1 / 893.8 tok/s** (`C=48`) |
+| `4.36bpw-v3` — cold prefill `8K / 16K / 32K` (300 W TDP wall) | 13,684 / – / 13,441 | **13,804** (**14,018** cool) / **13,789** / **13,541 tok/s** |
+| Quality — 16,384-row KL vs HF BF16 (`4.36bpw-v3` / `EXL3-INT8`) | 0.019075 / 0.02845 | **0.019074** (`96.20%` top-1) / **0.028144** (`95.44%` top-1) |
+| Gates & parity | | Exact FP32 GDN state, `0 B` private spills, bit-exact cross-concurrency & drafts==plain SHA parity, `0` GPU faults |
 
-See [`r9700/README.md`](r9700/README.md#gates) for full gates, optional `-80 mV / 1340 MHz` tuning, and `EXL3-INT8` numbers.
+See [`r9700/README.md`](r9700/README.md#gates) for full gates, patch series `0001–0020`, and optional tuning notes.
 
 ### Quick Start (`r9700/`)
 

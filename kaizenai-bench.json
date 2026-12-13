@@ -15,7 +15,7 @@
       "hardware": [
         "r9700"
       ],
-      "notes": "r9700/: EXL3 4.36 bpw (v3) and EXL3-INT8 4.0 bpw (kusuriya-labs, RDNA 4 i8a8 WMMA); measured only on the R9700 (gfx1201)"
+      "notes": "r9700/: EXL3 4.36 bpw (v3) and EXL3-INT8 4.0 bpw (kusuriya-labs, RDNA 4 i8a8 WMMA), Wave 2–4 engine (patches/hip 0001-0020); measured on one stock 300 W R9700 (gfx1201)"
     },
     {
       "backend": "metal",
@@ -39,105 +39,73 @@
       "hardware": "r9700",
       "hardware_count": 1,
       "backend": "hip",
-      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0019 (rc3o)",
+      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0020 (Wave 4)",
       "quant": "EXL3 4.36 bpw v3",
       "drafting": "dflash2",
-      "acceptance_length": 5.54,
       "context_capacity": 131072,
       "slots": 1,
       "rate_scope": "per-stream",
       "decode": {
-        "1": 434.0
+        "1": 493.7
       },
       "prefill": {
-        "8k": 13684,
-        "32k": 13441
+        "8k": 13804,
+        "16k": 13789,
+        "32k": 13541
       },
-      "kl_divergence": 0.019075,
-      "notes": "r9700/README.md Speed, rc3o (tree 3e915a0a09b2), stock (0 mV, 300 W, 1259 MHz), HIP 7.17, EXL3 4.36 bpw v3, default serve (DFlash2), engine bench, greedy, code prompt: median of 3 runs (433.7-434.8). Medians: edit 690.1, chat 219.3, json 273.4, long 272.3; --mtp-drafts 3 code/edit 235.0/487.6; plain 146.3 tok/s; 23.5K prefill 13,608 tok/s. Tuned (-80 mV, 1340 MHz MCLK, 100% SHA-256 exact): code 457.8 (300 W) / 459.5 (330 W) / 447.0 (250 W quiet). Long arm (kv=nvme) 400K prompt: prefill 7,036 tok/s warm (6,395 cold), decode 285.6-289.2 tok/s. KL 0.019075 / top-1 96.20% vs HF BF16; 0 GPU faults."
+      "kl_divergence": 0.019074,
+      "notes": "r9700/README.md Speed, Wave 4 (patches 0001-0020, tree 34fd73e4e787), stock 300 W R9700 (0 mV, 1259 MHz), EXL3 4.36 bpw v3, default serve (DFlash2), greedy: solo df2 code 493.7, edit 777.4, chat 219.9, json 319.3, long 350.5; plain C=1 154.9 / 155.0 / 154.5 / 155.7 / 146.3 tok/s; cold prefill 13,804 @8K (14,018 cool) / 13,789 @16K / 13,541 @32K (stock 300 W TDP wall). Exact FP32 GDN state, 0 B private spills, KL 0.019074 / top-1 96.20% vs HF BF16 (16,384 rows), bit-exact SHA parity, 0 amdgpu faults."
     },
     {
       "hardware": "r9700",
       "hardware_count": 1,
       "backend": "hip",
-      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0019 (rc3o)",
+      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0020 (Wave 4)",
       "quant": "EXL3-INT8 4.0 bpw (kusuriya-labs)",
       "drafting": "dflash2",
       "context_capacity": 131072,
       "slots": 1,
       "rate_scope": "per-stream",
       "decode": {
-        "1": 484.3
+        "1": 626.5
       },
-      "prefill": {
-        "8k": 11883,
-        "32k": 12252
-      },
-      "kl_divergence": 0.02845,
-      "notes": "r9700/README.md EXL3-INT8 highlight, rc3o (tree 3e915a0a09b2), stock (0 mV, 300 W, 1259 MHz), kusuriya-labs EXL3-INT8-4bpw on RDNA 4 i8a8 WMMA kernels (DFlash2, greedy): code 484.3, edit 729.6, chat 244.5, long 304.5, plain M=1 167.7-168.4, 23.5K prefill 12,453 tok/s; 100% drafts-on == drafts-off exact, KL 0.02845 / top-1 95.30% vs HF BF16; 0 GPU faults."
+      "kl_divergence": 0.028144,
+      "notes": "r9700/README.md Speed, Wave 4 (patches 0001-0020, tree 34fd73e4e787), stock 300 W R9700 (0 mV, 1259 MHz), kusuriya-labs EXL3-INT8-4bpw (mul24 0x00DCD12D), DFlash2 greedy: solo df2 code 626.5, chat 271.5, edit 942.7, json 397.9, long 366.4; plain C=1 191.7 / 192.6 / 191.7 / 191.9 / 178.4 tok/s. Exact FP32 GDN state, 0 B private spills, KL 0.028144 / top-1 95.44% vs HF BF16 (16,384 rows), bit-exact drafts-on == drafts-off SHA parity, 0 amdgpu faults."
     },
     {
       "hardware": "r9700",
       "hardware_count": 1,
       "backend": "hip",
-      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0019 (rc3o)",
-      "quant": "EXL3-INT8 4.0 bpw (kusuriya-labs, -80mV/1340MHz)",
-      "drafting": "dflash2",
-      "context_capacity": 131072,
-      "slots": 1,
-      "rate_scope": "per-stream",
+      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0020 (Wave 4)",
+      "quant": "EXL3-INT8 4.0 bpw (kusuriya-labs)",
+      "drafting": "none",
+      "slots": 63,
+      "rate_scope": "aggregate",
       "decode": {
-        "1": 505.5
+        "1": 191.7,
+        "8": 682.9,
+        "32": 1155.3,
+        "63": 1380.7
       },
-      "kl_divergence": 0.02845,
-      "notes": "r9700/README.md EXL3-INT8 tuned highlight, rc3o (tree 3e915a0a09b2), kusuriya-labs EXL3-INT8-4bpw on RDNA 4 i8a8 WMMA kernels, tuned 300 W / -80 mV / 1340 MHz MCLK (100% SHA-256 exact vs stock, 0 GPU faults): code 505.5, edit 760.1, chat 255.0, long 322.2, plain M=1 175.9, 23.5K prefill 12,997 tok/s. Max-perf 330 W / -80 mV / 1340 MHz: code 507.5, edit 770.4, plain M=1 176.6, 23.5K prefill 13,412 tok/s (100% SHA-256 exact). Quiet daily 250 W / -80 mV / 1340 MHz: code 491.8, edit 737.0, plain M=1 174.7 at -45 W / 22.7% fan. Verified-exact MCLK capped at 1340 MHz (1385 MHz caused silent greedy SHA corruption with 0 dmesg faults)."
+      "kl_divergence": 0.028144,
+      "notes": "r9700/README.md Speed, Wave 4 (patches 0001-0020, tree 34fd73e4e787), stock 300 W R9700, kusuriya-labs EXL3-INT8-4bpw plain concurrent agg_dec: C=1 191.7 (192.6 chat / 191.7 edit / 191.9 json / 178.4 long), C=8 682.9 agg_dec / 553.9 agg_wall, C=32 1,155.3 agg_dec / 852.1 agg_wall, C=63 1,380.7 agg_dec (95% DRAM roof on MoE, 89% on FP32 GDN; unlocked by -2.22 GiB lazy StreamBuf). Exact FP32 GDN state, 0 B private spills, bit-exact cross-concurrency SHA parity, 0 amdgpu faults."
     },
     {
       "hardware": "r9700",
       "hardware_count": 1,
       "backend": "hip",
-      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0019 (rc3o)",
+      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0020 (Wave 4)",
       "quant": "EXL3 4.36 bpw v3",
       "drafting": "none",
+      "slots": 48,
       "rate_scope": "aggregate",
       "decode": {
-        "1": 145.6,
-        "2": 222.9,
-        "4": 354.6,
-        "8": 513.3,
-        "16": 681.9,
-        "32": 922.7
+        "1": 154.9,
+        "32": 1073.0,
+        "48": 1184.1
       },
-      "notes": "r9700/README.md Speed, rc3o (tree 3e915a0a09b2), stock: total wall-clock decode over 1/2/4/8/16 distinct prompts at once (16K context) and 32 (4K context), plain (--no-drafts), greedy, 256 tokens; every reply equals the same prompt served alone. Same batch: 16 streams same prompt 1,004 code / 1,039 chat (mean 1,022, steady 1,066/1,063); 32 same prompt (4K) 1,203 code / 1,253 chat; T=1 top-k 20 distinct 142.0/225.3/346.2/495.1/692.2 (32: 861.9) tok/s."
-    },
-    {
-      "hardware": "r9700",
-      "hardware_count": 1,
-      "backend": "hip",
-      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0019 (rc3o)",
-      "quant": "EXL3 4.36 bpw v3",
-      "drafting": "dflash2",
-      "rate_scope": "aggregate",
-      "decode": {
-        "2": 372.6,
-        "4": 439.7,
-        "8": 511.2,
-        "16": 686.6
-      },
-      "notes": "rc3o (tree 3e915a0a09b2), stock (0 mV, 300 W), same batch as plain rows: total wall-clock decode over 2/4/8/16 distinct prompts at once (16K context, --parallel 16), default DFlash2 drafter, greedy, 256 tokens. Every reply equals the same prompt served alone and serial plain. T=1 top-k 20 distinct: 332.6/415.3/488.2/691.5; same-prompt code greedy: 476.3/737.6/850.8/1,004.5. One-stream C1 is the per-stream DFlash2 row (434.0, code)."
-    },
-    {
-      "hardware": "r9700",
-      "hardware_count": 1,
-      "backend": "hip",
-      "engine_version": "TensorFold c05d9ff3b8 + r9700/patches/hip 0001-0019 (rc3o)",
-      "quant": "EXL3 4.36 bpw v3",
-      "drafting": "mtp",
-      "rate_scope": "per-stream",
-      "decode": {
-        "1": 235.0
-      },
-      "notes": "rc3o (tree 3e915a0a09b2), stock (0 mV, 300 W): one-stream engine bench (--mtp-drafts 3, no drafter download), median of 3 runs: code 235.0 (234.7-235.0), edit 487.6 (486.6-488.5), chat 206.6, json 223.5, long 222.2 tok/s; 100% token-identical to plain."
+      "kl_divergence": 0.019074,
+      "notes": "r9700/README.md Speed, Wave 4 (patches 0001-0020, tree 34fd73e4e787), stock 300 W R9700, EXL3 4.36 bpw v3 plain concurrent agg_dec: C=1 154.9, C=32 1,073.0 agg_dec, C=48 1,184.1 agg_dec / 893.8 agg_wall. Exact FP32 GDN state, 0 B private spills, bit-exact cross-concurrency SHA parity, 0 amdgpu faults."
     },
     {
       "hardware": "apple-m5-ultra-96gb",
