@@ -1,0 +1,144 @@
+From 4a481da0f8e2c4d2fb807466dda959a319b82693 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:20:13 +0700
+Subject: [PATCH] qwen4 hip: R9700 count an image chunk's prompt scratch under
+ --vision
+
+The arena was sized by a dry run of a text chunk, which takes the fused QSA
+attention and planar EXL3 hyper-connection layout. A chunk carrying an image
+(M-RoPE) is kept off those paths and allocates unfused fp32 q/index/att rows
+for the whole chunk, which the dry run never saw, causing multi-chunk vision
+prompts to fail with OutOfDeviceMemory.
+
+When a vision tower is open, run the counting-stream dry run a second time
+with an empty MediaView (the counting stream launches nothing, so no image
+buffers are needed) and keep the larger peak. Reuse the temporary device and
+MTP head caches across both passes, resetting pooled block counts and saving
+(used, host_used) per pass. Extract Engine.scratchAt's body into scratch.zig
+so engine.zig stays under the 600-line lean limit (574 lines). Without a
+vision tower only the text pass runs, leaving sizing unchanged.
+
+Co-authored-by: vethoi <41470038+vethoi@users.noreply.github.com>
+---
+ zig/src/families/flashnext/hip/engine.zig  | 28 +--------
+ zig/src/families/flashnext/hip/scratch.zig | 69 ++++++++++++++++++++++
+ 2 files changed, 70 insertions(+), 27 deletions(-)
+ create mode 100644 zig/src/families/flashnext/hip/scratch.zig
+
+diff --git a/zig/src/families/flashnext/hip/engine.zig b/zig/src/families/flashnext/hip/engine.zig
+index fa1ff3fac8..7018463b6a 100644
+--- a/zig/src/families/flashnext/hip/engine.zig
++++ b/zig/src/families/flashnext/hip/engine.zig
+@@ -365,33 +365,7 @@ pub const Engine = struct {
+ 
+     /// A prompt forward at `pos` over a round's most rows (chunk or verify round), the MTP head and the round's logits.
+     fn scratchAt(e: *Engine, pos: usize) !usize {
+-        const verify_rows = forward.max_segs * cache.max_window;
+-        const rows = @max(e.o.chunk, verify_rows);
+-        var counting = hip.Arena.counting();
+-        var o = e.ops(&counting);
+-        o.stream = hip.counting;
+-        const tokens = try e.gpa.alloc(u32, rows);
+-        defer e.gpa.free(tokens);
+-        @memset(tokens, 0);
+-        const before = e.host.used;
+-        defer e.host.used = before;
+-        const out = out: {
+-            // freed before the head's caches, so the dry run never holds both on the device
+-            var c = try e.caches(@max(e.o.capacity, rows) + cache.max_window);
+-            defer c.deinit(e.gpa);
+-            const segs = [_]forward.Seg{.{ .c = &c, .tokens = tokens, .pos = pos }};
+-            break :out try forward.run(o, &e.weights.model, &e.host, &segs, false, try forward.stage(&e.weights.model, &e.host, &segs, false));
+-        };
+-        if (e.weights.model.mtp) |*h| {
+-            var hc = try head_mod.cachesPolicy(e.gpa, &e.driver, h, @max(e.o.capacity, rows) + cache.max_window, e.act, e.eos, e.o.policy);
+-            defer hc.deinit(e.gpa);
+-            var ones = try hip.DeviceBuffer.alloc(&e.driver, rows * e.cfg.hc_count * e.act.size());
+-            defer ones.free();
+-            try head_mod.runPrompt(o, &e.weights.model, &e.host, &hc, tokens, pos, null, out, 0, ones);
+-        }
+-        _ = try e.logits(o, out.mixed, verify_rows);
+-        // the peak, not what is left at the end: each layer hands its scratch back when it is done
+-        return counting.peak + (16 << 20);
++        return @import("scratch.zig").at(e, pos);
+     }
+ 
+     /// The output head over `rows` final rows: whole logits rows (act dtype), joined across ranks in rank order.
+diff --git a/zig/src/families/flashnext/hip/scratch.zig b/zig/src/families/flashnext/hip/scratch.zig
+new file mode 100644
+index 0000000000..d6b291ceda
+--- /dev/null
++++ b/zig/src/families/flashnext/hip/scratch.zig
+@@ -0,0 +1,69 @@
++//! Prompt-scratch dry run on the counting stream: text-only, plus an image view when --vision is open.
++const hip = @import("hip");
++const cache = @import("cache.zig");
++const forward = @import("forward.zig");
++const head_mod = @import("head.zig");
++const MediaView = @import("media.zig").MediaView;
++
++/// A prompt forward at `pos` over a round's most rows (chunk or verify round), the MTP head and the round's logits.
++pub fn at(e: anytype, pos: usize) !usize {
++    const verify_rows = forward.max_segs * cache.max_window;
++    const rows = @max(e.o.chunk, verify_rows);
++    var counting = hip.Arena.counting();
++    var o = e.ops(&counting);
++    o.stream = hip.counting;
++    const tokens = try e.gpa.alloc(u32, rows);
++    defer e.gpa.free(tokens);
++    @memset(tokens, 0);
++    const before = e.host.used;
++    defer e.host.used = before;
++    // the counting stream launches nothing: an empty image view routes the dry run through unfused M-RoPE attention
++    const media_probe: ?MediaView = if (e.vision) |v| .{
++        .features = 0,
++        .src = 0,
++        .rope = 0,
++        .n = 0,
++        .delta = 0,
++        .width = 0,
++        .splice_fn = v.tower.ops.splice_fn,
++    } else null;
++    const probes = [2]?MediaView{ null, media_probe };
++    const count: usize = if (e.vision != null) 2 else 1;
++    const Probe = struct { out: forward.Out, used: usize, host_used: usize };
++    var done: [2]Probe = undefined;
++    {
++        // freed before the head's caches, so the dry run never holds both on the device
++        var c = try e.caches(@max(e.o.capacity, rows) + cache.max_window);
++        defer c.deinit(e.gpa);
++        for (probes[0..count], done[0..count]) |media, *d| {
++            counting.reset();
++            e.host.used = before;
++            c.pooled = 0;
++            const segs = [_]forward.Seg{.{ .c = &c, .tokens = tokens, .pos = pos, .media = media }};
++            const staged = try forward.stage(&e.weights.model, &e.host, &segs, false);
++            d.* = .{
++                .out = try forward.run(o, &e.weights.model, &e.host, &segs, false, staged),
++                .used = counting.used,
++                .host_used = e.host.used,
++            };
++        }
++    }
++    if (e.weights.model.mtp) |*h| {
++        var hc = try head_mod.cachesPolicy(e.gpa, &e.driver, h, @max(e.o.capacity, rows) + cache.max_window, e.act, e.eos, e.o.policy);
++        defer hc.deinit(e.gpa);
++        var ones = try hip.DeviceBuffer.alloc(&e.driver, rows * e.cfg.hc_count * e.act.size());
++        defer ones.free();
++        for (probes[0..count], done[0..count]) |media, d| {
++            counting.used = d.used;
++            e.host.used = d.host_used;
++            hc.pooled = 0;
++            try head_mod.runPrompt(o, &e.weights.model, &e.host, &hc, tokens, pos, media, d.out, 0, ones);
++        }
++    }
++    for (done[0..count]) |d| {
++        counting.used = d.used;
++        _ = try e.logits(o, d.out.mixed, verify_rows);
++    }
++    // the peak over the passes, not what is left at the end: each layer hands its scratch back when it is done
++    return counting.peak + (16 << 20);
++}
+-- 
+2.56.0
+
