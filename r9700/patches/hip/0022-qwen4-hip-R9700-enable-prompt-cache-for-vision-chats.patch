@@ -1,0 +1,73 @@
+From d00c65abca7c800d3ca125fb0556eba4cbb7ef79 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:51:46 +0700
+Subject: [PATCH] qwen4 hip: R9700 enable prompt cache for vision chats
+
+Allow single-rank Flash Next HIP requests carrying images
+(s.images.len > 0) to look up and keep prompt-cache states when
+s.key.len == prompt.len (rejecting callers such as memory_active that
+clear .key).
+
+In lanes.zig, widen the s.images.len == 0 guard to
+s.images.len == 0 or (f.link == null and s.key.len == prompt.len) and
+scope st.image_query around st.begin. In lanes_states.zig, guard settle
+keeps with the same predicate and call
+st.keepBornImages(..., k.s.images) so core/cache_images.zig verifies
+exact {at, tokens, gh, gw, hash} metadata, including on mid-image cuts.
+
+Both lanes.zig (599 lines) and lanes_states.zig (106 lines) stay within
+the 600-line lean limit.
+---
+ zig/src/families/flashnext/hip/lanes.zig        |  5 ++++-
+ zig/src/families/flashnext/hip/lanes_states.zig | 12 +++++++-----
+ 2 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/families/flashnext/hip/lanes.zig b/zig/src/families/flashnext/hip/lanes.zig
+index d3f00a91c..7a5af6d27 100644
+--- a/zig/src/families/flashnext/hip/lanes.zig
++++ b/zig/src/families/flashnext/hip/lanes.zig
+@@ -310,13 +310,16 @@ pub const Fx = struct {
+         gop.value_ptr.* = lane;
+         if (f.link != null) try f.send(&.{ @backingInt(worker.Op.begin), lane.id, slot });
+         const fill = &lane.fill.?;
+-        if (s.images.len == 0) {
++        if (s.images.len == 0 or (f.link == null and s.key.len == prompt.len)) {
+             if (f.store) |*st| {
+                 var arena: std.heap.ArenaAllocator = .init(f.gpa);
+                 defer arena.deinit();
+                 const previous_salt = st.salt;
+                 st.salt = s.cache_salt;
+                 defer st.salt = previous_salt;
++                const previous_images = st.image_query;
++                st.image_query = if (s.images.len != 0) s.images else null;
++                defer st.image_query = previous_images;
+                 fill.kept0 = st.counts.kept;
+                 const plan = st.begin(arena.allocator(), if (s.key.len != 0) s.key else prompt, s.history_len, s.shared_prefixes, &.{}, lane, &.{}) catch pc.Plan{};
+                 fill.at = plan.from;
+diff --git a/zig/src/families/flashnext/hip/lanes_states.zig b/zig/src/families/flashnext/hip/lanes_states.zig
+index bd84a71c5..fb1ca6d56 100644
+--- a/zig/src/families/flashnext/hip/lanes_states.zig
++++ b/zig/src/families/flashnext/hip/lanes_states.zig
+@@ -33,12 +33,14 @@ pub fn settle(f: *Fx) void {
+     const previous_salt = st.salt;
+     st.salt = k.s.cache_salt;
+     defer st.salt = previous_salt;
+-    for (k.marks[0..k.n]) |mk| {
+-        f.marked = mk;
+-        _ = st.keep(key, @intCast(mk.at), k.lane, &.{}, &.{});
++    if (k.s.images.len == 0 or (f.link == null and k.s.key.len == prompt.len)) {
++        for (k.marks[0..k.n]) |mk| {
++            f.marked = mk;
++            _ = st.keepBornImages(key, @intCast(key.len), @intCast(mk.at), k.lane, &.{}, &.{}, k.s.images);
++        }
++        f.marked = null; // a kept row at the chunk's end saves the live caches
++        if (k.live) |at| _ = st.keepBornImages(key, @intCast(key.len), @intCast(at), k.lane, &.{}, &.{}, k.s.images);
+     }
+-    f.marked = null; // a kept row at the chunk's end saves the live caches
+-    if (k.live) |at| _ = st.keep(key, @intCast(at), k.lane, &.{}, &.{});
+     if (k.last) st.report(prompt.len, @intCast(k.from), st.counts.kept - k.kept0, std.Io.Timestamp.now(f.e.io, .awake).nanoseconds);
+ }
+ 
+-- 
+2.56.0
+

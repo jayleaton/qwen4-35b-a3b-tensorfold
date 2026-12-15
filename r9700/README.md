@@ -195,7 +195,7 @@ Every Wave 4 number above comes from this series (engine tree `34fd73e4e787`, re
 - **Images** (`--vision`) through the checkpoint's vision tower.
 - **Long context:** 409,600 tokens on one card (the `long` arm), with the attention caches past the card's window in
   files on an SSD (`kv=nvme`) behind a host-memory cache sized at 40% of the available RAM.
-- **Prompt cache** (`--prompt-cache-gib N`), with spill to an SSD (`--prompt-cache-disk DIR`).
+- **Prompt cache** (`--prompt-cache-gib N`), with spill to an SSD (`--prompt-cache-disk DIR`). Raise to `--prompt-cache-gib 10` for `150K–400K` contexts.
 - **Off-GPU tables:** the per-layer embeddings and the 41 GB n-gram table stay in host memory, so the weights on the
   card fit in 32 GB with room for the caches.
 
@@ -265,7 +265,7 @@ The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v
 
 ## The patch series
 
-Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at tree `763b747d8bd7`, which
+Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at tree `e234f63c0d86`, which
 `setup.sh` checks (`0001–0020`, the Wave 4 tree measured above, end at `34fd73e4e787`). Each patch is squashed from the R9700 integration history and lists its commits.
 
 | Patch | What |
@@ -291,6 +291,7 @@ Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at 
 | 0019 | rc3o: unified decode/prefill, VMM paged KV (`kv_pages`), gfx12 WMMA DFlash2 drafter + fused HC, `EXL3-INT8` (`mul24`) `i8a8` WMMA grouped decode / fused GDN+gnorm / mixed-K MoE / HC prefill, WMMA 4-bit head screen, and device-side `json-schema` argmax |
 | 0020 | Wave 2–4: persistent MoE `gudn` (wave-0 ballot scan), 64-CU HC M=1 & N-block packing, 3-deep `m24` prefetch, fused GDN anchor, WMMA INT8 `ple.kv` + `aux_stream` overlap, bit-exact HC-write & wide K=6 prefill, `-2.22 GiB` lazy `StreamBuf`/anchor unlocking `C=63`/`C=48`, pre-rotated `M=17..64` `mul24` i8/f16 with bank-conflict-free LDS staging, single-pass `M<=64` `head_screen`, 1-pass 68-WG router, `RouterSelectSm<18>` bitmask, `sparse_vreg1_gate` float2 layout, and synced `gfx1201` kernel contracts (`0 B` spills) |
 | 0021 | Count an image chunk's prompt scratch under `--vision`: multi-chunk vision prompts no longer fail with `OutOfDeviceMemory` (#18); extracts `Engine.scratchAt` into `scratch.zig` and reuses dry-run caches across passes |
+| 0022 | Enable prompt caching for single-rank vision chats (`s.images.len > 0` when `f.link == null` and `s.key.len == prompt.len`): scopes `st.image_query` around `st.begin` in `lanes.zig` and switches `lanes_states.zig` `settle` to `st.keepBornImages` so `core/cache_images.zig` verifies exact `{at, tokens, gh, gw, hash}` metadata (including mid-image cuts) |
 
 ## Credits
 
