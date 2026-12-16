@@ -4,8 +4,9 @@ TensorFold serving [jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3](https://huggingface
 (EXL3, 4.36 bits per weight) on one AMD Radeon AI PRO R9700 (32 GB, RDNA 4, `gfx1201`) through HIP. The default serve
 drafts with the DFlash2 drafter: **493.7 tok/s on code and 777.4 tok/s on edits on `4.36bpw-v3`** (and **626.5 tok/s on
 code / 942.7 tok/s on edits / 1,380.7 tok/s at C=63 on `EXL3-INT8`**), one stock 300 W card, every reply token-identical
-to plain decode. The engine is public upstream TensorFold at a pinned commit plus the twenty patches in `patches/hip`
-(Wave 2 + Wave 3 + Wave 4, tree `34fd73e4e787`). Its OpenAI-compatible server runs standalone.
+to plain decode. The engine is public upstream TensorFold at a pinned commit plus the 23 patches in `patches/hip`
+(Waves 2–10 plus vision scratch & prompt cache, tree `b0066958e543`; the benchmark numbers below are from `0001–0020`,
+tree `34fd73e4e787`). Its OpenAI-compatible server runs standalone.
 
 ## Quick Start (3 lines)
 
@@ -124,7 +125,7 @@ This is the R9700 folder of the Qwen4-35B-A3B TensorFold recipes (one folder per
 | | |
 | --- | --- |
 | Model | Qwen4-35B-A3B, EXL3 4.36 bpw (v3), `jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3` @ `48f2070541a1` (Apache-2.0) |
-| Engine | [TensorFold](https://github.com/ashhart/TensorFold) `c05d9ff3b8` (upstream main, 2026-12-04) + `patches/hip` 0001-0020 (Wave 2–4, tree `34fd73e4e787`) |
+| Engine | [TensorFold](https://github.com/ashhart/TensorFold) `c05d9ff3b8` (upstream main, 2026-12-04) + `patches/hip` 0001-0023 (Waves 2–10 + vision fixes, tree `b0066958e543`; measured numbers below are from Wave 4 `0001-0020`, tree `34fd73e4e787`) |
 | Default serve | DFlash2 drafter, `--policy exl3_int8=on,hc_i8=on,head_screen=on --context 131072 --parallel 1 --prompt-cache-gib 4 --vision` |
 | Drafter | `RadixArk/Qwen4-35B-A3B-Dflash2` @ `cb9d9b218715` (0.79 GB). **Unlicensed: its repository declares no licence** ([Licences](#licences)) |
 | No-download option | `--mtp-drafts 3`: the checkpoint's own MTP head, no drafter (235.0 code / 487.6 edit tok/s, median of 3) |
@@ -192,10 +193,15 @@ Every Wave 4 number above comes from this series (engine tree `34fd73e4e787`, re
 
 - **DFlash2 drafts** (`--drafter DIR`, the default) and **MTP drafts** (`--mtp-drafts N`), both exact: drafts only
   change speed, never tokens.
-- **Images** (`--vision`) through the checkpoint's vision tower.
+- **Images** (`--vision`) through the checkpoint's vision tower. Single-rank vision chats participate in the prompt
+  cache (with exact `{at, tokens, gh, gw, hash}` verification and cached-prefix images skipped during encoding). Pass
+  `--vision-image-share fixed` for multi-turn image threads so adding a later image keeps earlier images' token budgets
+  and cached prefixes stable.
 - **Long context:** 409,600 tokens on one card (the `long` arm), with the attention caches past the card's window in
   files on an SSD (`kv=nvme`) behind a host-memory cache sized at 40% of the available RAM.
-- **Prompt cache** (`--prompt-cache-gib N`), with spill to an SSD (`--prompt-cache-disk DIR`).
+- **Prompt cache** (`--prompt-cache-gib N`), with spill to an SSD (`--prompt-cache-disk DIR`). For `512K` vision
+  serving on a 32 GiB RAM host, pair `--vision-image-share fixed` with `--prompt-cache-gib 15` and `kv_host_mib=1536`
+  (inside `--policy ...,kv=nvme,kv_host_mib=1536,kv_dir=...`) so the host LRU and prompt cache share RAM cleanly.
 - **Off-GPU tables:** the per-layer embeddings and the 41 GB n-gram table stay in host memory, so the weights on the
   card fit in 32 GB with room for the caches.
 
@@ -265,7 +271,7 @@ The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v
 
 ## The patch series
 
-Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at tree `763b747d8bd7`, which
+Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at tree `b0066958e543`, which
 `setup.sh` checks (`0001–0020`, the Wave 4 tree measured above, end at `34fd73e4e787`). Each patch is squashed from the R9700 integration history and lists its commits.
 
 | Patch | What |
@@ -291,6 +297,8 @@ Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at 
 | 0019 | rc3o: unified decode/prefill, VMM paged KV (`kv_pages`), gfx12 WMMA DFlash2 drafter + fused HC, `EXL3-INT8` (`mul24`) `i8a8` WMMA grouped decode / fused GDN+gnorm / mixed-K MoE / HC prefill, WMMA 4-bit head screen, and device-side `json-schema` argmax |
 | 0020 | Wave 2–4: persistent MoE `gudn` (wave-0 ballot scan), 64-CU HC M=1 & N-block packing, 3-deep `m24` prefetch, fused GDN anchor, WMMA INT8 `ple.kv` + `aux_stream` overlap, bit-exact HC-write & wide K=6 prefill, `-2.22 GiB` lazy `StreamBuf`/anchor unlocking `C=63`/`C=48`, pre-rotated `M=17..64` `mul24` i8/f16 with bank-conflict-free LDS staging, single-pass `M<=64` `head_screen`, 1-pass 68-WG router, `RouterSelectSm<18>` bitmask, `sparse_vreg1_gate` float2 layout, and synced `gfx1201` kernel contracts (`0 B` spills) |
 | 0021 | Count an image chunk's prompt scratch under `--vision`: multi-chunk vision prompts no longer fail with `OutOfDeviceMemory` (#18); extracts `Engine.scratchAt` into `scratch.zig` and reuses dry-run caches across passes |
+| 0022 | Wave 5–10 lossless decode & serving optimizations (squashed from `03f928d..7915a2d`, preserving `0021`'s `scratch.zig`): precomputed `head_screen` `rot_stats`, conservative FP16-RU upper bounds, block-major `y_f32`, lower-LDS `w12_m64` (3 WGs/CU) & `refine_m64`, `w12_m32` 256T, LDS-deduplicated `argmax`, single-pass `M<=64` list rescoring; 64-WG fused HC+router with zero-atomic SWAR grouping and fused shared-expert `tile=16` gate; 512T GDN `plan1_128_b1` with zero-LDS DPP reduction and optional 0-ULP fused `gnorm_rot_q128`/`gnorm_rot_f16` epilogues; `gudn_i8_k8` 4 WGs/CU & wave-0 ballot scan; 64-row XOR-swizzled `mul24` INT8 prefill epilogues; `MemAvailable`-aware PLE trigram prefetch, async warm-up, and resident `ple_late` overlap; slot-agnostic & power-of-two bucketed anchored decode graphs with larger graph caches (256/64); raw KV page mapping (`devMapRaw`); `draw.zig` `max_screen_rows` 32→64; stack buffers in `sampling.zig`; and synced `gfx1201` kernel contracts |
+| 0023 | Single-rank vision prompt cache and skip cached-image encode: widens prompt-cache restore/keep guards to single-rank image-bearing chats with exact `{at, tokens, gh, gw, hash}` verification via `st.image_query` / `st.keepBornImages`, adds content-free vision-miss diagnostics, skips `vision.Request` feature allocation/encoding for images strictly inside the cached prefix (`initCancelableFrom`, preserving M-RoPE layout and mid-image cuts), and guards `MediaView.inject` when `m.features == 0` |
 
 ## Credits
 
