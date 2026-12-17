@@ -2,11 +2,9 @@
 
 TensorFold serving [jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3)
 (EXL3, 4.36 bits per weight) on one AMD Radeon AI PRO R9700 (32 GB, RDNA 4, `gfx1201`) through HIP. The default serve
-drafts with the DFlash2 drafter: **493.7 tok/s on code and 777.4 tok/s on edits on `4.36bpw-v3`** (and **626.5 tok/s on
-code / 942.7 tok/s on edits / 1,380.7 tok/s at C=63 on `EXL3-INT8`**), one stock 300 W card, every reply token-identical
-to plain decode. The engine is public upstream TensorFold at a pinned commit plus the 23 patches in `patches/hip`
-(Waves 2–10 plus vision scratch & prompt cache, tree `b0066958e543`; the benchmark numbers below are from `0001–0020`,
-tree `34fd73e4e787`). Its OpenAI-compatible server runs standalone.
+drafts with the DFlash2 drafter: **1,252.0 tok/s at C=48 (`1,083.0` C=32), 13,925 tok/s 8K prefill, and 774.2 edit / 421.8 code tok/s on `4.36bpw-v3`** (and **1,453.5 tok/s at C=63 / 1,169.8 C=32 / 907.3 edit / 518.7 code tok/s on `EXL3-INT8`**; solo DFlash2 measured on a reconstructed prompt set — see [Speed](#speed)), one stock 300 W card, every reply token-identical
+to plain decode and bit-exact across concurrency levels. The engine is public upstream TensorFold at a pinned commit plus the 24 patches in `patches/hip`
+(Waves 2–10, vision scratch & prompt cache, and `0024` batch-invariance & prefill-tail parity, tree `a04755176f35`). Its OpenAI-compatible server runs standalone.
 
 ## Quick Start (3 lines)
 
@@ -105,10 +103,10 @@ zig version                                                             # expect
 
 | Profile (`--profile` / `PROFILE=`) | Context | Streams | Drafting | Notes |
 | --- | ---: | ---: | --- | --- |
-| `default` | 131,072 | 1 | DFlash2 (`--drafter-bits 4`) | Default. Fastest single-stream decode (493.7 code / 777.4 edit on `4.36bpw-v3`; 626.5 / 942.7 on `EXL3-INT8`). |
+| `default` | 131,072 | 1 | DFlash2 (`--drafter-bits 4`) | Default. Fastest single-stream decode (421.8 code / 774.2 edit on `4.36bpw-v3`; 518.7 / 907.3 on `EXL3-INT8`, reconstructed prompt set; Wave 4 prior prompt set: 493.7 / 777.4 and 626.5 / 942.7). |
 | `mtp` (or `--no-drafter`) | 131,072 | 1 | `--mtp-drafts 3` | Uses checkpoint's own Apache-2.0 MTP head (235.0 code / 487.6 edit tok/s in rc3o); skips unlicensed drafter download. |
 | `long` | 409,600 | 1 | DFlash2 (or MTP with `--no-drafter`) | Spills KV past VRAM to `--kv-dir` (SSD/NVMe; `kv=nvme`). |
-| `x16` | 8,192 | 16 | Plain | High-throughput batched serving (scales to 1,073.0 C=32 / 1,184.1 C=48 on `4.36bpw-v3`; 1,380.7 C=63 on `EXL3-INT8`). |
+| `x16` | 8,192 | 16 | Plain | High-throughput batched serving (scales to 1,083.0 C=32 / 1,252.0 C=48 on `4.36bpw-v3`; 1,453.5 C=63 on `EXL3-INT8`). |
 
 Key environment variables (or matching CLI flags): `MODEL_DIR` (`~/models`), `ENGINE_DIR` (`~/src/tensorfold`),
 `TENSORFOLD_BIN` (reuse an existing `tensorfold-native` binary without rebuilding), `HOST` (`127.0.0.1`), `PORT`
@@ -125,49 +123,63 @@ This is the R9700 folder of the Qwen4-35B-A3B TensorFold recipes (one folder per
 | | |
 | --- | --- |
 | Model | Qwen4-35B-A3B, EXL3 4.36 bpw (v3), `jayleaton/Qwen4-35B-A3B-EXL3-4.36bpw-v3` @ `48f2070541a1` (Apache-2.0) |
-| Engine | [TensorFold](https://github.com/ashhart/TensorFold) `c05d9ff3b8` (upstream main, 2026-12-04) + `patches/hip` 0001-0023 (Waves 2–10 + vision fixes, tree `b0066958e543`; measured numbers below are from Wave 4 `0001-0020`, tree `34fd73e4e787`) |
+| Engine | [TensorFold](https://github.com/ashhart/TensorFold) `c05d9ff3b8` (upstream main, 2026-12-04) + `patches/hip` 0001-0024 (Waves 2–10, vision scratch & prompt cache, and batch-invariance parity, tree `a04755176f35`) |
 | Default serve | DFlash2 drafter, `--policy exl3_int8=on,hc_i8=on,head_screen=on --context 131072 --parallel 1 --prompt-cache-gib 4 --vision` |
 | Drafter | `RadixArk/Qwen4-35B-A3B-Dflash2` @ `cb9d9b218715` (0.79 GB). **Unlicensed: its repository declares no licence** ([Licences](#licences)) |
 | No-download option | `--mtp-drafts 3`: the checkpoint's own MTP head, no drafter (235.0 code / 487.6 edit tok/s, median of 3) |
 | Long window | `long` arm: 409,600 tokens, attention caches past the card's window on an SSD (`kv=nvme`) |
 | Measured on | one Radeon AI PRO R9700, stock clocks, 0 mV offset, 300 W board power, 32 GB of host RAM, ROCm with HIP 7.17, Linux x86_64 |
-| Gates | Exact FP32 GDN state; KL 0.019074 (`4.36bpw-v3`) / 0.028144 (`EXL3-INT8`) vs HF BF16; `0 B` private spills; bit-exact cross-concurrency & drafts==plain SHA parity; 0 GPU faults |
+| Gates | Exact FP32 GDN state; KL 0.019074 (`4.36bpw-v3`) / 0.028144 (`EXL3-INT8`) vs HF BF16 (carried from Wave 4); `hashes.json` 12/12; `conformance.json` 6/6 (`p1`, incl. real eviction) + 76/76 (`p8` concurrent); vision prompt-cache on/off 9/9 (`v3` & `INT8`); `0 B` private spills; 0 GPU faults |
 
 ## Speed
 
-Paired A/B measurements on one stock Radeon AI PRO R9700 (`0 mV` offset, `300 W` board power, `1259 MHz` MCLK,
-`HIP_VISIBLE_DEVICES=0`), greedy, default policy `exl3_int8=on,hc_i8=on,head_screen=on`. `rc3o` is the previous release
-(patches `0001–0019`, tree `3e915a0a09b2`), **Wave 4** is this release (patches `0001–0020`, tree `34fd73e4e787`,
-bundling Wave 2 + Wave 3 + Wave 4). Full recorded measurements live in
+Paired measurements on one stock Radeon AI PRO R9700 (`0 mV` offset, `300 W` board power, `1259 MHz` MCLK,
+`HIP_VISIBLE_DEVICES=0`), greedy, default policy `exl3_int8=on,hc_i8=on,head_screen=on`. **Wave 4** is the prior release
+(`0001–0020`, tree `34fd73e4e787`), **0023** is Waves 5–10 + vision prompt cache before the `0024` invariance fix
+(`0001–0023`, tree `b0066958e543`), and **0024 (this recipe)** is the verified release (`0001–0024`, tree `a04755176f35`).
+Full recorded measurements (including standalone confirmation on the exact `setup.sh` binary `b89aabe6f03f`) live in
 [`receipts/r9700x1/bench-receipt.json`](receipts/r9700x1/bench-receipt.json).
+
+> **Prompt-set note for solo rows:** The original Wave 4 solo prompt file (`code / chat / json`) was unavailable during
+> re-measurement, so the `0023` and `0024` solo rows use a reconstructed 5-prompt suite (preserving the `edit` source,
+> `ignore_eos=false`, median of 3). Compare `0024` directly against the paired `0023` column rather than across prompt
+> sets; Wave 4 numbers are shown for reference from the prior receipt.
 
 ### `EXL3 4.36bpw-v3` (default checkpoint, stock 300 W)
 
-| Cell | rc3o | Wave 4 (this recipe) |
-| --- | ---: | ---: |
-| Decode, solo DFlash2 (`code / edit`) | 434.0 / 690.1 tok/s | **493.7 / 777.4 tok/s** |
-| Decode, solo DFlash2 (`chat / json / long`) | 219.3 / 273.4 / 272.3 tok/s | **219.9 / 319.3 / 350.5 tok/s** |
-| Decode, solo plain `C=1` (`code / chat / edit / json / long`) | 146.3 / 146.8 / 146.2 / 146.4 / 139.8 | **154.9 / 155.0 / 154.5 / 155.7 / 146.3 tok/s** |
-| Decode, concurrent plain `C=32` (`agg_dec`) | 1,057.7 steady (922.7 wall) | **1,073.0 tok/s** |
-| Decode, concurrent plain `C=48` (`agg_dec` / `agg_wall`) | – | **1,184.1 / 893.8 tok/s** |
-| Cold prefill, `8K` (stock 300 W TDP wall) | 13,684 tok/s | **13,804 tok/s** (**14,018** cool) |
-| Cold prefill, `16K` / `32K` (stock 300 W TDP wall) | – / 13,441 tok/s | **13,789 / 13,541 tok/s** |
-| Decode, solo `--mtp-drafts 3` (`code / edit`, rc3o ref) | 235.0 / 487.6 tok/s | 235.0 / 487.6 tok/s (rc3o ref) |
-| `long` arm, 400K-token prompt (`kv=nvme`, rc3o ref) | 7,036 warm PF / 285.6–289.2 dec | 7,036 warm PF / 285.6–289.2 dec (rc3o ref) |
+| Cell | Wave 4 (`0020` ref) | Paired `0023` (`b006`) | `0024` (this recipe) |
+| --- | ---: | ---: | ---: |
+| Decode, solo DFlash2 (`code / edit`)¹ | 493.7 / 777.4 tok/s | 463.4 / 763.4 tok/s | **421.8 / 774.2 tok/s** |
+| Decode, solo DFlash2 (`chat / json / long`)¹ | 219.9 / 319.3 / 350.5 tok/s | 278.1 / 295.9 / 308.1 tok/s | **273.1 / 295.9 / 305.1 tok/s** |
+| Decode, solo plain `C=1` (`code / chat / edit / json / long`)¹ | 154.9 / 155.0 / 154.5 / 155.7 / 146.3 | 155.3 / 155.0 / 154.5 / 160.2 / 146.5 | **155.1 / 154.9 / 154.4 / 159.3 / 146.2 tok/s** |
+| Decode, concurrent plain `C=32` (`agg_dec` / `agg_wall`) | 1,073.0 / – | 1,096.5 / 810.6 | **1,083.0 / 814.8 tok/s** (`+0.9%` vs Wave 4) |
+| Decode, concurrent plain `C=48` (`agg_dec` / `agg_wall`) | 1,184.1 / 893.8 | 1,263.7 / 913.0 | **1,252.0 / 899.6 tok/s** (`+5.7%` vs Wave 4) |
+| Cold prefill, `8K` (stock 300 W TDP wall) | 13,804 (14,018 cool) | 13,584 tok/s | **13,925 tok/s** |
+| Cold prefill, `16K` / `32K` (stock 300 W TDP wall) | 13,789 / 13,541 | 13,746 / 13,570 | **13,764 / 13,575 tok/s** |
+| Decode, solo `--mtp-drafts 3` (`code / edit`, rc3o ref) | 235.0 / 487.6 tok/s | – | 235.0 / 487.6 tok/s (rc3o ref) |
+| `long` arm, 400K-token prompt (`kv=nvme`, rc3o ref) | 7,036 warm PF / 285.6–289.2 dec | – | 7,036 warm PF / 285.6–289.2 dec (rc3o ref) |
+
+¹ Reconstructed solo prompt set on `0023`/`0024` (every reply `5/5` exact vs plain). On `4.36bpw-v3` `code`, unifying
+`out_proj` to `SK=8` shifted the 1-ULP greedy stream (`5.172 → 4.741 tok/round`, 99 → 108 rounds) while per-round rate
+changed only `89.59 → 88.96 rounds/s` (`-0.70%`); `edit` rose `+1.41%` (`763.4 → 774.2`). Plain `C=1` is within
+`-0.06%` to `-0.14%` of `0023` (`-0.55%` on 29-token `json`).
 
 ### `EXL3-INT8-4bpw` (`mul24 0x00DCD12D`, same binary, stock 300 W)
 
-The same Wave 4 release binary natively serves `EXL3-INT8` (`kusuriya-labs/shelf`) checkpoints using RDNA 4 `i8a8` WMMA
-and pre-rotated `M=17..64` kernels, reaching **95% of DRAM roof on MoE** and **89% on FP32 GDN** at `C=63` (unlocked by
-the `-2.22 GiB` lazy `StreamBuf` allocation):
+The same release binary natively serves `EXL3-INT8` (`kusuriya-labs/shelf`) checkpoints using RDNA 4 `i8a8` WMMA
+and pre-rotated `M=17..64` kernels with bit-exact even/odd accumulation matching `M<=16` (patch `0024`):
 
-| Cell (`EXL3-INT8`, stock 300 W) | rc3o | Wave 4 (this recipe) |
-| --- | ---: | ---: |
-| Decode, solo DFlash2 (`code / chat / edit / json / long`) | 484.3 / 244.5 / 729.6 / – / 304.5 | **626.5 / 271.5 / 942.7 / 397.9 / 366.4 tok/s** |
-| Decode, solo plain `C=1` (`code / chat / edit / json / long`) | 167.7 (code) | **191.7 / 192.6 / 191.7 / 191.9 / 178.4 tok/s** |
-| Decode, concurrent plain `C=8` (`agg_dec` / `agg_wall`) | – | **682.9 / 553.9 tok/s** |
-| Decode, concurrent plain `C=32` (`agg_dec` / `agg_wall`) | – | **1,155.3 / 852.1 tok/s** |
-| Decode, concurrent plain `C=63` (`agg_dec`) | – | **1,380.7 tok/s** (`95%` MoE / `89%` FP32 GDN DRAM roof) |
+| Cell (`EXL3-INT8`, stock 300 W) | Wave 4 (`0020` ref) | Paired `0023` (`b006`) | `0024` (this recipe) |
+| --- | ---: | ---: | ---: |
+| Decode, solo DFlash2 (`code / chat / edit / json / long`)² | 626.5 / 271.5 / 942.7 / 397.9 / 366.4 | 518.7 / 313.0 / 907.3 / 321.8 / 344.6 | **518.7 / 313.0 / 907.3 / 321.8 / 350.7 tok/s** |
+| Decode, solo plain `C=1` (`code / chat / edit / json / long`)² | 191.7 / 192.6 / 191.7 / 191.9 / 178.4 | 191.4 / 191.1 / 190.9 / 197.2 / 178.2 | **191.2 / 190.8 / 190.5 / 197.2 / 178.2 tok/s** |
+| Decode, concurrent plain `C=8` (`agg_dec` / `agg_wall`) | 682.9 / 553.9 | 708.8 / 562.1 | **699.1 / 565.0 tok/s** (`+2.4%` vs Wave 4) |
+| Decode, concurrent plain `C=32` (`agg_dec` / `agg_wall`) | 1,155.3 / 852.1 | 1,183.4 / 838.0 | **1,169.8 / 839.0 tok/s** (`+1.3%` vs Wave 4) |
+| Decode, concurrent plain `C=63` (`agg_dec` / `agg_wall`) | 1,380.7 / – | 1,476.6 / 993.6 | **1,453.5 / 981.6 tok/s** (`+5.3%` vs Wave 4) |
+
+² Reconstructed solo prompt set (`5/5` SHA-identical between `0023` and `0024`, and `5/5` exact DFlash2 vs plain;
+`edit` stopped at EOS at 323 tokens vs 510 tokens in the Wave 4 receipt). Versus paired `0023`, `0024` is within
+`<= 1.56%` `agg_dec` across every concurrency level (`C=8 -1.37%`, `C=32 -1.15%`, `C=63 -1.56%`).
 
 > **Safe tuning note (from rc3o undervolt/MCLK sweep):** `-80 mV` VDDGFX offset with `1340 MHz` MCLK is the maximum
 > verified exact setting on our card. Pushing MCLK to **`1385 MHz`** caused **silent greedy SHA-256 corruption with
@@ -175,19 +187,35 @@ the `-2.22 GiB` lazy `StreamBuf` allocation):
 
 ## Gates
 
-Every Wave 4 number above comes from this series (engine tree `34fd73e4e787`, recorded in
-[`receipts/r9700x1/bench-receipt.json`](receipts/r9700x1/bench-receipt.json)) and passed these gates:
+Every gate below ran on the clean `r9700/setup.sh` build of engine tree `a04755176f35371bf22c25f0299e3623fc6d7665`
+(patches `0001–0024`, binary SHA-256 `b89aabe6f03fc2cdb50693687fd4a2b8cda5ac8ccbf752f8e03c7eb38679eee1`,
+`libtfgrammar.so` SHA-256 `842fb7f41ac3676063e705be75dd958aba550e7714bc55a81943e65f3b38b97f`, recorded in
+[`receipts/r9700x1/bench-receipt.json`](receipts/r9700x1/bench-receipt.json)):
 
 - **Exact FP32 GDN state:** full FP32 recurrent state preserved across all decode, prefill, and concurrent kernels.
 - **KL against BF16 (16,384 rows, full vocabulary):** `mean_kl = 0.019074` (`top-1 96.20%`) on `4.36bpw-v3`;
-  `mean_kl = 0.028144` (`top-1 95.44%`) on `EXL3-INT8` (all finite).
-- **Exact parity:** bit-exact cross-concurrency SHA parity and `drafts-on == drafts-off` exact SHA-256 parity verified on
-  both `4.36bpw-v3` and `EXL3-INT8`.
-- **Build, contracts & scratch spills:** `git am` of `0001–0020` reproduces `patched_tree` `34fd73e4e787` with `0`
-  rejects and `0` warnings on patch `0020`; `zig fmt --check` PASS; `zig build test-kernel-contract -Dhip=true
-  -Dhip-arch=gfx1201` PASS; host tests (`zig build test` + `zig build test-kv-pool`) PASS; **`0 B` private scratch
-  spills** across all modified/new kernels.
-- **GPU faults:** `0` new `amdgpu` faults in `dmesg` across all runs.
+  `mean_kl = 0.028144` (`top-1 95.44%`) on `EXL3-INT8` (all finite; carried from the Wave 4 receipt, not re-run).
+- **Token hash gate (`gates/hashes.json`):** **12/12 PASS** with DFlash2 and **12/12 PASS** plain, with identical full
+  SHA-256 digests (`df2 == plain`; refreshed for `0024`'s unified `out_proj` `SK=8` and `min_rows=1` prefill tail).
+- **Served conformance (`gates/conformance.json`):** `p1` (`--context 131072`) **6/6 PASS** (`drafted` 10/10,
+  `repeat` 10/10, `refusals` 3/3, `cancel` 4/4, `resumed` 6/6, `evict` 3/3 with `cached 6272 -> 0` after 24 fill prompts
+  at `--prompt-cache-gib 4`); `p8` (`--context 16384 --parallel 8`) `concurrent == solo` **76/76 PASS** (up from 18/76
+  before `0024`).
+- **Cross-concurrency & draft parity:** bit-exact greedy SHA-256 parity across `C=1, 32, 48` on `4.36bpw-v3` (`32/32`)
+  and `C=1, 8, 32, 63` on `EXL3-INT8` (`8/8`, `32/32`, up from `3/8` at `C=8` before `0024`), plus `C=1..8` drafted &
+  plain and `drafts-on == drafts-off` exact SHA-256 parity on both checkpoints.
+- **Vision prompt-cache parity (`--vision --vision-image-share fixed`):** **9/9 PASS** on both `4.36bpw-v3` and
+  `EXL3-INT8` (cache-on vs cache-off identical greedy SHA-256), including `delta < 16` resume (`ptok=1097, cached=1088,
+  delta=9`, `encoded 0/1 images, skipped 1 cached, from=1088`), repeat `1→2` (`from=1984`, `encoded 1/2`), multi-turn
+  `1→2` image append (`ptok=2115, cached=1088`, `encoded 1/2 images, 990 tokens, skipped 1 cached, from=1088`), and
+  image swap (`cached=0`).
+- **Build, contracts & scratch spills:** `git am` of `0001–0024` reproduces `patched_tree` `a04755176f35` with `0`
+  rejects and `0` warnings on patches `0022–0024` (1 pre-existing EOF blank-line warning in `0003`); `zig fmt --check`
+  PASS; `zig build test-kernel-contract -Dhip=true -Dhip-arch=gfx1201` PASS; host tests (`zig build test` +
+  `zig build test-kv-pool`) PASS; ELF scan shows **`0 B` private scratch and `0` VGPR spills** across all 589
+  EXL3/FlashNext kernels (`1,346` total) and `14/14` exact `(VGPR, SGPR, LDS)` contract matches with `0` spills on the
+  modified `tf_exl3_m24_*_pr_*` kernels.
+- **GPU faults:** `0` new `amdgpu` / `kfd` / reset / fault lines in kernel logs across all runs.
 
 ## Features
 
@@ -266,13 +294,13 @@ The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v
 | `patches/hip/` | the engine changes as a `git format-patch` series against the pinned commit |
 | `config/weights.sha256` | the checkpoint's sha256 list for the kit |
 | `gates/` | the kit's token hashes and conformance checks for the default profile |
-| `receipts/r9700x1/bench-receipt.json` | full recorded benchmark and gate receipt for the shipped tree (`34fd73e4e787`) |
+| `receipts/r9700x1/bench-receipt.json` | full recorded benchmark and gate receipt for the shipped tree (`a04755176f35`) |
 | `tools/verify_pins.py` | size and sha256 check of a directory against `pins.json` |
 
 ## The patch series
 
-Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at tree `b0066958e543`, which
-`setup.sh` checks (`0001–0020`, the Wave 4 tree measured above, end at `34fd73e4e787`). Each patch is squashed from the R9700 integration history and lists its commits.
+Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at tree `a04755176f35`, which
+`setup.sh` checks (`0001–0023` end at `b0066958e543`; Wave 4 `0001–0020` end at `34fd73e4e787`). Each patch is squashed from the R9700 integration history and lists its commits.
 
 | Patch | What |
 | --- | --- |
@@ -299,6 +327,7 @@ Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at 
 | 0021 | Count an image chunk's prompt scratch under `--vision`: multi-chunk vision prompts no longer fail with `OutOfDeviceMemory` (#18); extracts `Engine.scratchAt` into `scratch.zig` and reuses dry-run caches across passes |
 | 0022 | Wave 5–10 lossless decode & serving optimizations (squashed from `03f928d..7915a2d`, preserving `0021`'s `scratch.zig`): precomputed `head_screen` `rot_stats`, conservative FP16-RU upper bounds, block-major `y_f32`, lower-LDS `w12_m64` (3 WGs/CU) & `refine_m64`, `w12_m32` 256T, LDS-deduplicated `argmax`, single-pass `M<=64` list rescoring; 64-WG fused HC+router with zero-atomic SWAR grouping and fused shared-expert `tile=16` gate; 512T GDN `plan1_128_b1` with zero-LDS DPP reduction and optional 0-ULP fused `gnorm_rot_q128`/`gnorm_rot_f16` epilogues; `gudn_i8_k8` 4 WGs/CU & wave-0 ballot scan; 64-row XOR-swizzled `mul24` INT8 prefill epilogues; `MemAvailable`-aware PLE trigram prefetch, async warm-up, and resident `ple_late` overlap; slot-agnostic & power-of-two bucketed anchored decode graphs with larger graph caches (256/64); raw KV page mapping (`devMapRaw`); `draw.zig` `max_screen_rows` 32→64; stack buffers in `sampling.zig`; and synced `gfx1201` kernel contracts |
 | 0023 | Single-rank vision prompt cache and skip cached-image encode: widens prompt-cache restore/keep guards to single-rank image-bearing chats with exact `{at, tokens, gh, gw, hash}` verification via `st.image_query` / `st.keepBornImages`, adds content-free vision-miss diagnostics, skips `vision.Request` feature allocation/encoding for images strictly inside the cached prefix (`initCancelableFrom`, preserving M-RoPE layout and mid-image cuts), and guards `MediaView.inject` when `m.features == 0` |
+| 0024 | Restore batch invariance and prefill-tail parity (13 files, `+60/-52`): unifies EXL3 `mm16`/`mm_rows`/`mm16_gnorm` split-K in `splitKFor` (`SK=1` for `total_nb >= 128`, `SK=8` for `total_nb <= 16` with `K >= 4096`, wired into `denseFromPrF16`, `projectMany`, `denseGnormOutM1/M16`, `projectGroupGdnAnchor`); routes `M=1` EXL3 MoE without pre-routing (`hc_i8=off`) through `moeWmmaGuDn`; restores fixed `parts = 16` in `qsa_batch.zig`; excludes `mul24` from `decode_m5` `linearConvPlan1`'s BF16 `gnorm_out` branch at `C=4..8`; splits `exl3_mul24_pr.hpp` `M=17..64` accumulators into even/odd 16-column steps (`ge`/`go`, `acc`/`acc_o`) matching `M<=16` `kWK=2` (relaxing `mm16_f16_pr` `m64` launch bounds and syncing 14 `gfx1201` kernel contract records, `0 B` spills); and lowers `prefill_wmma_min_rows`, `w4a8_min_rows`, `grouped_min_rows`, and `mul24` prefill min-rows from 16 to 1 for `delta < 16` prompt-cache resume parity |
 
 ## Credits
 
