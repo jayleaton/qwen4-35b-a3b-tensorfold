@@ -1,0 +1,427 @@
+From 7879977e450ebe240ebae5babe15c509d89a9deb Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 10:47:32 +0700
+Subject: [PATCH] qwen4 hip: R9700 restore batch invariance and prefill-tail
+ parity
+
+Eliminate four batch-size-dependent dispatch/reduction splits introduced in Wave 2-4 (0020) and the prefill-tail row threshold:
+
+- Unify EXL3 mm16/mm_rows/mm16_gnorm split-K in splitKFor: SK=1 for wide projections (total_nb >= 128, matching head_screen and projectMany) and SK=8 for narrow K >= 4096 (total_nb <= 16, matching denseGnormOutM1/M16 and mmGdnAnchor).
+- Route M=1 EXL3 MoE without pre-routing (e.g. hc_i8=off) through moeWmmaGuDn via moeSelectGroupItems so it shares the same WMMA kernel as M >= 2.
+- Restore fixed parts = 16 in qsa_batch.zig (matching solo decode_m5, mixers, and sparse_tier) so QSA split-K online softmax does not vary with batch size.
+- Exclude mul24 from decode_m5 linearConvPlan1's BF16 gnorm_out branch at C=4..8 (matching C >= 16) so it stays on mul24.denseGnormOut's contiguous 4-lane RMS reduction.
+- Split EXL3-INT8 mul24 pre-rotated M=17..64 accumulators into even/odd 16-column steps (ge/go, acc/acc_o) to match m24_dec_i8 / m24_mm16_f16 (kWK=2) bit-for-bit; relax mm16_f16_pr m64 launch bounds and sync the 14 gfx1201 kernel contract records (0 B private scratch, 0 spills).
+- Lower prefill_wmma_min_rows, w4a8_min_rows, grouped_min_rows, and mul24 prefill min-rows from 16 to 1 so 1..15-token prompt-cache resume tails run the same prefill kernels as >= 16-token chunks.
+---
+ zig/kernels/hip/exl3/exl3_mul24.hip          |  6 ++--
+ zig/kernels/hip/exl3/exl3_mul24_pr.hpp       | 34 ++++++++++++--------
+ zig/src/core/contract/hip_records_exl3.zig   | 28 ++++++++--------
+ zig/src/families/flashnext/hip/decode_m5.zig |  2 +-
+ zig/src/families/flashnext/hip/qsa_batch.zig |  4 +--
+ zig/src/hip/launches/exl3_mm16.zig           |  5 +--
+ zig/src/hip/moe_exl3.zig                     |  2 +-
+ zig/src/hip/moe_exl3_decode.zig              | 13 ++++----
+ zig/src/hip/moe_exl3_mul24.zig               |  2 +-
+ zig/src/hip/ops/exl3.zig                     |  4 +--
+ zig/src/hip/ops/exl3_decode.zig              |  8 ++---
+ zig/src/hip/ops/exl3_gdn_anchor.zig          |  2 +-
+ zig/src/hip/ops/exl3_mul24.zig               |  2 +-
+ 13 files changed, 60 insertions(+), 52 deletions(-)
+
+diff --git a/zig/kernels/hip/exl3/exl3_mul24.hip b/zig/kernels/hip/exl3/exl3_mul24.hip
+index 165f3f8816..58095d1b47 100644
+--- a/zig/kernels/hip/exl3/exl3_mul24.hip
++++ b/zig/kernels/hip/exl3/exl3_mul24.hip
+@@ -499,15 +499,15 @@ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m32
+ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m32_k12(const Exl3M24PrF16Args a) {
+     m24_mm16_f16_pr_core<12, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+ }
+-extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m64_k8(const Exl3M24PrF16Args a) {
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_pr_m64_k8(const Exl3M24PrF16Args a) {
+     m24_mm16_f16_pr_core<8, 4>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+ }
+-extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m64_k12(const Exl3M24PrF16Args a) {
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_pr_m64_k12(const Exl3M24PrF16Args a) {
+     m24_mm16_f16_pr_core<12, 4>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+ }
+ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_group_m32(const Exl3M24PrF16GroupArgs a) {
+     m24_mm16_f16_pr_group_body<2>(a);
+ }
+-extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_group_m64(const Exl3M24PrF16GroupArgs a) {
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_pr_group_m64(const Exl3M24PrF16GroupArgs a) {
+     m24_mm16_f16_pr_group_body<4>(a);
+ }
+diff --git a/zig/kernels/hip/exl3/exl3_mul24_pr.hpp b/zig/kernels/hip/exl3/exl3_mul24_pr.hpp
+index b681602ff1..a95e28c94c 100644
+--- a/zig/kernels/hip/exl3/exl3_mul24_pr.hpp
++++ b/zig/kernels/hip/exl3/exl3_mul24_pr.hpp
+@@ -212,9 +212,9 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
+ 
+     __shared__ M24DecI8PrSm<MT> sm;
+ 
+-    f32x8 acc[MT];
++    f32x8 acc[MT], acc_o[MT];
+ #pragma unroll
+-    for (int t = 0; t < MT; ++t) acc[t] = f32x8{};
++    for (int t = 0; t < MT; ++t) { acc[t] = f32x8{}; acc_o[t] = f32x8{}; }
+ 
+     const int8_t* xs_r[MT];
+ #pragma unroll
+@@ -255,9 +255,9 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
+             if (tid < M) sm.st.xsc[tid] = mat.xsc[kb_row + tid];
+             lds_barrier();
+ 
+-            i32x8 g[MT];
++            i32x8 ge[MT], go[MT];
+ #pragma unroll
+-            for (int t = 0; t < MT; ++t) g[t] = i32x8{};
++            for (int t = 0; t < MT; ++t) { ge[t] = i32x8{}; go[t] = i32x8{}; }
+ #pragma unroll
+             for (int s = 0; s < 8; ++s) {
+                 uint32_t f0 = 0u;
+@@ -271,7 +271,7 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
+ #pragma unroll
+                 for (int t = 0; t < MT; ++t) {
+                     const i32x2 xa = *reinterpret_cast<const i32x2*>(xs_r[t] + s * 16);
+-                    g[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, b0, g[t], false);
++                    if ((s & 1) == 0) ge[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, b0, ge[t], false); else go[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, b0, go[t], false);
+                 }
+                 c0 = n0;
+                 n0 = p0;
+@@ -284,7 +284,8 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
+                 for (int r = 0; r < 8; ++r) {
+                     const int rr = t * 16 + 8 * h + r;
+                     const float sc = (rr < M) ? sm.st.xsc[rr] : 0.f;
+-                    acc[t][r] = __builtin_fmaf(sc, static_cast<float>(g[t][r]), acc[t][r]);
++                    acc[t][r] = __builtin_fmaf(sc, static_cast<float>(ge[t][r]), acc[t][r]);
++                    acc_o[t][r] = __builtin_fmaf(sc, static_cast<float>(go[t][r]), acc_o[t][r]);
+                 }
+             }
+         }
+@@ -317,9 +318,9 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
+             if (tid < M) sm.st.xsc[tid] = mat.xsc[kb_row + tid];
+             lds_barrier();
+ 
+-            i32x8 g[MT];
++            i32x8 ge[MT], go[MT];
+ #pragma unroll
+-            for (int t = 0; t < MT; ++t) g[t] = i32x8{};
++            for (int t = 0; t < MT; ++t) { ge[t] = i32x8{}; go[t] = i32x8{}; }
+ #pragma unroll
+             for (int s = 0; s < 8; ++s) {
+                 uint32_t flo0 = 0u, fhi0 = 0u;
+@@ -333,7 +334,7 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
+ #pragma unroll
+                 for (int t = 0; t < MT; ++t) {
+                     const i32x2 xa = *reinterpret_cast<const i32x2*>(xs_r[t] + s * 16);
+-                    g[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, b0, g[t], false);
++                    if ((s & 1) == 0) ge[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, b0, ge[t], false); else go[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, b0, go[t], false);
+                 }
+                 lo0 = nlo0; hi0 = nhi0;
+                 nlo0 = flo0; nhi0 = fhi0;
+@@ -345,12 +346,15 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
+                 for (int r = 0; r < 8; ++r) {
+                     const int rr = t * 16 + 8 * h + r;
+                     const float sc = (rr < M) ? sm.st.xsc[rr] : 0.f;
+-                    acc[t][r] = __builtin_fmaf(sc, static_cast<float>(g[t][r]), acc[t][r]);
++                    acc[t][r] = __builtin_fmaf(sc, static_cast<float>(ge[t][r]), acc[t][r]);
++                    acc_o[t][r] = __builtin_fmaf(sc, static_cast<float>(go[t][r]), acc_o[t][r]);
+                 }
+             }
+         }
+     }
+ 
++#pragma unroll
++    for (int t = 0; t < MT; ++t) acc[t] += acc_o[t];
+     const int col0 = nb * 128 + 4 * lane;
+     const int n_hp = (M + 7) >> 3;
+     if (SK == 1) {
+@@ -491,9 +495,9 @@ __device__ __forceinline__ void m24_mm16_f16_pr_core_sm(
+     const int total_steps = n_kb * 8;
+     const int n_vec = M << 4;
+ 
+-    f32x8 acc[MT];
++    f32x8 acc[MT], acc_o[MT];
+ #pragma unroll
+-    for (int t = 0; t < MT; ++t) acc[t] = f32x8{};
++    for (int t = 0; t < MT; ++t) { acc[t] = f32x8{}; acc_o[t] = f32x8{}; }
+ 
+     uint32_t xh_off0[MT];
+ #pragma unroll
+@@ -546,7 +550,7 @@ __device__ __forceinline__ void m24_mm16_f16_pr_core_sm(
+ #pragma unroll
+                 for (int t = 0; t < MT; ++t) {
+                     const f16x8 xa = *reinterpret_cast<const f16x8*>(reinterpret_cast<const char*>(sm.xh) + (xh_off0[t] ^ sx));
+-                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b0, acc[t]);
++                    if ((s & 1) == 0) acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b0, acc[t]); else acc_o[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b0, acc_o[t]);
+                 }
+                 c0 = n0;
+                 n0 = f0;
+@@ -594,7 +598,7 @@ __device__ __forceinline__ void m24_mm16_f16_pr_core_sm(
+ #pragma unroll
+                 for (int t = 0; t < MT; ++t) {
+                     const f16x8 xa = *reinterpret_cast<const f16x8*>(reinterpret_cast<const char*>(sm.xh) + (xh_off0[t] ^ sx));
+-                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b0, acc[t]);
++                    if ((s & 1) == 0) acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b0, acc[t]); else acc_o[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b0, acc_o[t]);
+                 }
+                 lo0 = nlo0; hi0 = nhi0;
+                 nlo0 = flo0; nhi0 = fhi0;
+@@ -603,6 +607,8 @@ __device__ __forceinline__ void m24_mm16_f16_pr_core_sm(
+         }
+     }
+ 
++#pragma unroll
++    for (int t = 0; t < MT; ++t) acc[t] += acc_o[t];
+     const int col0 = nb * 128 + 4 * lane;
+     const int n_hp = (M + 7) >> 3;
+     if (SK == 1) {
+diff --git a/zig/src/core/contract/hip_records_exl3.zig b/zig/src/core/contract/hip_records_exl3.zig
+index bf3e14ca27..a42ead9e56 100644
+--- a/zig/src/core/contract/hip_records_exl3.zig
++++ b/zig/src/core/contract/hip_records_exl3.zig
+@@ -340,19 +340,19 @@ pub const records = [_]Record{
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gnorm_m32_k12", 256, .{ 115, 72, 8452 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_rot_q128_group", 256, .{ 21, 22, 0 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_gnorm_rot_q128", 256, .{ 26, 22, 0 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m32_k8", 256, .{ 66, 44, 4480 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m32_k12", 256, .{ 73, 52, 4480 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m64_k8", 256, .{ 119, 62, 8960 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m64_k12", 256, .{ 127, 72, 8960 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m32_k8", 256, .{ 64, 48, 4480 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m32_k12", 256, .{ 71, 52, 4480 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m64_k8", 256, .{ 117, 64, 8960 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m64_k12", 256, .{ 127, 68, 8960 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m32_k8", 256, .{ 98, 44, 4480 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m32_k12", 256, .{ 105, 52, 4480 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m64_k8", 256, .{ 183, 68, 8960 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m64_k12", 256, .{ 191, 72, 8960 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m32_k8", 256, .{ 96, 48, 4480 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m32_k12", 256, .{ 103, 52, 4480 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m64_k8", 256, .{ 183, 64, 8960 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m64_k12", 256, .{ 191, 68, 8960 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_rot_f16_group", 256, .{ 19, 18, 0 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m32_k8", 256, .{ 53, 34, 8192 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m32_k12", 256, .{ 63, 31, 8192 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m64_k8", 256, .{ 89, 46, 16384 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m64_k12", 256, .{ 100, 36, 16384 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_group_m32", 256, .{ 64, 41, 8192 }),
+-    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_group_m64", 256, .{ 100, 43, 16384 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m32_k8", 256, .{ 69, 34, 8192 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m32_k12", 256, .{ 79, 31, 8192 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m64_k8", 256, .{ 121, 31, 16384 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m64_k12", 256, .{ 120, 36, 16384 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_group_m32", 256, .{ 80, 41, 8192 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_group_m64", 256, .{ 121, 48, 16384 }),
+ };
+diff --git a/zig/src/families/flashnext/hip/decode_m5.zig b/zig/src/families/flashnext/hip/decode_m5.zig
+index 32f1e2be43..9f2630c0e8 100644
+--- a/zig/src/families/flashnext/hip/decode_m5.zig
++++ b/zig/src/families/flashnext/hip/decode_m5.zig
+@@ -156,7 +156,7 @@ pub fn linearConvPlan1(
+         if (try hip.ops.exl3.denseFromPrF16(o, xh, l.out, rows, m.act)) |res| return res;
+     }
+     // Batched decode (slots >= 4): 1 WG per value head fuses gnorm_out directly into `out`, skipping y FP32 and tf_gnorm_out.
+-    if (rows == segs.len and d.value_dim == 128 and ((segs.len >= 4 and segs.len <= 8) or (segs.len >= 16 and (l.out.exl3 == null or !l.out.exl3.?.mul24)))) {
++    if (rows == segs.len and d.value_dim == 128 and (l.out.exl3 == null or !l.out.exl3.?.mul24) and ((segs.len >= 4 and segs.len <= 8) or segs.len >= 16)) {
+         var qz: [2]Tensor = undefined;
+         if (!try o.projectGroup(x, &.{ l.qkv, l.z }, rows, &qz)) {
+             qz[0] = try o.project(x, l.qkv, rows, false);
+diff --git a/zig/src/families/flashnext/hip/qsa_batch.zig b/zig/src/families/flashnext/hip/qsa_batch.zig
+index 696fd17c0f..e49bf187b0 100644
+--- a/zig/src/families/flashnext/hip/qsa_batch.zig
++++ b/zig/src/families/flashnext/hip/qsa_batch.zig
+@@ -52,7 +52,7 @@ fn runFused(
+     const hd = d.head_dim;
+     const nb = staged.bound;
+     const key_stride = d.index_top * d.index_ratio + d.index_ratio;
+-    const parts: usize = @max(1, @min(16, 64 / (rows * d.kv_heads)));
++    const parts: usize = 16;
+     const scores = try o.arena.of(f32, rows * nb);
+     const list = try o.arena.of(i32, rows * key_stride);
+     const counts = try o.arena.of(i32, rows);
+@@ -201,7 +201,7 @@ pub fn runBatch(
+         count = counts;
+     }
+ 
+-    const parts: usize = @max(1, @min(16, 64 / (rows * d.kv_heads)));
++    const parts: usize = 16;
+     const po = try o.arena.of(f32, rows * d.heads * parts * hd);
+     const pm = try o.arena.of(f32, rows * d.heads * parts * 2);
+     const scale: f32 = @floatCast(1.0 / std.math.sqrt(@as(f64, @floatFromInt(hd))));
+diff --git a/zig/src/hip/launches/exl3_mm16.zig b/zig/src/hip/launches/exl3_mm16.zig
+index 080cf55f12..67530a1c38 100644
+--- a/zig/src/hip/launches/exl3_mm16.zig
++++ b/zig/src/hip/launches/exl3_mm16.zig
+@@ -179,9 +179,10 @@ pub fn splitK(k: usize) usize {
+     return 0;
+ }
+ 
+-/// K slices by output block count: narrow K>=4096 (`total_nb <= 16`) uses SK=8 (128 WGs = 2/CU, 1 chunk); wide uses splitK(k).
++/// K slices by output block count: wide (`total_nb >= 128`) uses SK=1, narrow K>=4096 (`total_nb <= 16`) uses SK=8, else splitK(k).
+ pub fn splitKFor(k: usize, total_nb: usize) usize {
+-    _ = total_nb;
++    if (total_nb >= 128 and sliceFits(k, 1)) return 1;
++    if (total_nb <= 16 and k >= 4096 and sliceFits(k, 8)) return 8;
+     return splitK(k);
+ }
+ 
+diff --git a/zig/src/hip/moe_exl3.zig b/zig/src/hip/moe_exl3.zig
+index fe49ad592c..613ca5d640 100644
+--- a/zig/src/hip/moe_exl3.zig
++++ b/zig/src/hip/moe_exl3.zig
+@@ -23,7 +23,7 @@ const Kind = ops.Kind;
+ const Projection = ops.Projection;
+ 
+ /// Minimum prompt rows to dispatch the grouped FP16-WMMA MoE prefill path (below: per-expert decode kernel).
+-pub const grouped_min_rows: usize = 16;
++pub const grouped_min_rows: usize = 1;
+ 
+ /// One expert set's gate, up and down: stacks of the routed experts' trellis matrices, or the shared expert's one.
+ pub const Set = struct { gate: Projection, up: Projection, down: Projection };
+diff --git a/zig/src/hip/moe_exl3_decode.zig b/zig/src/hip/moe_exl3_decode.zig
+index 5924e3b9c7..54d874be47 100644
+--- a/zig/src/hip/moe_exl3_decode.zig
++++ b/zig/src/hip/moe_exl3_decode.zig
+@@ -101,9 +101,12 @@ fn runFast(
+     const wts = if (use_pre) pre_r.?.wts else try o.arena.of(f32, pairs);
+     const e_tot = experts + 1;
+     const many = rows > 1;
+-    const uids: u64 = if (use_pre) pre_r.?.uids else if (many) try o.arena.of(i32, e_tot) else 0;
+-    const ucount: u64 = if (use_pre) pre_r.?.ucount else if (many) try o.arena.of(i32, 1) else 0;
+-    const members: u64 = if (use_pre) pre_r.?.members else if (many) try o.arena.of(i32, e_tot * rows) else 0;
++    const wmma_dn = canWmma(o, r, rows, d, inter, experts);
++    const can_gudn = wmma_dn and d == 2048 and inter == 512 and o.l.exl3.flags != 0;
++    const need_grp = many or can_gudn;
++    const uids: u64 = if (use_pre) pre_r.?.uids else if (need_grp) try o.arena.of(i32, e_tot) else 0;
++    const ucount: u64 = if (use_pre) pre_r.?.ucount else if (need_grp) try o.arena.of(i32, 1) else 0;
++    const members: u64 = if (use_pre) pre_r.?.members else if (need_grp) try o.arena.of(i32, e_tot * rows) else 0;
+     // Above a block's 8 members, an expert's further members come in chunks of 8 on grid rows of their own.
+     const chunk: usize = if (rows > 8 and !use_pre) 8 else 0;
+     const xcap: usize = if (chunk != 0) moe_launch.chunkCap(pairs, chunk) else 0;
+@@ -122,7 +125,6 @@ fn runFast(
+             try o.moeRouterRows(x, r.rows32, r.rows16, logits, rows, d, r.rows);
+         break :blk p_ok;
+     };
+-    const wmma_dn = canWmma(o, r, rows, d, inter, experts);
+     const st_opt = r.experts.exl3;
+     const gu_strips: c_int = if (st_opt) |st|
+         @intFromBool(st.routed.gate.exl3.?.packed_nb and st.routed.up.exl3.?.packed_nb and st.shared.gate.exl3.?.packed_nb and st.shared.up.exl3.?.packed_nb)
+@@ -136,7 +138,6 @@ fn runFast(
+     const out: Tensor = .{ .ptr = try o.arena.take(rows * d * kind.size()), .kind = kind };
+     const y_out = try o.arena.of(f32, pairs * d);
+ 
+-    const can_gudn = wmma_dn and d == 2048 and inter == 512 and (many or use_pre) and o.l.exl3.flags != 0;
+     if (can_gudn) {
+         const st = st_opt.?;
+         const rg = st.routed.gate.exl3.?.halves;
+@@ -156,7 +157,7 @@ fn runFast(
+         const slot_cap: usize = if (use_m32) 12 else if (gudn_mode < 2) 16 else 12;
+         const n_slots: usize = @min(max_u_g, slot_cap);
+         if (320 + 16 <= launch.Fns.flags_cap) {
+-            if (!picked and many) {
++            if (!use_pre and (!picked or !many)) {
+                 try moe_launch.moeSelectGroupItems(o.l, logits, pick, wts, uids, ucount, members, rows, experts, r.top_k, true, rows, 0, 0, o.stream);
+             }
+             const xd_g = try o.arena.take(pairs * inter * 2);
+diff --git a/zig/src/hip/moe_exl3_mul24.zig b/zig/src/hip/moe_exl3_mul24.zig
+index 4a02ce2bfa..077632edfc 100644
+--- a/zig/src/hip/moe_exl3_mul24.zig
++++ b/zig/src/hip/moe_exl3_mul24.zig
+@@ -330,7 +330,7 @@ fn routedPrefillImpl(
+ pub fn runHc(o: Ops, kind: Kind, r: Routed, s: Stacks, x: Tensor, rows: usize, hc: HcTarget) ops.Error!bool {
+     const d = r.experts.dims;
+     const experts = r.count();
+-    if (!o.prefill or o.window or r.remap != 0 or rows < 16 or kind == .f16) return false;
++    if (!o.prefill or o.window or r.remap != 0 or rows == 0 or kind == .f16) return false;
+     if (hc.streams == 0 or hc.streams > 8 or !route.canRouterSelect(o, x, experts, d, r.top_k)) return false;
+     const hg = s.routed.gate.exl3 orelse return false;
+     const hu = s.routed.up.exl3 orelse return false;
+diff --git a/zig/src/hip/ops/exl3.zig b/zig/src/hip/ops/exl3.zig
+index bbb88ac455..228a598fe2 100644
+--- a/zig/src/hip/ops/exl3.zig
++++ b/zig/src/hip/ops/exl3.zig
+@@ -18,13 +18,13 @@ const Projection = quant.Projection;
+ const Matrix = quant.exl3.Matrix;
+ 
+ /// Minimum prefill row count where WMMA prefill tiles beat the scalar decode path.
+-pub const prefill_wmma_min_rows: usize = 16;
++pub const prefill_wmma_min_rows: usize = 1;
+ 
+ /// Rows the low-M decode kernels take at most (a shared round within it rounds each row as a lone one does).
+ pub const decode_max_rows: usize = dec.max_rows;
+ 
+ /// Minimum prompt rows to dispatch opt-in W4A8 INT8 dense prefill kernels.
+-pub const w4a8_min_rows: usize = 16;
++pub const w4a8_min_rows: usize = 1;
+ 
+ pub fn storedMatrix(h: Matrix, k: usize, n: usize) launch.Trellis {
+     if (h.packed_nb) {
+diff --git a/zig/src/hip/ops/exl3_decode.zig b/zig/src/hip/ops/exl3_decode.zig
+index c0b9702039..6979b9289f 100644
+--- a/zig/src/hip/ops/exl3_decode.zig
++++ b/zig/src/hip/ops/exl3_decode.zig
+@@ -121,7 +121,7 @@ pub fn denseFromPrF16(o: Ops, xh: u64, proj: Projection, m: usize, act_kind: t.K
+     const n: usize = proj.n;
+     const total_nb = n / 128;
+     if (n == 0 or n % 128 != 0 or total_nb < 16 or total_nb > launch.Fns.flags_cap) return null;
+-    const sk: usize = if (total_nb >= 128) 1 else mm.splitK(k);
++    const sk = mm.splitKFor(k, total_nb);
+     if (sk == 0) return null;
+     const kind: t.Kind = if (act_kind != .bf16) .f32 else .bf16;
+     const out: Tensor = .{ .ptr = try o.arena.take(m * n * kind.size()), .kind = kind };
+@@ -141,7 +141,7 @@ fn projectMany(o: Ops, x: Tensor, members: []const launch.mm16.Member, kind: t.K
+     const mm = launch.mm16;
+     if (m <= slice_rows or m > mrows.most_rows or !o.l.dense.wmma12 or o.l.exl3.flags == 0) return false;
+     if (std.mem.indexOfScalar(u32, &mm.widths, members[0].t.halves) == null or total_nb > launch.Fns.flags_cap) return false;
+-    const sk: usize = if (total_nb >= 128) 1 else mm.splitK(k);
++    const sk = mm.splitKFor(k, total_nb);
+     if (sk == 0) return false;
+     var suhs: [4]u64 = undefined;
+     var xhs: [4]u64 = undefined;
+@@ -306,7 +306,7 @@ pub fn denseGnormOutM1(
+     const kind: t.Kind = if (z_gate.kind != .bf16) .f32 else .bf16;
+     const out: Tensor = .{ .ptr = try o.arena.take(proj.n * kind.size()), .kind = kind };
+     if (o.l.dense.wmma12 and (h.halves == 12 or h.halves == 16)) {
+-        const mm_sk = sk;
++        const mm_sk = launch.mm16.splitKFor(proj.k, nb);
+         if (mm_sk > 0 and launch.mm16.sliceFits(proj.k, mm_sk) and proj.k / mm_sk <= launch.mm16.most_slice) {
+             const z_mm: u64 = if (mm_sk > 1) try o.arena.take(mm_sk * proj.n * 4) else 0;
+             try launch.m5.denseRotSkGnormMm16(o.l, h.halves, .{
+@@ -379,7 +379,7 @@ pub fn denseGnormOutM16(
+     const kind: t.Kind = if (z_gate.kind != .bf16) .f32 else .bf16;
+     const out: Tensor = .{ .ptr = try o.arena.take(rows * proj.n * kind.size()), .kind = kind };
+     if (o.l.dense.wmma12) {
+-        const mm_sk = sk;
++        const mm_sk = launch.mm16.splitKFor(proj.k, nb);
+         if (mm_sk > 0 and launch.mm16.sliceFits(proj.k, mm_sk) and proj.k / mm_sk <= launch.mm16.most_slice) {
+             const z_mm: u64 = if (mm_sk > 1) try o.arena.take(mm_sk * rows * proj.n * 4) else 0;
+             try launch.m5.denseRotSkGnormMm16(o.l, h.halves, .{
+diff --git a/zig/src/hip/ops/exl3_gdn_anchor.zig b/zig/src/hip/ops/exl3_gdn_anchor.zig
+index 3aa90faa8a..9764029e64 100644
+--- a/zig/src/hip/ops/exl3_gdn_anchor.zig
++++ b/zig/src/hip/ops/exl3_gdn_anchor.zig
+@@ -162,7 +162,7 @@ pub fn projectGroupGdnAnchor(
+     var out_arg: launch.m5.DenseGnormM16Args = std.mem.zeroes(launch.m5.DenseGnormM16Args);
+     if (if (m8) out_proj.exl3 else null) |ho| {
+         const nb_o = out_proj.n / 128;
+-        const sk_o = launch.splitK(nb_o, out_proj.k);
++        const sk_o = mm.splitKFor(out_proj.k, nb_o);
+         const flags_need = nb_tot + 2 + kh_u + 2 + nb_o + 2;
+         if (!ho.mul24 and !out_proj.partial and ho.experts == 1 and ho.halves == hq.halves and
+             out_proj.k == z_proj.n and out_proj.n % 128 == 0 and sk_o > 1 and nb_o * sk_o == gdn_wgs and
+diff --git a/zig/src/hip/ops/exl3_mul24.zig b/zig/src/hip/ops/exl3_mul24.zig
+index 0fc4fb813b..c86d952214 100644
+--- a/zig/src/hip/ops/exl3_mul24.zig
++++ b/zig/src/hip/ops/exl3_mul24.zig
+@@ -23,7 +23,7 @@ pub fn storedM24(h: Matrix, k: usize, n: usize) launch.Trellis {
+     return launch.stored(h.trellis, h.halves, n);
+ }
+ 
+-const prefill_wmma_min_rows: usize = 16;
++const prefill_wmma_min_rows: usize = 1;
+ const prepack_min_rows: usize = 512;
+ 
+ const pf = @import("exl3_mul24_pf.zig");
+-- 
+2.53.0
+

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release": "wave4",
-  "date": "2026-12-13",
+  "release": "wave5-10-vision-pcache",
+  "date": "2026-12-17",
   "hardware": {
     "profile": "r9700x1",
     "gpu": "AMD Radeon AI PRO R9700 (32 GB, gfx1201, RDNA 4)",
@@ -19,9 +19,15 @@
     "repo": "https://github.com/ashhart/TensorFold.git",
     "base_rev": "c05d9ff3b879b94d2c7c0d35967b5b1536eeb7e0",
     "base_tree": "4ecc0da25c3154e837d17041ac33525302d44d9b",
-    "series": "r9700/patches/hip (0001-0020)",
-    "source_commit": "03f928dcefdd1da2eaf42a66a55cda1d8b73d432",
-    "patched_tree": "34fd73e4e78730474085fa754e0c517ae61b63f7",
+    "series": "r9700/patches/hip (0001-0024)",
+    "source_range_0022": "03f928d..7915a2d",
+    "patched_tree": "a04755176f35371bf22c25f0299e3623fc6d7665",
+    "previous_patched_tree_0023": "b0066958e54382ae99273cbe934eb892f993282a",
+    "wave4_patched_tree_0020": "34fd73e4e78730474085fa754e0c517ae61b63f7",
+    "zig": "0.17.0",
+    "setup_sh_binary_version": "tensorfold-native 1.3.8",
+    "setup_sh_binary_sha256": "b89aabe6f03fc2cdb50693687fd4a2b8cda5ac8ccbf752f8e03c7eb38679eee1",
+    "setup_sh_libtfgrammar_sha256": "842fb7f41ac3676063e705be75dd958aba550e7714bc55a81943e65f3b38b97f",
     "policy": "exl3_int8=on,hc_i8=on,head_screen=on"
   },
   "checkpoint": {
@@ -31,13 +37,17 @@
     "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2@cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
   },
   "gates": {
-    "git_am_warnings_patch_0020": 0,
-    "zig_fmt_check": "PASS",
-    "test_kernel_contract_gfx1201": "PASS",
+    "git_am_warnings_patch_0024": 0,
+    "git_am_note": "Clean setup.sh apply of 0001-0024 reproduces patched_tree a04755176f35371bf22c25f0299e3623fc6d7665 (0 warnings on 0022-0024; 1 pre-existing EOF blank-line warning in 0003); git apply --check --whitespace=error-all PASS on 0024.",
+    "zig_fmt_check": "PASS (all 11 .zig files touched by 0024)",
+    "pr_check_0024": "0 new lean findings (113 vs 113), 0 new import-cycle edges (63 vs 63), 0 new cross-family edges (11 vs 11); 3 pre-existing touched-source >600-line errors (exl3_mul24_pr.hpp 723->729, decode_m5.zig 700->700, ops/exl3_mul24.zig 877->877).",
+    "test_kernel_contract_gfx1201": "PASS (zig build test-kernel-contract -Dhip=true -Dhip-arch=gfx1201)",
     "host_tests": "PASS (zig build test + zig build test-kv-pool)",
     "modified_new_kernels_private_scratch_bytes": 0,
+    "elf_spill_scan_gfx1201": "PASS (0 B private scratch and 0 VGPR spills across all 589 EXL3/FlashNext kernels; 1346 total compiled kernels; 14/14 modified tf_exl3_m24_*_pr_* kernels match hip_records_exl3.zig with 0 priv / 0 VGPR / 0 SGPR spills)",
     "gdn_state_precision": "exact FP32",
     "kl_vs_hf_bf16_16384_rows": {
+      "status": "carried_from_wave4_not_rerun",
       "exl3_4_36bpw_v3": {
         "mean_kl": 0.019074,
         "top1": 0.961975,
@@ -47,70 +57,213 @@
         "mean_kl": 0.028144,
         "top1": 0.954407,
         "finite": true
-      }
+      },
+      "note": "Carried from the Wave 4 (0001-0020) receipt; not re-run in this release (0022-0024 change only kernel dispatch/accumulation alignment and vision prompt-cache gating, not quantization math)."
     },
-    "drafts_on_eq_drafts_off": "PASS (bit-exact SHA-256 parity on both 4.36bpw-v3 and EXL3-INT8)",
-    "cross_concurrency_sha_parity": "PASS (bit-exact)",
+    "hashes_json": {
+      "dflash2": "PASS (12/12 equal)",
+      "plain": "PASS (12/12 equal)",
+      "dflash2_eq_plain_full_sha256": true,
+      "refreshed_from_wave4": true,
+      "reason": "0024 unified EXL3 out_proj to SK=8 and lowered prefill-tail min-rows from 16 to 1 to restore batch invariance and tail parity."
+    },
+    "conformance_json": {
+      "p1_context_131072": "PASS (6/6: drafted 10/10 [404/1345 accepted], repeat 10/10, refusals 3/3, cancel 4/4, resumed 6/6, evict 3/3)",
+      "evict_detail": "evict.fill_prompts raised 10 -> 24 (keeping prompt_cache_gib 4 to match run.sh); verified real eviction cached 6272 -> 0 after 24 fill prompts, 3/3 equal against cache-off.",
+      "p8_concurrent_context_16384": "PASS (76/76 equal, 0 unequal, levels [1, 2, 4, 8], drafted and plain, 16 with a long prompt among decoders; up from 18/76 on 0023)"
+    },
+    "drafts_on_eq_drafts_off": "PASS (bit-exact SHA-256 parity: 12/12 hashes.json + 5/5 solo on 4.36bpw-v3; 5/5 solo + 5/5 diag_inv on EXL3-INT8)",
+    "cross_concurrency_sha_parity": {
+      "exl3_4_36bpw_v3": "PASS (conformance 76/76 C=1..8 drafted & plain; bench C=1 vs C=32 1/1, C=1 vs C=48 1/1, C=32 vs C=48 32/32; earlier diagnostic C=1,2,4,8,16,17,32 plain + hc_i8=off + head_screen=off all 100%)",
+      "exl3_int8_4bpw": "PASS (C=1..8 drafted & plain 2/2, 4/4, 8/8; bench C=1 vs C=8/32/63 1/1, C=8 vs C=32/63 8/8 [was 3/8 on 0023], C=32 vs C=63 32/32; earlier diagnostic C=1,2,4,8,16,17,32 plain + head_screen=off all 100%)"
+    },
+    "vision_prompt_cache_on_vs_off": {
+      "flags": "--vision --vision-image-share fixed (--prompt-cache-gib 4 vs 0, greedy, 48 tokens, enable_thinking=false)",
+      "exl3_4_36bpw_v3": "PASS (9/9 identical greedy SHA-256: short_cold/warm 6e8461b09065, dlt16_cold/warm 4dbb0eb7f973 [ptok=1097 cached=1088 delta=9, encoded 0/1 skipped 1 cached], long_warm b8076a098dd2, 1to2_warm/repeat c34a13a9aeea [repeat from=1984 encoded 1/2 skipped 1 cached], mt2_append 06e6fe794df9 [ptok=2115 cached=1088, encoded 1/2 990 tok skipped 1 cached], swap_warm 57823652c2f5 [cached=0])",
+      "exl3_int8_4bpw": "PASS (9/9 identical greedy SHA-256: short_cold/warm 6998c1bbaf97, dlt16_cold/warm 2951794bb837 [ptok=1097 cached=1088 delta=9, encoded 0/1 skipped 1 cached], long_warm 17b0d86bd5a6, 1to2_warm/repeat a25846103d73 [repeat from=1984 encoded 1/2 skipped 1 cached], mt2_append 652290cd6333 [ptok=2115 cached=1088, encoded 1/2 990 tok skipped 1 cached], swap_warm 770887f450bc [cached=0])"
+    },
     "dmesg_amdgpu_faults_delta": 0
   },
+  "methodology_note": "Paired A/B measurements on stock 300 W R9700 comparing 0001-0024 (tree a04755176f35) against 0001-0023 (tree b0066958e543). Because the original Wave 4 solo prompt file (code/chat/json) was unavailable, solo_spec uses a reconstructed 5-prompt suite (edit source preserved, ignore_eos=false, median of 3, greedy); paired 0023 baselines and Wave 4 receipt numbers are included for direct comparison. Paired 0024 v3 and solo/prefill cells share identical compiled code with a04755176f35 (exl3_mul24_pr.hpp only runs on M=17..64 EXL3-INT8); concurrency was additionally re-verified on the exact setup.sh binary (b89aabe6f03f) alongside paired 0023 vs 0024 runs.",
   "stock_4_36bpw_v3": {
     "solo_spec": {
+      "prompt_set": "reconstructed_5prompt_median3",
       "dflash2": {
-        "code": 493.7,
-        "chat": 219.9,
-        "edit": 777.4,
-        "json": 319.3,
-        "long": 350.5,
-        "exact_vs_plain": true
+        "code": 421.8,
+        "chat": 273.1,
+        "edit": 774.2,
+        "json": 295.9,
+        "long": 305.1,
+        "exact_vs_plain": true,
+        "note": "Unifying out_proj to SK=8 changed the 1-ULP greedy stream on code (acceptance 5.172 -> 4.741 tok/round, 99 -> 108 rounds; round rate 89.59 -> 88.96 rounds/s, -0.70%) while edit rose +1.41% (763.4 -> 774.2)."
       },
       "plain": {
-        "code": 154.9,
-        "chat": 155.0,
-        "edit": 154.5,
-        "json": 155.7,
-        "long": 146.3
+        "code": 155.1,
+        "chat": 154.9,
+        "edit": 154.4,
+        "json": 159.3,
+        "long": 146.2
+      },
+      "paired_0023_b006": {
+        "dflash2": {
+          "code": 463.4,
+          "chat": 278.1,
+          "edit": 763.4,
+          "json": 295.9,
+          "long": 308.1
+        },
+        "plain": {
+          "code": 155.3,
+          "chat": 155.0,
+          "edit": 154.5,
+          "json": 160.2,
+          "long": 146.5
+        }
+      },
+      "wave4_prior_prompt_set_ref": {
+        "dflash2": {
+          "code": 493.7,
+          "chat": 219.9,
+          "edit": 777.4,
+          "json": 319.3,
+          "long": 350.5
+        },
+        "plain": {
+          "code": 154.9,
+          "chat": 155.0,
+          "edit": 154.5,
+          "json": 155.7,
+          "long": 146.3
+        }
       }
     },
     "prefill_cold_stock_300w": {
-      "8k_tok_s": 13804,
-      "8k_cool_tok_s": 14018,
-      "16k_tok_s": 13789,
-      "32k_tok_s": 13541,
-      "note": "Stock 300 W TDP wall"
+      "8k_tok_s": 13925,
+      "16k_tok_s": 13764,
+      "32k_tok_s": 13575,
+      "paired_0023_b006": {
+        "8k_tok_s": 13584,
+        "16k_tok_s": 13746,
+        "32k_tok_s": 13570
+      },
+      "wave4_ref": {
+        "8k_tok_s": 13804,
+        "8k_cool_tok_s": 14018,
+        "16k_tok_s": 13789,
+        "32k_tok_s": 13541
+      },
+      "note": "2-rep mean TTFT tok/s on stock 300 W TDP wall (+2.51% / +0.13% / +0.04% vs paired 0023)."
     },
     "concurrency_plain": {
-      "c32_agg_dec_tps": 1073.0,
-      "c48_agg_dec_tps": 1184.1,
-      "c48_agg_wall_tps": 893.8,
+      "c32_agg_dec_tps": 1083.0,
+      "c32_agg_wall_tps": 814.8,
+      "c48_agg_dec_tps": 1252.0,
+      "c48_agg_wall_tps": 899.6,
+      "setup_sh_verify_run": {
+        "c32_agg_dec_tps": 1082.7,
+        "c32_agg_wall_tps": 803.2,
+        "c48_agg_dec_tps": 1252.7,
+        "c48_agg_wall_tps": 906.1
+      },
+      "paired_0023_b006": {
+        "c32_agg_dec_tps": 1096.5,
+        "c32_agg_wall_tps": 810.6,
+        "c48_agg_dec_tps": 1263.7,
+        "c48_agg_wall_tps": 913.0
+      },
+      "wave4_ref": {
+        "c32_agg_dec_tps": 1073.0,
+        "c48_agg_dec_tps": 1184.1,
+        "c48_agg_wall_tps": 893.8
+      },
       "bit_exact_cross_concurrency_sha": true
     }
   },
   "stock_exl3_int8_4bpw": {
     "quant_credit": "kusuriya-labs/shelf (EXL3-INT8 mul24 0x00DCD12D, 4.0 bpw)",
     "solo_spec": {
+      "prompt_set": "reconstructed_5prompt_median3",
       "dflash2": {
-        "code": 626.5,
-        "chat": 271.5,
-        "edit": 942.7,
-        "json": 397.9,
-        "long": 366.4,
-        "exact_vs_plain": true
+        "code": 518.7,
+        "chat": 313.0,
+        "edit": 907.3,
+        "json": 321.8,
+        "long": 350.7,
+        "exact_vs_plain": true,
+        "sha_identical_to_0023": "5/5"
       },
       "plain": {
-        "code": 191.7,
-        "chat": 192.6,
-        "edit": 191.7,
-        "json": 191.9,
-        "long": 178.4
+        "code": 191.2,
+        "chat": 190.8,
+        "edit": 190.5,
+        "json": 197.2,
+        "long": 178.2,
+        "sha_identical_to_0023": "5/5"
+      },
+      "paired_0023_b006": {
+        "dflash2": {
+          "code": 518.7,
+          "chat": 313.0,
+          "edit": 907.3,
+          "json": 321.8,
+          "long": 344.6
+        },
+        "plain": {
+          "code": 191.4,
+          "chat": 191.1,
+          "edit": 190.9,
+          "json": 197.2,
+          "long": 178.2
+        }
+      },
+      "wave4_prior_prompt_set_ref": {
+        "dflash2": {
+          "code": 626.5,
+          "chat": 271.5,
+          "edit": 942.7,
+          "json": 397.9,
+          "long": 366.4
+        },
+        "plain": {
+          "code": 191.7,
+          "chat": 192.6,
+          "edit": 191.7,
+          "json": 191.9,
+          "long": 178.4
+        }
       }
     },
     "concurrency_plain": {
-      "c8_agg_dec_tps": 682.9,
-      "c8_agg_wall_tps": 553.9,
-      "c32_agg_dec_tps": 1155.3,
-      "c32_agg_wall_tps": 852.1,
-      "c63_agg_dec_tps": 1380.7,
-      "c63_notes": "95% DRAM roof on MoE, 89% on FP32 GDN; unlocked by -2.22 GiB lazy StreamBuf",
+      "c8_agg_dec_tps": 699.1,
+      "c8_agg_wall_tps": 565.0,
+      "c32_agg_dec_tps": 1169.8,
+      "c32_agg_wall_tps": 839.0,
+      "c63_agg_dec_tps": 1453.5,
+      "c63_agg_wall_tps": 981.6,
+      "setup_sh_verify_run": {
+        "c8_agg_dec_tps": 700.2,
+        "c8_agg_wall_tps": 564.2,
+        "c32_agg_dec_tps": 1165.2,
+        "c32_agg_wall_tps": 833.0,
+        "c63_agg_dec_tps": 1446.9,
+        "c63_agg_wall_tps": 974.0
+      },
+      "paired_0023_b006": {
+        "c8_agg_dec_tps": 708.8,
+        "c8_agg_wall_tps": 562.1,
+        "c32_agg_dec_tps": 1183.4,
+        "c32_agg_wall_tps": 838.0,
+        "c63_agg_dec_tps": 1476.6,
+        "c63_agg_wall_tps": 993.6
+      },
+      "wave4_ref": {
+        "c8_agg_dec_tps": 682.9,
+        "c8_agg_wall_tps": 553.9,
+        "c32_agg_dec_tps": 1155.3,
+        "c32_agg_wall_tps": 852.1,
+        "c63_agg_dec_tps": 1380.7
+      },
+      "c63_notes": "vs paired 0023: -1.56% agg_dec / -1.21% agg_wall; vs Wave 4: +5.27% agg_dec (C=8 +2.37%, C=32 +1.26%).",
       "bit_exact_cross_concurrency_sha": true
     }
   },

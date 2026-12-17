@@ -1,0 +1,338 @@
+From 0804f8af6657db8e7ad1312c239b7f32e7926179 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 10:19:25 +0700
+Subject: [PATCH] qwen4 hip: R9700 vision prompt cache and skip cached encode
+
+Enable single-rank prompt caching for image-bearing chats in Flash Next HIP and
+avoid re-encoding images that fall strictly inside the restored cached prefix:
+
+- lanes.zig & lanes_states.zig: extract prompt-cache restore into states.begin
+  guarded by s.images.len == 0 or (f.link == null and s.key.len == prompt.len),
+  scope st.image_query around st.begin, guard settle keeps with the same
+  predicate and call st.keepBornImages so core/cache_images verifies exact
+  {at, tokens, gh, gw, hash} metadata, and emit content-free vision-miss
+  diagnostics (skip reason, counts, and image metadata mismatch).
+- vision.zig: add Request.initCancelableFrom(v, images, prompt, from, cancel),
+  needsEncode, and fillSources. M-RoPE layout is still planned across every
+  image in the prompt, while feature buffers and vision-tower encodes only
+  cover images extending at or past the restored prefix boundary (preserving
+  mid-image cuts). Add a unit test covering exact boundaries, mid-image cuts,
+  and full-skip cases.
+- media.zig: guard MediaView.inject when m.features == 0 so a fully cached
+  vision prompt with zero newly encoded feature rows is a safe no-op.
+---
+ zig/src/families/flashnext/hip/lanes.zig      | 24 ++---
+ .../families/flashnext/hip/lanes_states.zig   | 97 +++++++++++++++++--
+ zig/src/families/flashnext/hip/media.zig      |  2 +-
+ zig/src/families/flashnext/hip/vision.zig     | 75 +++++++++++---
+ 4 files changed, 162 insertions(+), 36 deletions(-)
+
+diff --git a/zig/src/families/flashnext/hip/lanes.zig b/zig/src/families/flashnext/hip/lanes.zig
+index d3f00a91ca..9298a7b9ac 100644
+--- a/zig/src/families/flashnext/hip/lanes.zig
++++ b/zig/src/families/flashnext/hip/lanes.zig
+@@ -300,31 +300,19 @@ pub const Fx = struct {
+         const drafts = s.drafts and f.drafts > 0 and m.taps.n == 0;
+         var head: ?cache.Caches = if (m.mtp) |*h| (if (drafts) try head_mod.cachesPolicy(f.gpa, &e.driver, h, total, e.act, e.eos, e.o.policy) else null) else null;
+         errdefer if (head) |*h| h.deinit(f.gpa);
+-        var vreq: ?vision.Request = if (s.images.len > 0) try vision.Request.initCancelable(e.vision orelse return error.VisionDisabled, s.images, prompt, s.cancel_check) else null;
+-        errdefer if (vreq) |*v| v.deinit();
++        if (s.images.len > 0 and e.vision == null) return error.VisionDisabled;
+         var streams = try hip.DeviceBuffer.alloc(&e.driver, cache.max_window * m.dims.wide() * m.act.size());
+         errdefer streams.free();
+         const lane = try f.gpa.create(Lane);
+-        lane.* = .{ .caches = caches, .head = head, .streams = streams, .fill = .{ .at = 0 }, .id = f.next_id, .vision = vreq };
++        errdefer f.gpa.destroy(lane);
++        lane.* = .{ .caches = caches, .head = head, .streams = streams, .fill = .{ .at = 0 }, .id = f.next_id };
+         f.next_id += 1;
+         gop.value_ptr.* = lane;
+         if (f.link != null) try f.send(&.{ @backingInt(worker.Op.begin), lane.id, slot });
+         const fill = &lane.fill.?;
+-        if (s.images.len == 0) {
+-            if (f.store) |*st| {
+-                var arena: std.heap.ArenaAllocator = .init(f.gpa);
+-                defer arena.deinit();
+-                const previous_salt = st.salt;
+-                st.salt = s.cache_salt;
+-                defer st.salt = previous_salt;
+-                fill.kept0 = st.counts.kept;
+-                const plan = st.begin(arena.allocator(), if (s.key.len != 0) s.key else prompt, s.history_len, s.shared_prefixes, &.{}, lane, &.{}) catch pc.Plan{};
+-                fill.at = plan.from;
+-                fill.from = plan.from;
+-                fill.count = @min(plan.marks.len, fill.stops.len);
+-                for (plan.marks[0..fill.count], 0..) |mk, i| fill.stops[i] = mk;
+-            }
+-        }
++        states.begin(f, s, lane, prompt, fill);
++        if (s.images.len > 0) lane.vision = try vision.Request.initCancelableFrom(e.vision.?, s.images, prompt, fill.at, s.cancel_check);
++        errdefer if (lane.vision) |*v| v.deinit();
+         // Disk/mmap fallback: when prompt cache ran, start prefetching the first uncached chunk before layer 0.
+         if (f.store != null and fill.at < prompt.len) if (e.ple_pipe) |pipe| {
+             const n0 = pipe.firstRows(prompt.len - fill.at, e.o.chunk);
+diff --git a/zig/src/families/flashnext/hip/lanes_states.zig b/zig/src/families/flashnext/hip/lanes_states.zig
+index bd84a71c5c..af7141b119 100644
+--- a/zig/src/families/flashnext/hip/lanes_states.zig
++++ b/zig/src/families/flashnext/hip/lanes_states.zig
+@@ -1,10 +1,13 @@
+ //! The prompt cache's hooks for Flash Next's lanes: a kept state's bytes, its save, restore and drop on every rank.
+ const std = @import("std");
++const builtin = @import("builtin");
+ const cache = @import("cache.zig");
+ const snapshot = @import("snapshot.zig");
+ const worker = @import("worker.zig");
+ const lanes = @import("lanes.zig");
+-const Stream = @import("lanes").Stream;
++const lanes_mod = @import("lanes");
++const Stream = lanes_mod.Stream;
++const Image = lanes_mod.stream.Image;
+ const pc = @import("engine_api").prompt_cache;
+ 
+ const Fx = lanes.Fx;
+@@ -22,6 +25,86 @@ pub const Keeps = struct {
+     kept0: u64,
+ };
+ 
++/// Restores the longest matching cached prefix for `s` into `lane` and populates `fill`.
++pub fn begin(f: *Fx, s: *Stream, lane: *Lane, prompt: []const u32, fill: *lanes.Fill) void {
++    if (s.images.len != 0 and (f.link != null or s.key.len != prompt.len)) {
++        if (!builtin.is_test and f.link == null and f.store != null) std.log.info(
++            "prompt cache: vision skipped (key_len={d} prompt_len={d} images={d})",
++            .{ s.key.len, prompt.len, s.images.len },
++        );
++        return;
++    }
++    const st = if (f.store) |*st| st else return;
++    var arena: std.heap.ArenaAllocator = .init(f.gpa);
++    defer arena.deinit();
++    const previous_salt = st.salt;
++    st.salt = s.cache_salt;
++    defer st.salt = previous_salt;
++    const previous_images = st.image_query;
++    st.image_query = if (s.images.len != 0) s.images else null;
++    defer st.image_query = previous_images;
++    fill.kept0 = st.counts.kept;
++    const key = if (s.key.len != 0) s.key else prompt;
++    const plan = st.begin(arena.allocator(), key, s.history_len, s.shared_prefixes, &.{}, lane, &.{}) catch pc.Plan{};
++    fill.at = plan.from;
++    fill.from = plan.from;
++    fill.count = @min(plan.marks.len, fill.stops.len);
++    for (plan.marks[0..fill.count], 0..) |mk, i| fill.stops[i] = mk;
++    if (s.images.len != 0) noteVisionMiss(st, key, s.images, plan);
++}
++
++fn noteVisionMiss(st: *const pc.Store, key: []const u32, images: []const Image, plan: pc.Plan) void {
++    if (builtin.is_test) return;
++    const w = plan.why;
++    const log_it = switch (w.reason) {
++        .image_changed, .frame_changed, .restore_failed, .bypass => true,
++        .none, .cold, .too_short, .between_marks, .ends_inside, .off_grid => false,
++        else => plan.from == 0 or w.lost() >= 64,
++    };
++    if (!log_it) return;
++    var best: ?*const pc.Entry = null;
++    var best_shared: usize = 0;
++    for (st.entries.items) |e| {
++        if (e.expired or e.salt != st.salt or e.at <= plan.from) continue;
++        const d = std.mem.indexOfDiff(u32, e.tokens, key) orelse @min(e.tokens.len, key.len);
++        if (d > best_shared or (d == best_shared and best != null and e.at > best.?.at)) {
++            best = e;
++            best_shared = d;
++        }
++    }
++    const e = best orelse {
++        std.log.info(
++            "prompt cache: vision miss reason={s} prompt={d} resumed={d} shared={d} images={d}",
++            .{ @tagName(w.reason), key.len, plan.from, w.shared, images.len },
++        );
++        return;
++    };
++    var idx: usize = 0;
++    for (images) |im| {
++        if (im.at >= e.tokens.len) break;
++        if (idx >= e.images.len) {
++            std.log.info(
++                "prompt cache: vision miss reason={s} prompt={d} cached_len={d} resumed={d} diff_at={d} images={d} kept_images={d} img_diff=extra[{d}]@{{{d},{d},0x{x}}}",
++                .{ @tagName(w.reason), key.len, e.tokens.len, plan.from, best_shared, images.len, e.images.len, idx, im.at, im.tokens, im.hash },
++            );
++            return;
++        }
++        const k = e.images[idx];
++        if (k.at != im.at or k.tokens != im.tokens or k.gh != im.gh or k.gw != im.gw or k.hash != im.hash) {
++            std.log.info(
++                "prompt cache: vision miss reason={s} prompt={d} cached_len={d} resumed={d} diff_at={d} images={d} kept_images={d} img_diff=[{d}] kept={{{d},{d},0x{x}}} got={{{d},{d},0x{x}}}",
++                .{ @tagName(w.reason), key.len, e.tokens.len, plan.from, best_shared, images.len, e.images.len, idx, k.at, k.tokens, k.hash, im.at, im.tokens, im.hash },
++            );
++            return;
++        }
++        idx += 1;
++    }
++    std.log.info(
++        "prompt cache: vision miss reason={s} prompt={d} cached_len={d} resumed={d} diff_at={d} images={d} kept_images={d} matched_prefix_images={d}",
++        .{ @tagName(w.reason), key.len, e.tokens.len, plan.from, best_shared, images.len, e.images.len, idx },
++    );
++}
++
+ /// The keeps a prompt chunk left (Fx.keeps) saved, before any step that writes a stream's caches or window.
+ pub fn settle(f: *Fx) void {
+     const k = f.keeps orelse return;
+@@ -33,12 +116,14 @@ pub fn settle(f: *Fx) void {
+     const previous_salt = st.salt;
+     st.salt = k.s.cache_salt;
+     defer st.salt = previous_salt;
+-    for (k.marks[0..k.n]) |mk| {
+-        f.marked = mk;
+-        _ = st.keep(key, @intCast(mk.at), k.lane, &.{}, &.{});
++    if (k.s.images.len == 0 or (f.link == null and k.s.key.len == prompt.len)) {
++        for (k.marks[0..k.n]) |mk| {
++            f.marked = mk;
++            _ = st.keepBornImages(key, @intCast(key.len), @intCast(mk.at), k.lane, &.{}, &.{}, k.s.images);
++        }
++        f.marked = null; // a kept row at the chunk's end saves the live caches
++        if (k.live) |at| _ = st.keepBornImages(key, @intCast(key.len), @intCast(at), k.lane, &.{}, &.{}, k.s.images);
+     }
+-    f.marked = null; // a kept row at the chunk's end saves the live caches
+-    if (k.live) |at| _ = st.keep(key, @intCast(at), k.lane, &.{}, &.{});
+     if (k.last) st.report(prompt.len, @intCast(k.from), st.counts.kept - k.kept0, std.Io.Timestamp.now(f.e.io, .awake).nanoseconds);
+ }
+ 
+diff --git a/zig/src/families/flashnext/hip/media.zig b/zig/src/families/flashnext/hip/media.zig
+index 4ccfe9ea65..5dbd9ab722 100644
+--- a/zig/src/families/flashnext/hip/media.zig
++++ b/zig/src/families/flashnext/hip/media.zig
+@@ -12,7 +12,7 @@ pub const MediaView = struct {
+ 
+     /// Replaces image placeholder rows in `out` (repeated `copies` times per row) with encoded features.
+     pub fn inject(m: MediaView, s: hip.Stream, out: u64, at: usize, rows: usize, copies: usize) !void {
+-        if (at >= m.n or rows == 0 or m.width == 0 or copies == 0) return;
++        if (m.features == 0 or at >= m.n or rows == 0 or m.width == 0 or copies == 0) return;
+         const gy = (m.width * copies + 255) / 256;
+         var args: hip.launch.Args = .{};
+         try args.add(m.features);
+diff --git a/zig/src/families/flashnext/hip/vision.zig b/zig/src/families/flashnext/hip/vision.zig
+index 7a241bf0cf..02ce3ea67e 100644
+--- a/zig/src/families/flashnext/hip/vision.zig
++++ b/zig/src/families/flashnext/hip/vision.zig
+@@ -1,5 +1,6 @@
+ //! Flash Next HIP vision tower and request-owned image rows + M-RoPE positions (Qwen4 / Qwen-VL).
+ const std = @import("std");
++const builtin = @import("builtin");
+ const hip = @import("hip");
+ const core = @import("core");
+ const api = @import("engine_api");
+@@ -165,39 +166,50 @@ pub const Request = struct {
+         images: []const lanes.stream.Image,
+         prompt: []const u32,
+         cancel: ?CancelCheck,
++    ) !Request {
++        return initCancelableFrom(v, images, prompt, 0, cancel);
++    }
++
++    /// Plans M-RoPE across every image, and allocates/encodes only images with rows at or past `from`.
++    pub fn initCancelableFrom(
++        v: *Vision,
++        images: []const lanes.stream.Image,
++        prompt: []const u32,
++        from: usize,
++        cancel: ?CancelCheck,
+     ) !Request {
+         try cancels.poll(cancel);
+         const c = v.c;
+         const planned = try plan(c, v.video_token, v.limits, images, prompt);
+-        var features = try hip.DeviceBuffer.alloc(v.tower.r, planned.rows * c.out_hidden * 2);
++        const host_src = try v.gpa.alloc(i32, prompt.len);
++        defer v.gpa.free(host_src);
++        const encode_rows = fillSources(images, from, host_src);
++        var features = try hip.DeviceBuffer.alloc(v.tower.r, encode_rows * c.out_hidden * 2);
+         errdefer features.free();
+         var src_buf = try hip.DeviceBuffer.alloc(v.tower.r, prompt.len * 4);
+         errdefer src_buf.free();
+         var rope_buf = try hip.DeviceBuffer.alloc(v.tower.r, prompt.len * 3 * 4);
+         errdefer rope_buf.free();
+-        const host_src = try v.gpa.alloc(i32, prompt.len);
+-        defer v.gpa.free(host_src);
+-        @memset(host_src, -1);
+-        var feat_idx: i32 = 0;
+-        for (images) |im| {
+-            for (0..im.tokens) |k| {
+-                host_src[im.at + k] = feat_idx;
+-                feat_idx += 1;
+-            }
+-        }
+         const host_pos = try v.gpa.alloc([3]i32, prompt.len);
+         defer v.gpa.free(host_pos);
+         for (host_pos, 0..) |*p, i| p.* = planned.layout.position(@intCast(i));
+         try src_buf.upload(0, std.mem.sliceAsBytes(host_src));
+         try rope_buf.upload(0, std.mem.sliceAsBytes(host_pos));
+         var at: usize = 0;
++        var encoded: usize = 0;
+         errdefer v.tower.s.synchronize() catch @panic("Flash Next HIP image request did not drain");
+         for (images) |im| {
++            if (!needsEncode(im, from)) continue;
+             try cancels.poll(cancel);
+             const out = features.base() + at * c.out_hidden * 2;
+             try v.tower.encodeCancelable(im.pixels, &.{.{ .h = im.gh, .w = im.gw }}, out, cancel);
+             at += im.tokens;
++            encoded += 1;
+         }
++        if (!builtin.is_test) std.log.info(
++            "flash next vision: encoded {d}/{d} images ({d} tokens, skipped {d} cached, from={d})",
++            .{ encoded, images.len, encode_rows, images.len - encoded, from },
++        );
+         return .{
+             .features = features,
+             .src = src_buf,
+@@ -228,6 +240,25 @@ pub const Request = struct {
+     }
+ };
+ 
++/// Whether `im` extends at or past the prompt-cache resume position `from`.
++pub fn needsEncode(im: lanes.stream.Image, from: usize) bool {
++    return @as(usize, im.at) + im.tokens > from;
++}
++
++/// Maps prompt rows at or past `from` to packed feature rows (-1 elsewhere) and returns total encoded rows.
++pub fn fillSources(images: []const lanes.stream.Image, from: usize, dst: []i32) usize {
++    @memset(dst, -1);
++    var feat_idx: i32 = 0;
++    for (images) |im| {
++        if (!needsEncode(im, from)) continue;
++        for (0..im.tokens) |k| {
++            dst[im.at + k] = feat_idx;
++            feat_idx += 1;
++        }
++    }
++    return @intCast(feat_idx);
++}
++
+ pub fn plan(
+     c: vl.Config,
+     video_token: ?u32,
+@@ -275,3 +306,25 @@ test "Flash Next HIP vision admission checks Qwen4 72-wide tower, M-RoPE [11,11,
+     bad_video[0] = 248057;
+     try std.testing.expectError(error.QwenVideoUnsupported, plan(c, 248057, .{}, &.{im}, &bad_video));
+ }
++
++test "Flash Next HIP vision skips cached images past from and preserves mid-image cuts" {
++    const imgs = [_]lanes.stream.Image{
++        .{ .at = 2, .gh = 2, .gw = 6, .tokens = 3, .pixels = &.{} },
++        .{ .at = 7, .gh = 2, .gw = 4, .tokens = 2, .pixels = &.{} },
++    };
++    var src: [11]i32 = undefined;
++    try std.testing.expectEqual(@as(usize, 5), fillSources(&imgs, 0, &src));
++    try std.testing.expectEqualSlices(i32, &.{ -1, -1, 0, 1, 2, -1, -1, 3, 4, -1, -1 }, &src);
++    // Mid-image cut (1 token remaining in image 0): still encodes image 0 and image 1.
++    try std.testing.expectEqual(@as(usize, 5), fillSources(&imgs, 4, &src));
++    try std.testing.expectEqual(@as(i32, 2), src[4]);
++    // Exact boundary right after image 0: skips image 0, packs image 1 starting at 0.
++    try std.testing.expectEqual(@as(usize, 2), fillSources(&imgs, 5, &src));
++    try std.testing.expectEqualSlices(i32, &.{ -1, -1, -1, -1, -1, -1, -1, 0, 1, -1, -1 }, &src);
++    // Past image 0, inside image 1: still encodes image 1.
++    try std.testing.expectEqual(@as(usize, 2), fillSources(&imgs, 8, &src));
++    try std.testing.expectEqual(@as(i32, 1), src[8]);
++    // Past all images: skips everything.
++    try std.testing.expectEqual(@as(usize, 0), fillSources(&imgs, 9, &src));
++    for (src) |v| try std.testing.expectEqual(@as(i32, -1), v);
++}
+-- 
+2.56.0
+

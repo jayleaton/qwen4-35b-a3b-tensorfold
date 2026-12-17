@@ -71,7 +71,7 @@
   "settle_s": 60
  },
  "evict": {
-  "fill_prompts": 10,
+  "fill_prompts": 24,
   "fill_items": 900,
   "fill_tokens": 1,
   "settle_s": 60
