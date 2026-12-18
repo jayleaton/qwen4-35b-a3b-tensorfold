@@ -292,6 +292,7 @@ The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v
 | `fetch.sh MODELS_DIR [--no-drafter]` | fetch and verify the checkpoint and the drafter; resumable, `HF_TOKEN` honoured |
 | `setup.sh ENGINE_DIR` | clone or reuse TensorFold, check out the pin, apply the series, check the tree, build |
 | `patches/hip/` | the engine changes as a `git format-patch` series against the pinned commit |
+| `patches/optional/` | opt-in engine changes on top of the series, not in the tree check (0025: direction projection) |
 | `config/weights.sha256` | the checkpoint's sha256 list for the kit |
 | `gates/` | the kit's token hashes and conformance checks for the default profile |
 | `receipts/r9700x1/bench-receipt.json` | full recorded benchmark and gate receipt for the shipped tree (`a04755176f35`) |
@@ -328,6 +329,25 @@ Each patch applies with `git am` in order onto `c05d9ff3b8`; the series ends at 
 | 0022 | Wave 5–10 lossless decode & serving optimizations (squashed from `03f928d..7915a2d`, preserving `0021`'s `scratch.zig`): precomputed `head_screen` `rot_stats`, conservative FP16-RU upper bounds, block-major `y_f32`, lower-LDS `w12_m64` (3 WGs/CU) & `refine_m64`, `w12_m32` 256T, LDS-deduplicated `argmax`, single-pass `M<=64` list rescoring; 64-WG fused HC+router with zero-atomic SWAR grouping and fused shared-expert `tile=16` gate; 512T GDN `plan1_128_b1` with zero-LDS DPP reduction and optional 0-ULP fused `gnorm_rot_q128`/`gnorm_rot_f16` epilogues; `gudn_i8_k8` 4 WGs/CU & wave-0 ballot scan; 64-row XOR-swizzled `mul24` INT8 prefill epilogues; `MemAvailable`-aware PLE trigram prefetch, async warm-up, and resident `ple_late` overlap; slot-agnostic & power-of-two bucketed anchored decode graphs with larger graph caches (256/64); raw KV page mapping (`devMapRaw`); `draw.zig` `max_screen_rows` 32→64; stack buffers in `sampling.zig`; and synced `gfx1201` kernel contracts |
 | 0023 | Single-rank vision prompt cache and skip cached-image encode: widens prompt-cache restore/keep guards to single-rank image-bearing chats with exact `{at, tokens, gh, gw, hash}` verification via `st.image_query` / `st.keepBornImages`, adds content-free vision-miss diagnostics, skips `vision.Request` feature allocation/encoding for images strictly inside the cached prefix (`initCancelableFrom`, preserving M-RoPE layout and mid-image cuts), and guards `MediaView.inject` when `m.features == 0` |
 | 0024 | Restore batch invariance and prefill-tail parity (13 files, `+60/-52`): unifies EXL3 `mm16`/`mm_rows`/`mm16_gnorm` split-K in `splitKFor` (`SK=1` for `total_nb >= 128`, `SK=8` for `total_nb <= 16` with `K >= 4096`, wired into `denseFromPrF16`, `projectMany`, `denseGnormOutM1/M16`, `projectGroupGdnAnchor`); routes `M=1` EXL3 MoE without pre-routing (`hc_i8=off`) through `moeWmmaGuDn`; restores fixed `parts = 16` in `qsa_batch.zig`; excludes `mul24` from `decode_m5` `linearConvPlan1`'s BF16 `gnorm_out` branch at `C=4..8`; splits `exl3_mul24_pr.hpp` `M=17..64` accumulators into even/odd 16-column steps (`ge`/`go`, `acc`/`acc_o`) matching `M<=16` `kWK=2` (relaxing `mm16_f16_pr` `m64` launch bounds and syncing 14 `gfx1201` kernel contract records, `0 B` spills); and lowers `prefill_wmma_min_rows`, `w4a8_min_rows`, `grouped_min_rows`, and `mul24` prefill min-rows from 16 to 1 for `delta < 16` prompt-cache resume parity |
+
+### Optional: 0025, a per-layer direction projected out of the residual
+
+`patches/optional/0025-flashnext-hip-direction-projection.patch` applies on top of the pinned series, 0001-0024 (checked
+on 0001-0021 and 0001-0022 as well; `git -C ENGINE_DIR am` it after `setup.sh`, then rebuild; the tree check covers the pinned series
+only). With `TF_FLASHNEXT_REFUSAL_PROJECT=<file>` set at
+`serve`, after each layer's residual write it takes out that layer's direction from every hyper-connection stream:
+`h -= s_l (h . v_l) v_l`. This is a llama.cpp control vector applied in "project" mode, as Strata's `--cvec-mode project`
+does. `tools/refusal_project.py` (in the patch) turns a GGUF control vector (`direction.<layer>` tensors) into the file.
+Unset, nothing is loaded and the forward is the same as the pinned series: on rc3o the copy / edit / code / chat prompts give the same
+tokens (md5) and the same speed with and without the patch.
+
+On one R9700 with a per-layer refusal direction (layers 1-39), refusals on JailbreakBench-style prompts went from 74 of 82
+to 20 of 82, with 0 of 64 refused on harmless prompts (rc3o, thinking off; 4 of 82 with thinking, measured on rc3m).
+Short follow-up turns after a cached prefix give the same replies with `--prompt-cache-gib 4` and `0`. These figures come
+from a separate client and prompt set (one OpenAI-API client, its own prompts), not from the engine bench behind the
+table above, so they compare only with each other. On rc3o, decode with the file against the same build without it:
+code 315 against 328 tok/s, chat 191 against 199, file copy 868 against 903 (about 4 % slower). On rc3m, prefill 8K
+10.1K against 10.5-10.8K tok/s, MC accuracy 53.4 % and HumanEval 150 / 164 on that client.
 
 ## Credits
 
